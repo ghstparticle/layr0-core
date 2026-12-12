@@ -1,0 +1,6 @@
+[allowlist]
+description = "layr0 false positives"
+regexTarget = "match"
+regexes = [
+  '''did:key:z[1-9A-HJ-NP-Za-km-z]+''',
+]

@@ -1,0 +1,655 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use base64::prelude::*;
+use chrono::Utc;
+use clap::Parser;
+use serde_json::json;
+use tracing_subscriber::EnvFilter;
+
+use layr0::agent::audit::AuditLog;
+use layr0::agent::ops::{AgentOp, AgentResponse};
+use layr0::agent::socket::AgentClient;
+use layr0::agent::{AgentDaemon, AgentDaemonConfig};
+use layr0::cli::{Cli, Command, SignSubcommand, VerifySubcommand};
+use layr0::custody::CustodyIdentity;
+use layr0::init::{run_init, InitArgs};
+use layr0::mcp::{run_mcp, McpSubcommandArgs};
+use layr0::proxy::{spawn_proxy, ProxyConfig};
+use layr0::publish::{run_publish, PublishArgs};
+use layr0::verify::{
+    run_verify_mm_proof, sanitize_terminal_str, VerifyMmProofArgs, EXIT_CODE_UNAUTHENTICATED,
+};
+use layr0::verify_delegation_v1::{
+    run_verify_approval_v1, run_verify_delegation_v1, DelegationV1ChainSource, VerifyApprovalV1Args,
+};
+
+use layr0_sdk::agent_card::AgentCard;
+use layr0_sdk::cose::IssuerKeySet;
+use layr0_sdk::delegation_v2::{verify_delegation_chain_v2, PolicyContext};
+use layr0_sdk::webvh::verify_did_log;
+
+#[tokio::main]
+async fn main() {
+    layr0_sdk::install_pq_tls_provider();
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    match dispatch(cli).await {
+        Ok(exit_code) => {
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+        }
+        Err(err) => {
+            eprintln!("layr0: {}", sanitize_terminal_str(&err.to_string()));
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
+    match cli.command {
+        Command::Init {
+            state_dir,
+            name,
+            host,
+            directory,
+            scid_path,
+            path,
+            multimail,
+            with_legacy_ed25519,
+            accept_weak_custody,
+            force,
+            json,
+        } => {
+            run_init(InitArgs {
+                state_dir,
+                name,
+                host,
+                directory,
+                scid_path,
+                path,
+                multimail,
+                with_legacy_ed25519,
+                accept_weak_custody,
+                force,
+                json,
+            })?;
+            Ok(0)
+        }
+
+        Command::Agent {
+            state_dir,
+            socket,
+            operator_socket,
+            listen,
+            require_pq,
+            accept_weak_custody,
+            allow_uid,
+            allow_gid,
+            relay_url,
+            allow_insecure_local_relay,
+            trusted_owner_roots,
+        } => {
+            let dir = match state_dir {
+                Some(d) => d,
+                None => CustodyIdentity::default_state_dir()?,
+            };
+            let socket_path = socket.unwrap_or_else(|| dir.join("agent.sock"));
+            let operator_socket_path = operator_socket.unwrap_or_else(|| dir.join("operator.sock"));
+            let mut cfg = AgentDaemonConfig::for_state_dir(dir);
+            cfg.socket_path = socket_path;
+            cfg.operator_socket_path = operator_socket_path;
+            cfg.listen_addr = listen;
+            cfg.require_pq = require_pq;
+            cfg.accept_weak_custody = accept_weak_custody;
+            cfg.allowed_uids = allow_uid;
+            cfg.allowed_gids = allow_gid;
+            cfg.relay_url = relay_url;
+            cfg.allow_insecure_local_relay = allow_insecure_local_relay;
+            cfg.trusted_owner_roots = trusted_owner_roots
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let shutdown = ShutdownWaiter::register()?;
+            let daemon = AgentDaemon::start(cfg).await?;
+            let handle = daemon.spawn_serving().await?;
+            eprintln!(
+                "layr0 agent listening on agent={} operator={} (udp {})",
+                handle.socket_path().display(),
+                handle.operator_socket_path().display(),
+                handle.listen_addr()
+            );
+
+            let wait_res = shutdown.wait().await;
+            handle.shutdown().await;
+            wait_res?;
+            Ok(0)
+        }
+
+        Command::Status {
+            state_dir,
+            socket,
+            operator_socket,
+            json: as_json,
+        } => {
+            // Prefer operator.sock (surfaces pending approvals) when present and caller
+            // did not explicitly specify --socket, falling back to agent.sock.
+            let candidate_sock = if socket.is_some() {
+                AgentClient::resolve_socket_path(socket.as_deref(), state_dir.as_deref())?
+            } else {
+                let op_sock = AgentClient::resolve_operator_socket_path(
+                    operator_socket.as_deref(),
+                    state_dir.as_deref(),
+                )?;
+                if op_sock.exists() {
+                    op_sock
+                } else {
+                    AgentClient::resolve_socket_path(None, state_dir.as_deref())?
+                }
+            };
+            if candidate_sock.exists() {
+                let client = AgentClient::new(&candidate_sock);
+                if let Ok(AgentResponse::Status {
+                    did,
+                    kid,
+                    legacy_did,
+                    mldsa65_pub_b64,
+                    x25519_pub_b64,
+                    mlkem768_pub_b64,
+                    custody_level,
+                    wire_versions,
+                    require_pq,
+                    listen_addr,
+                    peer_count,
+                    pinned_v2_peers,
+                    pending_approvals,
+                    protocol_version,
+                    relay_url,
+                    ..
+                }) = client.call(&AgentOp::Status).await
+                {
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "running": true,
+                                "socket": candidate_sock.display().to_string(),
+                                "did": did,
+                                "kid": kid,
+                                "legacy_did": legacy_did,
+                                "mldsa65_pub_b64": mldsa65_pub_b64,
+                                "x25519_pub_b64": x25519_pub_b64,
+                                "mlkem768_pub_b64": mlkem768_pub_b64,
+                                "custody": custody_level.as_str(),
+                                "wire_versions": wire_versions,
+                                "require_pq": require_pq,
+                                "listen_addr": listen_addr,
+                                "peer_count": peer_count,
+                                "pinned_v2_peers": pinned_v2_peers,
+                                "pending_approvals": pending_approvals,
+                                "protocol_version": protocol_version,
+                                "relay_url": relay_url,
+                            }))?
+                        );
+                    } else {
+                        println!("status=running");
+                        println!("did={did}");
+                        println!("kid={kid}");
+                        if let Some(legacy) = legacy_did {
+                            println!("legacy_did={legacy}");
+                        }
+                        println!("custody={custody_level}");
+                        println!("wire_versions={wire_versions:?}");
+                        println!("require_pq={require_pq}");
+                        println!("socket={}", candidate_sock.display());
+                        println!("listen_addr={listen_addr}");
+                        if let Some(ref url) = relay_url {
+                            println!("relay_url={url}");
+                        }
+                        println!("peers={peer_count} pinned_v2={pinned_v2_peers}");
+                        if !pending_approvals.is_empty() {
+                            println!("pending_approvals={}", pending_approvals.join(", "));
+                        }
+                    }
+                    return Ok(0);
+                }
+            }
+
+            let dir = match state_dir {
+                Some(d) => d,
+                None => CustodyIdentity::default_state_dir()?,
+            };
+            let record = CustodyIdentity::read_public_record(&dir)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "running": false,
+                        "did": record.did,
+                        "kid": record.kid,
+                        "legacy_did": record.legacy_did,
+                        "mldsa65_pub_b64": record.mldsa65_pub_b64,
+                        "x25519_pub_b64": record.x25519_pub_b64,
+                        "mlkem768_pub_b64": record.mlkem768_pub_b64,
+                        "custody": record.custody_level.as_str(),
+                        "wire_versions": record.wire_versions,
+                    }))?
+                );
+            } else {
+                println!("status=stopped");
+                println!("did={}", record.did);
+                println!("kid={}", record.kid);
+                println!("custody={}", record.custody_level);
+                println!("wire_versions={:?}", record.wire_versions);
+            }
+            Ok(0)
+        }
+
+        Command::Mcp {
+            http,
+            port,
+            relay,
+            name,
+            mcp_protocol,
+            socket,
+        } => {
+            run_mcp(McpSubcommandArgs {
+                http,
+                port,
+                relay,
+                name,
+                mcp_protocol,
+                socket,
+            })
+            .await?;
+            Ok(0)
+        }
+
+        Command::Proxy {
+            listen,
+            socket,
+            state_dir,
+            upgrade_https,
+            signature_agent_url,
+            auth_token,
+        } => {
+            let shutdown = ShutdownWaiter::register()?;
+            let sock = AgentClient::resolve_socket_path(socket.as_deref(), state_dir.as_deref())?;
+            let handle = spawn_proxy(ProxyConfig {
+                listen_addr: listen,
+                client: AgentClient::new(sock),
+                upgrade_to_https: upgrade_https,
+                signature_agent_url,
+                auth_token,
+            })
+            .await?;
+            eprintln!(
+                "layr0 proxy listening on {} (RFC 9421 forward proxy; CONNECT tunnels pass through unsigned)",
+                handle.listen_addr
+            );
+            eprintln!("HTTP_PROXY={}", handle.proxy_url());
+            let wait_res = shutdown.wait().await;
+            handle.shutdown().await;
+            wait_res?;
+            Ok(0)
+        }
+
+        Command::Sign { kind } => match kind {
+            SignSubcommand::Delegation {
+                aud,
+                sub,
+                cmd,
+                from,
+                ttl_secs,
+                dual_sign,
+                socket,
+                state_dir,
+            } => {
+                let sock =
+                    AgentClient::resolve_socket_path(socket.as_deref(), state_dir.as_deref())?;
+                let client = AgentClient::new(sock);
+                let pol = match from {
+                    Some(addr) => vec![vec!["==".to_string(), ".from".to_string(), addr]],
+                    None => Vec::new(),
+                };
+                match client
+                    .call(&AgentOp::IssueDelegation {
+                        aud,
+                        sub,
+                        cmd,
+                        pol,
+                        ttl_secs,
+                        prf: Vec::new(),
+                        meta: None,
+                        dual_sign,
+                    })
+                    .await?
+                {
+                    AgentResponse::DelegationIssued {
+                        cose_bytes,
+                        dual_signed,
+                    } => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "cose_b64": BASE64_STANDARD.encode(&cose_bytes),
+                                "bytes": cose_bytes.len(),
+                                "dual_signed": dual_signed,
+                            }))?
+                        );
+                        Ok(0)
+                    }
+                    AgentResponse::Error { code, message } => {
+                        Err(format!("delegation refused ({code}): {message}").into())
+                    }
+                    other => Err(format!("unexpected daemon response: {other:?}").into()),
+                }
+            }
+        },
+
+        Command::Verify { kind } => match kind {
+            VerifySubcommand::Card {
+                card_path,
+                did_jsonl_path,
+            } => {
+                let raw_card = fs::read_to_string(&card_path)?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw_card)?;
+                let did = parsed
+                    .get("identity")
+                    .and_then(|v| v.as_str())
+                    .ok_or("card missing identity field")?;
+                let did_jsonl = fs::read_to_string(&did_jsonl_path)?;
+                let log = verify_did_log(did, &did_jsonl, None, Utc::now().timestamp())?;
+                let card = AgentCard::verify_v2_json_with_did_log(&raw_card, &log)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": true,
+                        "did": card.identity,
+                        "name": card.name,
+                        "wire_versions": card.wire_versions,
+                    }))?
+                );
+                Ok(0)
+            }
+            VerifySubcommand::Delegation {
+                token_b64,
+                did_jsonl_path,
+                cmd,
+                from,
+            } => {
+                let token = BASE64_STANDARD.decode(token_b64.trim())?;
+                let did_jsonl = fs::read_to_string(&did_jsonl_path)?;
+                let first_line = did_jsonl
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .ok_or("empty did.jsonl")?;
+                let first_val: serde_json::Value = serde_json::from_str(first_line)?;
+                let did = first_val
+                    .get("state")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("did.jsonl missing state.id")?;
+                let log = verify_did_log(did, &did_jsonl, None, Utc::now().timestamp())?;
+                let keys = IssuerKeySet {
+                    mldsa65: log.current_mldsa65_keys().into_iter().next(),
+                    ed25519: log.current_ed25519_keys().into_iter().next(),
+                };
+                let ctx = PolicyContext { from };
+                let mut trusted_roots = HashSet::new();
+                trusted_roots.insert(did.to_string());
+                let verified = verify_delegation_chain_v2(
+                    &token,
+                    &HashMap::new(),
+                    &|_iss| Some(keys.clone()),
+                    &trusted_roots,
+                    None,
+                    None,
+                    &ctx,
+                    Utc::now().timestamp().max(0) as u64,
+                    None,
+                )?;
+                if verified.payload().cmd != cmd {
+                    return Err(format!(
+                        "delegation cmd '{}' does not match expected '{cmd}'",
+                        verified.payload().cmd
+                    )
+                    .into());
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": true,
+                        "iss": verified.payload().iss,
+                        "aud": verified.payload().aud,
+                        "cmd": verified.payload().cmd,
+                        "enforced_from": verified.enforced_from(),
+                    }))?
+                );
+                Ok(0)
+            }
+            VerifySubcommand::DelegationV1 { leaf, chain } => {
+                let summary = run_verify_delegation_v1(&chain_source(leaf, chain))?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                Ok(0)
+            }
+            VerifySubcommand::ApprovalV1(args) => {
+                let args = *args;
+                let summary = run_verify_approval_v1(&VerifyApprovalV1Args {
+                    approval: args.approval,
+                    chain: chain_source(args.leaf, args.chain),
+                    action_kind: args.action_kind,
+                    action_digest: args.action_digest,
+                    action_payload: args.action_payload,
+                    expected_agent: args.expected_agent,
+                    action_resource: args.action_resource,
+                    action_amount_minor: args.action_amount_minor,
+                    action_currency: args.action_currency,
+                    used_nonces: args.used_nonce,
+                })?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                Ok(0)
+            }
+            VerifySubcommand::MmProof {
+                eml,
+                service_did_log,
+                agent_did_log,
+                live,
+                offline_unauthenticated,
+                trusted_service_did,
+                require_trusted_service,
+                allow_untrusted_service,
+                at_signed_time,
+                json,
+            } => {
+                let res = run_verify_mm_proof(VerifyMmProofArgs {
+                    eml,
+                    service_did_log,
+                    agent_did_log,
+                    live,
+                    offline_unauthenticated,
+                    trusted_service_dids: trusted_service_did,
+                    require_trusted_service,
+                    allow_untrusted_service,
+                    at_signed_time,
+                    json,
+                })
+                .await?;
+                if res.valid && res.authenticated {
+                    Ok(0)
+                } else {
+                    Ok(EXIT_CODE_UNAUTHENTICATED)
+                }
+            }
+        },
+
+        Command::Card {
+            name,
+            description,
+            socket,
+            state_dir,
+        } => {
+            let sock = AgentClient::resolve_socket_path(socket.as_deref(), state_dir.as_deref())?;
+            let client = AgentClient::new(sock);
+            match client
+                .call(&AgentOp::SignCard {
+                    name,
+                    description,
+                    capabilities: Vec::new(),
+                    oversight_mode: None,
+                    supported_message_types: Vec::new(),
+                    groups: Vec::new(),
+                })
+                .await?
+            {
+                AgentResponse::CardSigned { card_json } => {
+                    println!("{card_json}");
+                    Ok(0)
+                }
+                AgentResponse::Error { code, message } => {
+                    Err(format!("card signing failed ({code}): {message}").into())
+                }
+                other => Err(format!("unexpected daemon response: {other:?}").into()),
+            }
+        }
+
+        Command::Approve {
+            approval_id,
+            deny,
+            operator_socket,
+            state_dir,
+        } => {
+            // P0 #1: Require an interactive TTY so a non-TTY prompt-injected agent subprocess
+            // cannot invoke `layr0 approve`!
+            if !std::io::stdin().is_terminal() {
+                return Err(
+                    "layr0 approve requires an interactive terminal (TTY) on stdin; \
+                     non-interactive subprocess approval is refused"
+                        .into(),
+                );
+            }
+            let sock = AgentClient::resolve_operator_socket_path(
+                operator_socket.as_deref(),
+                state_dir.as_deref(),
+            )?;
+            let client = AgentClient::new(sock);
+            match client
+                .call(&AgentOp::Approve {
+                    approval_id,
+                    allow: !deny,
+                    operator_secret: None,
+                })
+                .await?
+            {
+                AgentResponse::Approved { approval_id, allow } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "approval_id": approval_id,
+                            "allow": allow,
+                        }))?
+                    );
+                    Ok(0)
+                }
+                AgentResponse::Error { code, message } => {
+                    Err(format!("approve failed ({code}): {message}").into())
+                }
+                other => Err(format!("unexpected daemon response: {other:?}").into()),
+            }
+        }
+
+        Command::Publish {
+            state_dir,
+            directory,
+            allow_directory_mismatch,
+            json,
+        } => {
+            run_publish(PublishArgs {
+                state_dir,
+                directory,
+                allow_directory_mismatch,
+                json,
+            })
+            .await?;
+            Ok(0)
+        }
+
+        Command::Audit { state_dir, tail } => {
+            let dir: PathBuf = match state_dir {
+                Some(d) => d,
+                None => CustodyIdentity::default_state_dir()?,
+            };
+            let entries = AuditLog::read_all(&dir.join("audit.jsonl"))?;
+            let start = entries.len().saturating_sub(tail);
+            for entry in &entries[start..] {
+                println!("{}", serde_json::to_string(entry)?);
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// Pre-registered shutdown signal waiter (`SIGINT` + Unix `SIGTERM`).
+///
+/// Registered BEFORE binding daemon or proxy sockets so a signal-registration
+/// failure never leaks socket files, and awaited so callers always run
+/// `handle.shutdown().await` on every exit path.
+struct ShutdownWaiter {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownWaiter {
+    fn register() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Ok(Self {
+                sigterm: signal(SignalKind::terminate())?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn wait(mut self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => res,
+                _ = self.sigterm.recv() => Ok(()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await
+        }
+    }
+}
+
+fn chain_source(
+    leaf: PathBuf,
+    chain: layr0::cli::DelegationV1ChainArgs,
+) -> DelegationV1ChainSource {
+    DelegationV1ChainSource {
+        leaf,
+        parents: chain.parents,
+        did_logs: chain.did_logs,
+        public_keys: chain.public_keys,
+        trusted_roots: chain.trusted_roots,
+        expected_subject: chain.expected_subject,
+        now_unix_secs: chain.now,
+        clock_skew_secs: chain.clock_skew_secs,
+    }
+}

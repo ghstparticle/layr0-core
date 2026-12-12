@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# .githooks/pre-push — L2 of the local sensitive-scan gate.
+#
+# Receives $1 = remote name, $2 = push URL (after pushurl/insteadOf
+# resolution); stdin lines: <local-ref> <local-sha> <remote-ref> <remote-sha>.
+# Scans every newly reachable commit, including intermediate blobs removed
+# before the pushed tip, so `git commit --no-verify` work is
+# caught here. Org scoping (D3a): a push to an org remote requires the gate
+# regardless of local state; an org machine (marker present) scans every
+# push; an unprovisioned clone pushing to a non-org remote is left alone.
+# Design and contracts: docs/SENSITIVE-GATE.md.
+set -uo pipefail
+
+REPO="$(git rev-parse --show-toplevel)" || { echo "[sensitive-gate/pre-push] cannot resolve repo root (fail-closed)" >&2; exit 1; }
+. "$REPO/.githooks/lib/org-remote.sh"
+
+CFG="${LAYR0_SENSITIVE_DIR:-$HOME/.config/layr0-sensitive}"
+REMOTE_NAME="${1:-}"; PUSH_URL="${2:-}"
+notice() { echo "[sensitive-gate/pre-push] $*" >&2; }
+block()  { notice "BLOCKED: $*"; exit 1; }
+
+CLASS="$(org_remote_class "$PUSH_URL")"
+MARKER=0; [ -d "$CFG" ] && MARKER=1
+
+# Gate decision matrix (D3/D3a):
+#   org remote            -> gate required (even on a never-bootstrapped clone)
+#   marker present        -> gate required for ANY push (org-machine egress)
+#   ambiguous + marker    -> fail closed (treat as org)
+#   otherwise             -> no-op with a notice (external contributors)
+REQUIRED=0
+case "$CLASS" in
+  org) REQUIRED=1;;
+  *)   [ "$MARKER" -eq 1 ] && REQUIRED=1;;
+esac
+if [ "$REQUIRED" -eq 0 ]; then
+  notice "non-org remote on an unprovisioned machine — gate no-op"
+  exit 0
+fi
+
+# Fresh-org-machine hole: org remote but never bootstrapped -> block, don't guess.
+if [ "$MARKER" -eq 0 ]; then
+  block "push to an org remote ($PUSH_URL) from an unprovisioned machine.
+  Run: bash scripts/sensitive-gate-bootstrap.sh   (see docs/SENSITIVE-GATE.md)"
+fi
+
+# Org machine: fail-closed resolution (same contract as pre-commit).
+[ -f "$CFG/engine" ] || block "engine pointer missing ($CFG/engine) — re-run scripts/sensitive-gate-bootstrap.sh"
+ENGINE="$(cat "$CFG/engine")"
+[ -f "$ENGINE" ] || block "engine not found at $ENGINE — re-run scripts/sensitive-gate-bootstrap.sh"
+PATTERNS="$CFG/patterns.txt"
+[ -s "$PATTERNS" ] || block "patterns missing/empty at $PATTERNS — re-run scripts/sensitive-gate-bootstrap.sh"
+REFS_DIR="$REPO/.github/actions/sensitive-scan/references"
+CLAIMS="$REFS_DIR/known-public-claims.txt";       [ -f "$CLAIMS" ]    || CLAIMS=/dev/null
+ENDPOINTS="$REFS_DIR/known-public-endpoints.txt"; [ -f "$ENDPOINTS" ] || ENDPOINTS=/dev/null
+
+ZERO=0000000000000000000000000000000000000000
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+SCANNED=0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  [ "$local_sha" = "$ZERO" ] && continue   # deletion: nothing outgoing
+
+  # Existing refs provide their advertised tip directly. For a new ref,
+  # exclude only commits advertised by THIS push destination, never local
+  # tracking refs that could be stale or manually advanced past unpublished
+  # history. Failure to query the remote widens the scan to all ancestry.
+  git rev-parse --verify --quiet "$local_sha^{commit}" >/dev/null \
+    || block "cannot resolve outgoing commit for $local_ref"
+  declare -a EXCLUDE=()
+  if [ "$remote_sha" != "$ZERO" ]; then
+    git rev-parse --verify --quiet "$remote_sha^{commit}" >/dev/null \
+      || block "cannot resolve advertised base for $local_ref"
+    EXCLUDE+=("^$remote_sha")
+  elif git ls-remote -- "$PUSH_URL" > "$TMP/advertised" 2>/dev/null; then
+    while read -r advertised_sha advertised_ref; do
+      case "$advertised_sha" in *[!0-9a-f]*|"") continue;; esac
+      if git rev-parse --verify --quiet "$advertised_sha^{commit}" >/dev/null; then
+        EXCLUDE+=("^$advertised_sha")
+      fi
+    done < "$TMP/advertised"
+  else
+    notice "remote advertisement unavailable for new ref; scanning all ancestry"
+  fi
+  git rev-list --topo-order "$local_sha" ${EXCLUDE[@]+"${EXCLUDE[@]}"} > "$TMP/commits" \
+    || block "cannot enumerate outgoing history for $local_ref"
+
+  while read -r commit; do
+    [ -n "$commit" ] || continue
+    # -m includes merge changes relative to every parent. Each ancestor is
+    # also scanned, so deleting or reverting a secret later cannot hide it.
+    git diff-tree --root -m --no-commit-id --name-only --diff-filter=ACMRT -r -z "$commit" > "$TMP/changed" \
+      || block "cannot enumerate changed blobs for $commit"
+    DEST="$TMP/push-$SCANNED"; mkdir -p "$DEST" || block "cannot create scan directory"
+    declare -a OPERANDS=()
+    while IFS= read -r -d '' f; do
+      [ -n "$f" ] || continue
+      # Materialize blobs directly: git archive honors export-ignore, which
+      # must never allow an outgoing blob to bypass this security boundary.
+      kind="$(git cat-file -t "$commit:$f" 2>/dev/null)" \
+        || block "cannot resolve outgoing blob for $commit"
+      [ "$kind" = blob ] || continue # gitlinks are separate repositories
+      mkdir -p "$DEST/$(dirname "$f")" || block "cannot create blob directory"
+      git cat-file blob "$commit:$f" > "$DEST/$f" \
+        || block "cannot materialize outgoing blob for $commit"
+      OPERANDS+=("$DEST/$f")
+    done < "$TMP/changed"
+    if [ "${#OPERANDS[@]}" -eq 0 ]; then
+      rmdir "$DEST" 2>/dev/null || true
+      continue
+    fi
+    rc=0
+    bash "$ENGINE" --root "$DEST" \
+      --patterns "$PATTERNS" --claims "$CLAIMS" --endpoints "$ENDPOINTS" \
+      -- ${OPERANDS[@]+"${OPERANDS[@]}"} || rc=$?
+    if [ "$rc" -eq 1 ]; then
+      block "outgoing commit $commit for $local_ref has non-suppressed findings (listed above). Fix unpublished history or allowlist an intentional public claim in $REFS_DIR/"
+    elif [ "$rc" -ne 0 ]; then
+      block "engine error (rc=$rc, fail-closed) — see docs/SENSITIVE-GATE.md"
+    fi
+    rm -rf "$DEST"
+    SCANNED=$((SCANNED+1))
+  done < "$TMP/commits"
+done
+
+exit 0

@@ -1,0 +1,66 @@
+# .github/proof-coverage.toml — authoritative security-surface ↔ Lean-proof map
+# for the proof-drift gate (GHST-672).
+#
+# Every security-surface file MUST appear exactly once. A changed security file
+# absent here FAILS the proof-drift gate (fail-closed on unknown surface). A file
+# with no proof yet carries `unmodeled = "<issue>"` and still fails-closed on
+# change (must be acknowledged via a `Proof-Drift:` PR trailer).
+#
+# The covering proofs live in `proofs_repo`/`proofs_subdir` and carry matching
+# `-- models: layr0-core@<sha> <path>` header stamps. The gate cross-checks this
+# manifest against those stamps bidirectionally.
+schema        = 1
+proofs_repo   = "multimail-dev/layr0-infra"
+proofs_subdir = "proofs/Layr0"
+
+[[surface]]
+path   = "src/crypto/session.rs"
+proofs = ["KeyExchange.lean", "Counter.lean", "KeyExchangeV2.lean"]
+
+[[surface]]
+path   = "src/crypto/kdf.rs"
+proofs = ["KeyExchange.lean", "KeyExchangeV2.lean"]
+
+[[surface]]
+path   = "src/crypto/aead.rs"
+proofs = ["AEAD.lean"]
+
+[[surface]]
+path   = "src/crypto/replay.rs"
+proofs = ["AEAD.lean"]
+
+[[surface]]
+path   = "src/protocol/wire.rs"
+proofs = ["Wire.lean"]
+
+[[surface]]
+path   = "src/message/envelope.rs"
+proofs = ["Wire.lean"]
+
+[[surface]]
+path   = "src/auth/ucan.rs"
+proofs = ["UCAN.lean"]
+
+[[surface]]
+path   = "src/auth/oversight.rs"
+proofs = ["Oversight.lean"]
+
+[[surface]]
+path   = "src/session_manager.rs"
+proofs = ["Oversight.lean", "KeyExchangeV2.lean"]
+
+[[surface]]
+path   = "src/crypto/mac.rs"
+proofs = ["KeyExchangeV2.lean"]
+
+[[surface]]
+path   = "src/crypto/pq.rs"
+proofs = ["KeyExchangeV2.lean"]
+
+# --- Known coverage GAP — explicitly unmodeled, tracked. Still fail-closed:
+#     a change here FAILS unless the PR carries `Proof-Drift: tracked <issue>`. ---
+[[surface]]
+path      = "src/identity/mldsa.rs"
+proofs    = []
+unmodeled = "PQC-v2-PR4"
+# ML-DSA-65 wrapper (mldsa.rs) is tracked for Lean v2 modeling in PR4 (layr0-infra).

@@ -1,0 +1,6 @@
+# `cargo package -p layr0-mcp --no-verify` still resolves versioned registry
+# dependencies while preparing the archive. Core/SDK publication is a separate,
+# ordered release track, so keep packaging local until those crates are live.
+[patch.crates-io]
+layr0-core = { path = "." }
+layr0-sdk = { path = "sdk" }

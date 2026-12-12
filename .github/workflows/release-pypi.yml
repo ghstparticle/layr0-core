@@ -1,0 +1,243 @@
+name: Release to PyPI
+
+# Builds the `layr0` Python distribution (abi3 wheels + sdist) on a version tag
+# and publishes to PyPI via OIDC Trusted Publishing — no long-lived API token is
+# stored in the repo or org. A manual `workflow_dispatch` run builds the same
+# artifacts but never publishes (dry run), so the build matrix can be validated
+# without a release.
+#
+# Security posture (hard requirements — see GHST-219 / plan 2026-05-31-002):
+#   * Every third-party action is pinned to a full commit SHA (no mutable tags).
+#   * Default token permissions are `contents: read`; `id-token: write` is granted
+#     ONLY to the publish job.
+#   * The publish job runs ONLY for a tag push on the canonical repo
+#     (ghstparticle/layr0-core, or its pre-transfer name multimail-dev/layr0-core)
+#     — never on a fork and never on workflow_dispatch.
+
+on:
+  push:
+    tags:
+      - "py-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Python version to validate against python/pyproject.toml (for example 0.1.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build artifacts only; do not publish to PyPI"
+        type: boolean
+        default: true
+
+# Least privilege by default; the publish job opts into id-token below.
+permissions:
+  contents: read
+
+jobs:
+  validate-release:
+    name: Validate Python release intent
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.release.outputs.should_publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Assert tag and package version match
+        id: release
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          project_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' python/pyproject.toml | head -n 1)"
+          [ -n "$project_version" ] || {
+            echo "::error::could not read python/pyproject.toml project version"
+            exit 1
+          }
+
+          expected_tag="py-v${project_version}"
+          candidate_tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            candidate_tag="py-v${DISPATCH_VERSION}"
+          fi
+
+          is_publish_candidate() {
+            case "$1" in
+              py-v*) [ "$1" = "$expected_tag" ] ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Exercise both sides of the publish predicate without contacting
+          # PyPI. These assertions run on tag pushes and dry-run dispatches.
+          is_publish_candidate "$expected_tag" || exit 1
+          if is_publish_candidate "v${project_version}"; then
+            echo "::error::legacy v* tag unexpectedly passed the publish predicate"
+            exit 1
+          fi
+          if is_publish_candidate "py-v${project_version}-mismatch"; then
+            echo "::error::mismatched py-v* tag unexpectedly passed the publish predicate"
+            exit 1
+          fi
+
+          if ! is_publish_candidate "$candidate_tag"; then
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "::error::release tag ${candidate_tag} must equal ${expected_tag}"
+            exit 1
+          fi
+
+          echo "Validated ${candidate_tag} against python/pyproject.toml"
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.runner }} / ${{ matrix.target }})
+    needs: validate-release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64, manylinux: auto }
+          - { runner: ubuntu-24.04-arm, target: aarch64, manylinux: auto }
+          - { runner: macos-15-intel, target: x86_64, manylinux: "" }
+          - { runner: macos-14, target: aarch64, manylinux: "" }
+          - { runner: windows-latest, target: x64, manylinux: "" }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Build wheel (abi3)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          args: --release --locked --out dist
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          working-directory: python
+          sccache: "true"
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wheel-${{ matrix.runner }}-${{ matrix.target }}
+          path: python/dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Build sdist
+    needs: validate-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Build sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+          working-directory: python
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sdist
+          path: python/dist/*.tar.gz
+          if-no-files-found: error
+
+  smoke-wheel:
+    name: Smoke wheel (${{ matrix.runner }} / ${{ matrix.target }} / Python ${{ matrix.python }})
+    needs: [validate-release, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64, python: "3.9" }
+          - { runner: ubuntu-latest, target: x86_64, python: "3.13" }
+          - { runner: ubuntu-24.04-arm, target: aarch64, python: "3.9" }
+          - { runner: ubuntu-24.04-arm, target: aarch64, python: "3.13" }
+          - { runner: macos-15-intel, target: x86_64, python: "3.9" }
+          - { runner: macos-15-intel, target: x86_64, python: "3.13" }
+          - { runner: macos-14, target: aarch64, python: "3.9" }
+          - { runner: macos-14, target: aarch64, python: "3.13" }
+          - { runner: windows-latest, target: x64, python: "3.9" }
+          - { runner: windows-latest, target: x64, python: "3.13" }
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Download corresponding wheel only
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: wheel-${{ matrix.runner }}-${{ matrix.target }}
+          path: dist
+      - name: Install and exercise wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheels=(dist/*.whl)
+          [ "${#wheels[@]}" -eq 1 ]
+          python -m pip install --no-deps --force-reinstall "${wheels[0]}"
+          python -c 'import layr0; from importlib.metadata import version; assert layr0.__version__ == version("layr0"); identity = layr0.Identity.generate(); assert identity.did.startswith("did:key:")'
+
+  smoke-sdist:
+    name: Smoke sdist (Python ${{ matrix.python }})
+    needs: [validate-release, sdist]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          toolchain: stable
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Download sdist only
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sdist
+          path: dist
+      - name: Build, install, and exercise sdist in a fresh venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdists=(dist/*.tar.gz)
+          [ "${#sdists[@]}" -eq 1 ]
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install --no-deps "${sdists[0]}"
+          .venv/bin/python -c 'import layr0; from importlib.metadata import version; assert layr0.__version__ == version("layr0"); identity = layr0.Identity.generate(); assert identity.did.startswith("did:key:")'
+
+  publish:
+    name: Publish to PyPI (OIDC)
+    needs: [validate-release, build, sdist, smoke-wheel, smoke-sdist]
+    runs-on: ubuntu-latest
+    # Publish ONLY on a version-tag push to the canonical repo. This excludes
+    # forks (github.repository check) and every workflow_dispatch run (dry run).
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/py-v') &&
+      needs.validate-release.outputs.should_publish == 'true' &&
+      (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
+    environment:
+      name: pypi
+      url: https://pypi.org/project/layr0/
+    permissions:
+      id-token: write # OIDC token for PyPI Trusted Publishing — scoped to this job only.
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        with:
+          packages-dir: dist
+          # Repository, project, workflow filename, and (optional) environment must
+          # match the PyPI Trusted Publisher config — see PYPI_TRUSTED_PUBLISHER.md.

@@ -1,0 +1,180 @@
+name: reference-agent-e2e
+
+concurrency:
+  group: ref-agent-e2e
+  cancel-in-progress: false
+
+on:
+  schedule:
+    # Nightly against production. Friday-evening Pacific by design — if
+    # something breaks on Friday, we see it before Monday's go-live window.
+    - cron: "0 3 * * *"
+  workflow_dispatch: {}
+
+# U4 (plan 2026-07-01-001): least-privilege — this workflow carries staging
+# secrets; it must also never hold write
+# scope on the repo.
+permissions:
+  contents: read
+
+jobs:
+  staging-round-trip:
+    name: staging round-trip
+    # Note for contributors: this test hits live relay.layr0.dev and
+    # directory.layr0.dev, registering fixed allowlisted staging test
+    # identities. If the staging infrastructure is down, this test will fail.
+    # Live staging and secrets are separate from ordinary PR gating. Keep the
+    # existing nightly coverage and allow explicit manual validation.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUST_LOG: info
+      # Hard-fail ceiling — matches docs/benchmarks/2026-04-14-t2fm-baseline.md.
+      T2FM_HARD_FAIL_MS: 15000
+      E2E_ALICE_SEED: ${{ secrets.E2E_ALICE_SEED }}
+      E2E_BOB_SEED: ${{ secrets.E2E_BOB_SEED }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          # Explicit: with a SHA ref the action can no longer infer the
+          # toolchain from the @ref name (it reads @stable/@1.x from the ref).
+          toolchain: stable
+          components: clippy
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-ref-agent-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ref-agent-
+            ${{ runner.os }}-cargo-
+
+      - name: Build reference-agent (release for realistic T2FM)
+        run: cargo build --release -p reference-agent
+
+      - name: Clippy (reference-agent, deny warnings)
+        run: cargo clippy -p reference-agent --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test -p reference-agent --lib
+
+      - name: Staging health preflight
+        id: preflight
+        run: |
+          set -euo pipefail
+          # Additive classification layer (U3): probe directory reachability +
+          # the two E2E DIDs' allowlist membership BEFORE the round-trip, so a
+          # red here means "staging down or E2E DID dropped from allowlist",
+          # not a transport regression. It never substitutes for the round-trip.
+          cargo test --release -p reference-agent --test e2e \
+            -- --ignored --nocapture staging_health_preflight | tee preflight.log
+          # The test prints a structured {"preflight":...} line; require the
+          # healthy form. A non-healthy class panics the test (non-zero exit)
+          # before we get here, but assert the line too for an explicit signal.
+          if ! grep -E '^\{"preflight":"ok"\}' preflight.log >/dev/null; then
+            echo "::error::staging preflight did not report healthy"
+            grep -E '^\{"preflight":' preflight.log || true
+            exit 1
+          fi
+          echo "preflight OK: staging reachable and both E2E DIDs allowlisted"
+
+      - name: Run in-process e2e against staging
+        id: e2e
+        run: |
+          set -euo pipefail
+          # The `#[ignore]` e2e test is the source of truth — it spins both
+          # sides in one process, which is how the rest of the plan uses
+          # the binary too.
+          cargo test --release -p reference-agent --test e2e \
+            -- --ignored --nocapture staging_round_trip | tee e2e.log
+
+      - name: Extract T2FM JSON and enforce hard-fail ceiling
+        run: |
+          set -euo pipefail
+          # Pull the final JSON line emitted by the test (stdout from the
+          # reference-agent lib's RunResult::to_json_line).
+          json=$(grep -E '^\{"ok":' e2e.log | tail -n 1 || true)
+          if [ -z "$json" ]; then
+            echo "::error::no T2FM JSON found in e2e.log"
+            exit 1
+          fi
+          echo "$json" | tee t2fm.json
+          duration=$(echo "$json" | jq -r '.duration_ms')
+          ok=$(echo "$json" | jq -r '.ok')
+          if [ "$ok" != "true" ]; then
+            echo "::error::e2e run returned ok=false"
+            exit 1
+          fi
+          if [ "$duration" -ge "$T2FM_HARD_FAIL_MS" ]; then
+            echo "::error::T2FM ${duration} ms ≥ hard-fail ${T2FM_HARD_FAIL_MS} ms"
+            exit 1
+          fi
+          echo "T2FM OK: ${duration} ms (budget ${T2FM_HARD_FAIL_MS} ms)"
+
+      - name: Upload T2FM artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: t2fm-${{ github.run_id }}
+          path: |
+            preflight.log
+            e2e.log
+            t2fm.json
+          retention-days: 30
+
+      - name: On failure, dump last 50 log lines
+        if: failure()
+        run: |
+          echo "::group::preflight.log (tail -50)"
+          tail -n 50 preflight.log 2>/dev/null || echo "(no preflight.log)"
+          echo "::endgroup::"
+          echo "::group::e2e.log (tail -50)"
+          tail -n 50 e2e.log 2>/dev/null || echo "(no e2e.log)"
+          echo "::endgroup::"
+
+      - name: notify-on-failure
+        if: failure() && github.event_name == 'schedule'
+        env:
+          SLACK_ALERT_WEBHOOK: ${{ secrets.SLACK_ALERT_WEBHOOK }}
+          # Branch the alert on WHICH step failed. A failed preflight means
+          # staging/config (not a regression); a failed round-trip with a green
+          # preflight is the only red that blocks a launch flip.
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          E2E_OUTCOME: ${{ steps.e2e.outcome }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SLACK_ALERT_WEBHOOK:-}" ]; then
+            echo "SLACK_ALERT_WEBHOOK is unset; skipping scheduled failure notification"
+            exit 0
+          fi
+          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          # Classify the cause from step outcomes. The preflight runs first, so
+          # if it failed the round-trip was skipped (outcome != success) and the
+          # cause is staging/allowlist. If preflight passed but e2e failed, it's
+          # a real transport regression. Anything else (e.g. build/clippy) is an
+          # infra failure in the job itself.
+          if [ "${PREFLIGHT_OUTCOME}" = "failure" ]; then
+            text="staging preflight failed — staging is down or an E2E DID was dropped from the allowlist. NOT a transport regression; does not block a launch flip."
+          elif [ "${E2E_OUTCOME}" = "failure" ]; then
+            text="staging round-trip failed with a GREEN preflight — real transport regression. This BLOCKS a launch flip."
+          else
+            text="reference-agent e2e job failed before the round-trip (build/clippy/unit or infra) — inspect the run; not a staging-vs-regression signal."
+          fi
+
+          payload=$(jq -n \
+            --arg workflow "${{ github.workflow }}" \
+            --arg run_url "$run_url" \
+            --arg text "$text" \
+            '{text: ($workflow + ": " + $text + " " + $run_url)}')
+          curl -fsS -X POST \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            "$SLACK_ALERT_WEBHOOK"

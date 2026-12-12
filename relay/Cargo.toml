@@ -1,0 +1,42 @@
+[package]
+name = "layr0-relay"
+version = "0.2.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+authors = ["Ghst Particle, LLC"]
+description = "Minimal, spec-compliant, self-hostable open-source Layr0 Wire v2 HTTP relay server"
+repository = "https://github.com/ghstparticle/layr0-core"
+
+[lib]
+name = "layr0_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "layr0-relay"
+path = "src/main.rs"
+
+[dependencies]
+layr0-core = { version = "0.2.0", path = ".." }
+layr0-sdk = { version = "0.2.0", path = "../sdk" }
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "2.1.1"
+http = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlite = { version = "0.37", features = ["bundled"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.8"

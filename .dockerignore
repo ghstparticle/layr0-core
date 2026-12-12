@@ -1,0 +1,19 @@
+# Keep container build contexts lean and prevent leaking VCS history, build
+# artifacts, or local credentials/databases anywhere in the tree into image layers.
+.git
+.github
+.githooks
+target/
+stress/
+demo/
+docs/
+examples/
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/.DS_Store

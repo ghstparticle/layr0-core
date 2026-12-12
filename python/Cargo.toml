@@ -1,0 +1,29 @@
+[package]
+name = "layr0-py"
+version = "0.1.1"
+edition = "2021"
+rust-version.workspace = true
+description = "Python bindings for layr0 cryptographic identity and messaging primitives"
+license.workspace = true
+repository = "https://github.com/ghstparticle/layr0-core"
+publish = false
+
+[lib]
+name = "layr0"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["abi3-py39"] }
+layr0-core = { path = ".." }
+ed25519-dalek = "2.1.1"
+
+[features]
+# `extension-module` makes pyo3 NOT link libpython (Python symbols are resolved
+# at runtime by the host interpreter). It is REQUIRED for the published wheel,
+# but enabling it by default breaks `cargo build/test --workspace` linking on
+# macOS (undefined Python symbols with no -undefined dynamic_lookup) — and the
+# clean `cargo build --workspace` is GHST-704's acceptance gate. So keep it
+# OPT-IN: maturin enables it for the wheel via pyproject
+# `[tool.maturin] features = ["pyo3/extension-module"]`, while a plain
+# `cargo build` links libpython normally. (GHST-702 / GHST-704)
+extension-module = ["pyo3/extension-module"]

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http://*|https://*) url="$arg" ;;
+  esac
+done
+
+[ -n "$url" ] || {
+  echo "mock curl: missing URL" >&2
+  exit 2
+}
+[ -n "${MOCK_RELEASES_DIR:-}" ] || {
+  echo "mock curl: MOCK_RELEASES_DIR is required" >&2
+  exit 2
+}
+
+page="$(printf '%s' "$url" | sed -n 's/.*[?&]page=\([0-9][0-9]*\).*/\1/p')"
+[ -n "$page" ] || {
+  echo "mock curl: URL has no page query: $url" >&2
+  exit 2
+}
+
+if [ -n "${MOCK_CURL_LOG:-}" ]; then
+  printf '%s\n' "$url" >> "$MOCK_CURL_LOG"
+fi
+
+fixture="${MOCK_RELEASES_DIR}/page-${page}.json"
+if [ -f "$fixture" ]; then
+  cat "$fixture"
+else
+  printf '[]\n'
+fi

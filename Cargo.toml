@@ -1,0 +1,67 @@
+[workspace]
+members = [".", "sdk", "python", "reference-agent", "mcp", "layr0", "relay"]
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+rust-version = "1.86"
+
+[package]
+name = "layr0-core"
+version = "0.2.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "Cryptographic identity and messaging primitives for agent-to-agent communication — no daemon, no TUN, no root"
+repository = "https://github.com/ghstparticle/layr0-core"
+# The local crates.io patch supports MCP archive preparation but references
+# sdk/, which is intentionally absent from the Python sdist. Never ship it as
+# layr0-core package content.
+exclude = [".cargo/config.toml"]
+
+[dependencies]
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+aws-lc-rs = "1.19"
+blake2 = "0.10"
+rand = "0.8"
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+zeroize = { version = "1.7", features = ["derive"] }
+base64 = "0.22"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+dashmap = "6"
+parking_lot = "0.12"
+bytes = "1"
+ciborium = "0.2"
+crossbeam-channel = "0.5"
+subtle = "2"
+thiserror = "2"
+ed25519-dalek = { version = "2.1.1", features = ["rand_core"] }
+curve25519-dalek = "4"
+bs58 = "0.5.1"
+
+[dev-dependencies]
+proptest = "1.4"
+tempfile = "3.8"
+criterion = { version = "0.5", features = ["html_reports"] }
+# Needed by the golden wire-format integration test (tests/golden_wire_format.rs).
+# Also normal dependencies, but listed here so the integration-test crate can
+# `use` them unambiguously.
+bytes = "1"
+ciborium = "0.2"
+hex = "0.4"
+
+[[bench]]
+name = "hotpath"
+harness = false
+
+# sha2-asm uses GNU-style assembly that the MSVC C compiler cannot assemble.
+# MSVC retains sha2's Rust backend; other supported targets keep acceleration.
+[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
+sha2 = { version = "0.10", features = ["asm-aarch64"] }
+
+[target.'cfg(all(target_arch = "x86_64", not(target_env = "msvc")))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }

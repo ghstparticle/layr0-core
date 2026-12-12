@@ -1,0 +1,36 @@
+/target
+# Cargo.lock is COMMITTED (GHST-702): the workspace ships an installable binary
+# (layr0-mcp), so the lockfile is pinned for reproducible builds / clean-clone.
+*.swp
+*.swo
+.DS_Store
+.mcp.json
+.claude/settings.local.json
+.claude/plugins/
+
+# Python build artifacts
+__pycache__/
+*.pyc
+python/python/layr0/*.so
+python/python/layr0/*.dylib*
+python/python/layr0/__pycache__/
+python/python/layr0/*.dSYM/
+python/target/
+python/.venv/
+
+# Content OS (internal)
+content-os/
+content-os.yaml
+
+# Internal development docs (keep out of public repo)
+docs/session-summaries/
+docs/NEXT-SESSION.md
+docs/plans/
+docs/ground-truth*.md
+docs/positioning/
+
+implementation-notes.html
+
+# Local tooling artifacts
+.codesearch.db/
+.playwright-mcp/

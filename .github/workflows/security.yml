@@ -1,0 +1,86 @@
+name: Security
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 8 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    timeout-minutes: 10
+    outputs:
+      dependencies: ${{ steps.scope.outputs.dependencies }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: scope
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/ci-change-scope.sh
+      - name: Install gitleaks
+        run: |
+          wget -q https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
+          tar -xzf gitleaks_8.21.2_linux_x64.tar.gz
+          sudo mv gitleaks /usr/local/bin/
+      - name: Run gitleaks
+        run: gitleaks detect --source . --verbose --redact --no-banner --exit-code 1
+
+  trufflehog:
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: trufflesecurity/trufflehog@1aa1871f9ae24a8c8a3a48a9345514acf42beb39 # v3.82.13
+        with:
+          path: ./
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+          # Detection-only: retain unverified findings; the action adds --fail.
+          extra_args: --no-verification
+
+  # Dependency supply-chain gates (GHST-568). gitleaks/trufflehog scan for secrets;
+  # these scan dependencies for CVEs, license drift, and source provenance.
+  cargo-deny:
+    needs: gitleaks
+    if: ${{ !cancelled() && needs.gitleaks.outputs.dependencies == 'true' }}
+    name: cargo-deny (advisories / licenses / sources / bans)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Reads deny.toml. Scans all-features so optional deps are not a blind spot.
+      - uses: EmbarkStudios/cargo-deny-action@bb137d7af7e4fb67e5f82a49c4fce4fad40782fe # v2 (v2.0.20)
+        with:
+          command: check
+
+  cargo-audit:
+    needs: gitleaks
+    if: ${{ !cancelled() && needs.gitleaks.outputs.dependencies == 'true' }}
+    name: cargo-audit (RustSec CVE scan, full Cargo.lock)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          # Explicit: a SHA ref defeats the action's infer-toolchain-from-@ref.
+          toolchain: stable
+      - uses: taiki-e/install-action@16b05812d776ae1dfaabc8277e421fb6d2506419 # v2 (v2.82.7)
+        with:
+          tool: cargo-audit
+      # Scans the entire Cargo.lock (incl. the pyo3 extension-module target that
+      # cargo-deny's graph excludes). Waivers + rationale live in .cargo/audit.toml.
+      - name: cargo audit
+        run: cargo audit

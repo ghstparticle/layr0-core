@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# .githooks/pre-commit — L1 of the local sensitive-scan gate.
+#
+# Scans the STAGED content (index blobs — what will actually be committed),
+# never the working tree: staging a leak and then cleaning the working-tree
+# copy must still block. Engine and private patterns are machine-local and
+# out-of-repo; this hook carries no scan logic and no identifiers of its own.
+# Design, provisioning, and the external-contributor contract:
+# docs/SENSITIVE-GATE.md.
+set -uo pipefail
+
+CFG="${LAYR0_SENSITIVE_DIR:-$HOME/.config/layr0-sensitive}"
+notice() { echo "[sensitive-gate/pre-commit] $*" >&2; }
+block()  { notice "BLOCKED: $*"; exit 1; }
+
+# Signal A: no marker dir -> not an org machine -> no-op (external clones).
+if [ ! -d "$CFG" ]; then
+  notice "not provisioned ($CFG absent) — gate no-op. Org members: bash scripts/sensitive-gate-bootstrap.sh"
+  exit 0
+fi
+
+# Org machine: everything below is fail-closed.
+[ -f "$CFG/engine" ] || block "engine pointer missing ($CFG/engine) — re-run scripts/sensitive-gate-bootstrap.sh"
+ENGINE="$(cat "$CFG/engine")"
+[ -f "$ENGINE" ] || block "engine not found at $ENGINE — re-run scripts/sensitive-gate-bootstrap.sh"
+PATTERNS="$CFG/patterns.txt"
+[ -s "$PATTERNS" ] || block "patterns missing/empty at $PATTERNS — re-run scripts/sensitive-gate-bootstrap.sh"
+
+REPO="$(git rev-parse --show-toplevel)" || block "cannot resolve repo root (fail-closed)"
+REFS_DIR="$REPO/.github/actions/sensitive-scan/references"
+# Suppression is strictly repo-controlled: absent allowlist = EMPTY allowlist
+# (/dev/null), never another repo's defaults.
+CLAIMS="$REFS_DIR/known-public-claims.txt";       [ -f "$CLAIMS" ]    || CLAIMS=/dev/null
+ENDPOINTS="$REFS_DIR/known-public-endpoints.txt"; [ -f "$ENDPOINTS" ] || ENDPOINTS=/dev/null
+
+# Staged set (Added/Copied/Modified/Renamed/Type-changed; deletions cannot leak).
+declare -a STAGED=()
+while IFS= read -r -d '' f; do [ -n "$f" ] && STAGED+=("$f"); done \
+  < <(git diff --cached --name-only --diff-filter=ACMRT -z)
+if [ "${#STAGED[@]}" -eq 0 ]; then
+  notice "no staged content to scan"
+  exit 0
+fi
+
+# Materialize INDEX content preserving relative paths, scan the copies as
+# explicit operands (quoted array — names with spaces stay one operand).
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+git checkout-index --prefix="$TMP/staged/" -f -- "${STAGED[@]}" \
+  || block "failed to materialize staged blobs (fail-closed)"
+declare -a OPERANDS=()
+for f in ${STAGED[@]+"${STAGED[@]}"}; do
+  [ -f "$TMP/staged/$f" ] && OPERANDS+=("$TMP/staged/$f")
+done
+if [ "${#OPERANDS[@]}" -eq 0 ]; then
+  notice "no materialized staged files to scan"
+  exit 0
+fi
+
+rc=0
+bash "$ENGINE" --root "$TMP/staged" \
+  --patterns "$PATTERNS" --claims "$CLAIMS" --endpoints "$ENDPOINTS" \
+  -- ${OPERANDS[@]+"${OPERANDS[@]}"} || rc=$?
+[ "$rc" -eq 0 ] && exit 0
+if [ "$rc" -eq 1 ]; then
+  block "staged content has non-suppressed findings (listed above). Fix the leak, or allowlist an intentional public claim in $REFS_DIR/"
+fi
+block "engine error (rc=$rc, fail-closed) — re-run scripts/sensitive-gate-bootstrap.sh; see docs/SENSITIVE-GATE.md"

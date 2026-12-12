@@ -1,0 +1,140 @@
+# cargo-fuzz crate for layr0-core (v2 coverage-guided harness). Detached from the
+# layr0-core workspace via the empty [workspace] table. Run with nightly:
+#   cargo +nightly fuzz run --fuzz-dir stress/fuzz <target> -- -max_total_time=60
+[package]
+name = "layr0-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+layr0-core = { path = "../.." }
+
+[lib]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+debug = 1
+
+# --- Robustness targets (libFuzzer finds panic/OOM/timeout) ---
+[[bin]]
+name = "r_process_inbound"
+path = "fuzz_targets/r_process_inbound.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_wire_one"
+path = "fuzz_targets/r_wire_one.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_envelope_cbor"
+path = "fuzz_targets/r_envelope_cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_signed_ucan"
+path = "fuzz_targets/r_signed_ucan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_inbound_sealed"
+path = "fuzz_targets/r_inbound_sealed.rs"
+test = false
+doc = false
+bench = false
+
+# --- Differential targets (libFuzzer finds silent corruption) ---
+[[bin]]
+name = "d_wire_one"
+path = "fuzz_targets/d_wire_one.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "d_envelope_cbor"
+path = "fuzz_targets/d_envelope_cbor.rs"
+test = false
+doc = false
+bench = false
+
+# --- v2.1: remaining decoder coverage (robustness + differential) ---
+[[bin]]
+name = "r_decode_packet_type"
+path = "fuzz_targets/r_decode_packet_type.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_wire_two"
+path = "fuzz_targets/r_wire_two.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_wire_six"
+path = "fuzz_targets/r_wire_six.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_wire_cookie"
+path = "fuzz_targets/r_wire_cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "r_ucan_from_cbor"
+path = "fuzz_targets/r_ucan_from_cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "d_wire_two"
+path = "fuzz_targets/d_wire_two.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "d_wire_six"
+path = "fuzz_targets/d_wire_six.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "d_wire_cookie"
+path = "fuzz_targets/d_wire_cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "d_ucan"
+path = "fuzz_targets/d_ucan.rs"
+test = false
+doc = false
+bench = false

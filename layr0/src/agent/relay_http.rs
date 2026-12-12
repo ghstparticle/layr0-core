@@ -1,0 +1,995 @@
+//! Lightweight, SSRF-hardened Layr0 Wire v2 HTTP relay client for `layr0 agent`.
+//!
+//! Speaks the exact `layr0-relay` / `https://relay.layr0.dev` HTTP v2 contract without
+//! pulling `layr0-relay` or SQLite into the `layr0` runtime binary:
+//! - `GET /health`
+//! - `POST /v2/send`
+//! - `GET /v2/messages?limit=N`
+//! - `POST /v2/messages/{id}/ack`
+//!
+//! Security properties:
+//! - Authenticates every `/v2/*` request with pure ML-DSA-65 RFC 9421 `sig2` signed
+//!   inside [`CustodyIdentity`] (private keys never leave custody), covering
+//!   `("@method" "@target-uri" "content-digest" "date" "layr0-did")` with a fresh nonce.
+//! - Normalizes relay base URLs identically to `layr0-relay` (lowercase scheme/host,
+//!   strip default `:443`/`:80`, reject path/query/fragment/credentials).
+//! - Enforces SSRF-safe DNS-pinned IPv4/IPv6 global-unicast validation, `.no_proxy()`,
+//!   `redirect::Policy::none()`, TLS 1.3 minimum, and bounded response reads.
+//! - Plaintext `http://` is rejected by default; `--allow-insecure-local-relay` permits
+//!   `http://` strictly for explicit loopback IP literals (`127.0.0.1` / `[::1]`).
+//! - Outbound message delivery accepts ONLY [`EncryptedPayload`] at compile time so
+//!   plaintext can never leave the daemon over the relay.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::prelude::*;
+use chrono::Utc;
+use serde::de::{self, DeserializeOwned, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::json;
+use tokio::sync::RwLock;
+
+use layr0_core::crypto::sealed::{SealedEnvelopeV1, SEALED_PQ_V1_RELAY_TYPE};
+use layr0_core::types::EncryptedPayload;
+use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HTTPSIG_MAX_REQUEST_TTL_SECS};
+
+use crate::custody::CustodyIdentity;
+use crate::verify::is_globally_routable_ip;
+
+/// Default managed Layr0 relay origin URL permitted when `policy.allowed_relay_urls` is empty.
+pub const DEFAULT_MANAGED_RELAY_URL: &str = "https://relay.layr0.dev";
+
+/// Maximum JSON response bytes accepted for control endpoints (`/health`, `/v2/send`, `/ack`).
+const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Maximum JSON response bytes accepted for `GET /v2/messages`.
+const MAX_MESSAGES_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum error response body bytes read before truncating.
+const MAX_ERROR_RESPONSE_BYTES: usize = 16 * 1024;
+
+/// Maximum messages requested per `GET /v2/messages` poll batch.
+pub const MAX_RELAY_POLL_BATCH: usize = 100;
+
+/// Maximum message IDs sent in a single `POST /v2/messages/ack-batch` request.
+pub const MAX_RELAY_ACK_BATCH: usize = 100;
+
+/// DNS resolution timeout before failing closed.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connect and total HTTP request timeout.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Errors returned by [`DaemonRelayClient`].
+#[derive(Debug, thiserror::Error)]
+pub enum RelayClientError {
+    #[error("invalid relay URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("relay target blocked by SSRF policy: {0}")]
+    SsrfBlocked(String),
+
+    #[error("RFC 9421 request signing failed: {0}")]
+    Signing(String),
+
+    #[error("relay HTTP transport error: {0}")]
+    Transport(String),
+
+    #[error("relay returned HTTP {status}")]
+    HttpStatus { status: u16 },
+
+    #[error("invalid relay response: {0}")]
+    Deserialization(String),
+}
+
+impl RelayClientError {
+    /// Stable daemon error code for this relay error class.
+    pub const fn daemon_error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(_) => "invalid_relay_url",
+            Self::SsrfBlocked(_) => "ssrf_blocked",
+            Self::Signing(_) => "sign_failed",
+            Self::Transport(_) | Self::HttpStatus { .. } | Self::Deserialization(_) => {
+                "relay_error"
+            }
+        }
+    }
+
+    /// Returns `true` when the relay responded with HTTP 429 Too Many Requests.
+    pub const fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::HttpStatus { status: 429 })
+    }
+}
+
+/// Response from `GET /health`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelayHealthResponse {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Receipt returned by `POST /v2/send`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelaySendReceipt {
+    #[serde(default = "default_true")]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+}
+
+/// Stored opaque envelope returned by `GET /v2/messages`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelayInboxEnvelope {
+    #[serde(deserialize_with = "deserialize_safe_message_id")]
+    pub id: String,
+    pub from: String,
+    #[serde(default)]
+    pub to: String,
+    pub payload: String,
+    #[serde(rename = "type", default = "default_msg_type")]
+    pub msg_type: String,
+    #[serde(default)]
+    pub receiver_index: Option<u32>,
+    #[serde(default)]
+    pub setup_mac: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<u64>,
+}
+
+/// Page returned by `GET /v2/messages`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct RelayMessagesPage {
+    #[serde(default)]
+    pub messages: Vec<RelayInboxEnvelope>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct RelayAckReceipt {
+    #[serde(default = "default_true")]
+    ok: bool,
+}
+
+#[derive(Deserialize)]
+struct RelayAckBatchReceipt {
+    #[serde(default = "default_true")]
+    ok: bool,
+    #[serde(default)]
+    acked: usize,
+}
+
+/// Outcome of [`DaemonRelayClient::ack_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchAckResult {
+    /// Relay accepted the batch ACK and reported `acked` deleted rows.
+    Acked(usize),
+    /// Relay returned HTTP 404/405 for `/v2/messages/ack-batch`; caller should fall back
+    /// to single-message `POST /v2/messages/{id}/ack`.
+    Unsupported,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_msg_type() -> String {
+    "message".to_string()
+}
+
+/// Validate a relay message ID before interpolating into `/v2/messages/{id}/ack`.
+pub fn is_safe_message_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn deserialize_safe_message_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct IdVisitor;
+
+    impl<'de> Visitor<'de> for IdVisitor {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a positive integer or safe ASCII message ID string")
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            if v <= 0 {
+                return Err(E::custom("message id must be a positive integer"));
+            }
+            Ok(v.to_string())
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            if v == 0 {
+                return Err(E::custom("message id must be a positive integer"));
+            }
+            Ok(v.to_string())
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            if !is_safe_message_id(v) {
+                tracing::warn!(
+                    id_snippet = %sanitize_log_snippet(v.as_bytes(), 120),
+                    "relay returned unsafe message id"
+                );
+                return Err(E::custom("relay returned unsafe message id"));
+            }
+            Ok(v.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(IdVisitor)
+}
+
+/// Normalize a relay base URL identically to `layr0-relay`:
+/// - Lowercases scheme and host
+/// - Strips default ports (`:443` for `https`, `:80` for `http`)
+/// - Rejects non-`http`/`https` schemes, embedded userinfo, non-empty path (other than `/`),
+///   query strings, and fragments.
+pub fn normalize_relay_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid relay URL: {e}"))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "relay URL must use https (or http only with explicit local opt-in), got '{}'",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("relay URL must not contain embedded credentials".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("relay URL must not contain query or fragment".to_string());
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return Err("relay URL must be a bare origin without a path prefix".to_string());
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "relay URL missing host".to_string())?
+        .to_ascii_lowercase();
+
+    // `reqwest::Url::port()` automatically returns `None` for default ports (80/443).
+    match parsed.port() {
+        Some(port) => Ok(format!("{}://{host}:{port}", parsed.scheme())),
+        None => Ok(format!("{}://{host}", parsed.scheme())),
+    }
+}
+
+fn is_forbidden_relay_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || !lower.contains('.') {
+        // Reject empty and single-label hostnames (`localhost`, `metadata`, `intranet`).
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "localhost" | "ip6-localhost" | "ip6-loopback" | "metadata.google.internal"
+    ) || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".localdomain")
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed.parse::<IpAddr>().ok()
+}
+
+struct ResolvedRelayTarget {
+    origin: String,
+    host: String,
+    is_https: bool,
+    pinned_hostname_addrs: Option<Vec<SocketAddr>>,
+}
+
+async fn validate_and_resolve_relay_target(
+    raw_url: &str,
+    allow_insecure_local_relay: bool,
+) -> Result<ResolvedRelayTarget, RelayClientError> {
+    let origin = normalize_relay_origin(raw_url).map_err(RelayClientError::InvalidUrl)?;
+    let parsed = reqwest::Url::parse(&origin)
+        .map_err(|e| RelayClientError::InvalidUrl(format!("invalid normalized relay URL: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| RelayClientError::InvalidUrl("relay URL missing host".to_string()))?
+        .to_ascii_lowercase();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    match parsed.scheme() {
+        "http" => {
+            if !allow_insecure_local_relay {
+                return Err(RelayClientError::SsrfBlocked(format!(
+                    "refusing plaintext http:// relay URL '{origin}' without --allow-insecure-local-relay"
+                )));
+            }
+            let Some(ip) = parse_ip_literal(&host) else {
+                return Err(RelayClientError::SsrfBlocked(format!(
+                    "plaintext http:// relay URL '{origin}' is restricted strictly to loopback IP literals (127.0.0.1 / [::1])"
+                )));
+            };
+            if !ip.is_loopback() {
+                return Err(RelayClientError::SsrfBlocked(format!(
+                    "plaintext http:// relay URL '{origin}' must target loopback (127.0.0.1 / [::1]), got {ip}"
+                )));
+            }
+            Ok(ResolvedRelayTarget {
+                origin,
+                host,
+                is_https: false,
+                pinned_hostname_addrs: None,
+            })
+        }
+        "https" => {
+            if let Some(ip) = parse_ip_literal(&host) {
+                if allow_insecure_local_relay && ip.is_loopback() {
+                    return Ok(ResolvedRelayTarget {
+                        origin,
+                        host,
+                        is_https: true,
+                        pinned_hostname_addrs: None,
+                    });
+                }
+                if !is_globally_routable_ip(ip) {
+                    return Err(RelayClientError::SsrfBlocked(format!(
+                        "refusing non-globally-routable relay IP address {ip}"
+                    )));
+                }
+                return Ok(ResolvedRelayTarget {
+                    origin,
+                    host,
+                    is_https: true,
+                    pinned_hostname_addrs: None,
+                });
+            }
+
+            if is_forbidden_relay_hostname(&host) {
+                return Err(RelayClientError::SsrfBlocked(format!(
+                    "refusing local/internal relay hostname '{host}'"
+                )));
+            }
+
+            let resolved =
+                tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), port)))
+                    .await
+                    .map_err(|_| {
+                        RelayClientError::Transport(format!(
+                            "DNS resolution timed out for '{host}'"
+                        ))
+                    })?
+                    .map_err(|e| {
+                        RelayClientError::Transport(format!(
+                            "DNS resolution failed for '{host}': {e}"
+                        ))
+                    })?;
+
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                return Err(RelayClientError::Transport(format!(
+                    "DNS returned no addresses for '{host}'"
+                )));
+            }
+            for addr in &addrs {
+                if !is_globally_routable_ip(addr.ip()) {
+                    return Err(RelayClientError::SsrfBlocked(format!(
+                        "relay host '{host}' resolved to non-public address {}",
+                        addr.ip()
+                    )));
+                }
+            }
+
+            Ok(ResolvedRelayTarget {
+                origin,
+                host,
+                is_https: true,
+                pinned_hostname_addrs: Some(addrs),
+            })
+        }
+        other => Err(RelayClientError::InvalidUrl(format!(
+            "unsupported relay scheme '{other}'"
+        ))),
+    }
+}
+
+/// Reusable, DNS-pinned HTTP v2 relay client held inside `AgentDaemon`.
+#[derive(Clone, Debug)]
+pub struct DaemonRelayClient {
+    base_url: String,
+    http: reqwest::Client,
+    supports_batch_ack: Arc<AtomicBool>,
+}
+
+impl DaemonRelayClient {
+    /// Validate SSRF/DNS policy, build a DNS-pinned TLS 1.3 HTTP client, and probe `GET /health`.
+    pub async fn connect(
+        raw_url: &str,
+        allow_insecure_local_relay: bool,
+    ) -> Result<(Self, String), RelayClientError> {
+        let target = validate_and_resolve_relay_target(raw_url, allow_insecure_local_relay).await?;
+
+        layr0_sdk::install_pq_tls_provider();
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CLIENT_TIMEOUT)
+            .timeout(CLIENT_TIMEOUT);
+        if target.is_https {
+            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_3);
+        }
+        if let Some(ref addrs) = target.pinned_hostname_addrs {
+            builder = builder.resolve_to_addrs(&target.host, addrs);
+        }
+        let http = builder
+            .build()
+            .map_err(|e| RelayClientError::Transport(format!("build HTTP client: {e}")))?;
+
+        let client = Self {
+            base_url: target.origin,
+            http,
+            supports_batch_ack: Arc::new(AtomicBool::new(true)),
+        };
+        let health = client.health().await?;
+        let status = if health.status.is_empty() {
+            "ok".to_string()
+        } else {
+            health.status
+        };
+        Ok((client, status))
+    }
+
+    /// Canonical normalized relay base URL.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Whether the connected relay has not yet rejected `POST /v2/messages/ack-batch` with 404/405.
+    pub fn supports_batch_ack(&self) -> bool {
+        self.supports_batch_ack.load(Ordering::Relaxed)
+    }
+
+    /// Unauthenticated `GET /health` probe (rejects redirects and non-2xx statuses).
+    pub async fn health(&self) -> Result<RelayHealthResponse, RelayClientError> {
+        let url = format!("{}/health", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| RelayClientError::Transport(e.to_string()))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(RelayClientError::SsrfBlocked(format!(
+                "relay /health returned forbidden redirect HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(read_http_error(resp, status).await);
+        }
+        let bytes = read_bounded_bytes(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if bytes.is_empty() {
+            return Ok(RelayHealthResponse {
+                status: "ok".to_string(),
+                service: String::new(),
+                version: String::new(),
+            });
+        }
+        let parsed: RelayHealthResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            tracing::warn!(
+                error = %sanitize_log_snippet(e.to_string().as_bytes(), 200),
+                "malformed JSON in relay /health response"
+            );
+            RelayClientError::Deserialization(
+                "malformed JSON in relay /health response".to_string(),
+            )
+        })?;
+        if !parsed.status.is_empty()
+            && !parsed.status.eq_ignore_ascii_case("ok")
+            && !parsed.status.eq_ignore_ascii_case("healthy")
+        {
+            tracing::warn!(
+                status = %sanitize_log_snippet(parsed.status.as_bytes(), 120),
+                "relay /health reported unhealthy status"
+            );
+            return Err(RelayClientError::Deserialization(
+                "relay /health reported unhealthy status".to_string(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// Enqueue a Wire v2 `session_setup` packet (`0x07 HandshakeInitPQ` or `0x08 HandshakeRespPQ`)
+    /// via authenticated `POST /v2/send`.
+    pub async fn send_session_setup(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        to_did: &str,
+        receiver_index: Option<u32>,
+        setup_mac: Option<&str>,
+        packet: &[u8],
+    ) -> Result<RelaySendReceipt, RelayClientError> {
+        let from_did = identity.read().await.did().to_string();
+        let mut obj = json!({
+            "from": from_did,
+            "to": to_did,
+            "type": "session_setup",
+            "payload": BASE64_STANDARD.encode(packet),
+        });
+        if let Some(idx) = receiver_index {
+            obj["receiver_index"] = json!(idx);
+        }
+        if let Some(mac) = setup_mac {
+            obj["setup_mac"] = json!(mac);
+        }
+        let body = serde_json::to_vec(&obj)
+            .map_err(|e| RelayClientError::Deserialization(format!("serialize send body: {e}")))?;
+
+        let resp = self.send_signed(identity, "POST", "/v2/send", body).await?;
+        let receipt: RelaySendReceipt =
+            read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if !receipt.ok {
+            return Err(RelayClientError::Deserialization(
+                "relay session_setup returned ok=false".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// Enqueue a Wire v2 AEAD-encrypted application packet via authenticated `POST /v2/send`.
+    ///
+    /// Takes [`EncryptedPayload`] so plaintext cannot be transmitted at compile time.
+    pub async fn send_encrypted_message(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        to_did: &str,
+        encrypted: &EncryptedPayload,
+    ) -> Result<RelaySendReceipt, RelayClientError> {
+        let from_did = identity.read().await.did().to_string();
+        let body = serde_json::to_vec(&json!({
+            "from": from_did,
+            "to": to_did,
+            "type": "message",
+            "payload": BASE64_STANDARD.encode(encrypted.as_bytes()),
+        }))
+        .map_err(|e| RelayClientError::Deserialization(format!("serialize send body: {e}")))?;
+
+        let resp = self.send_signed(identity, "POST", "/v2/send", body).await?;
+        let receipt: RelaySendReceipt =
+            read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if !receipt.ok {
+            return Err(RelayClientError::Deserialization(
+                "relay send returned ok=false".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// Enqueue a `sealed-pq-v1` asynchronous post-quantum sealed envelope via authenticated
+    /// `POST /v2/send` with `type: "sealed_pq_v1"`.
+    ///
+    /// Takes [`SealedEnvelopeV1`] (hybrid X25519+ML-KEM-768 AEAD ciphertext signed with
+    /// ML-DSA-65) so plaintext can never leave the daemon over the relay.
+    pub async fn send_sealed_envelope(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        to_did: &str,
+        envelope: &SealedEnvelopeV1,
+    ) -> Result<RelaySendReceipt, RelayClientError> {
+        let cbor = envelope.to_cbor().map_err(|e| {
+            RelayClientError::Deserialization(format!("encode sealed_pq_v1 envelope: {e}"))
+        })?;
+        let from_did = identity.read().await.did().to_string();
+        let body = serde_json::to_vec(&json!({
+            "from": from_did,
+            "to": to_did,
+            "type": SEALED_PQ_V1_RELAY_TYPE,
+            "payload": BASE64_STANDARD.encode(&cbor),
+        }))
+        .map_err(|e| RelayClientError::Deserialization(format!("serialize send body: {e}")))?;
+
+        let resp = self.send_signed(identity, "POST", "/v2/send", body).await?;
+        let receipt: RelaySendReceipt =
+            read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if !receipt.ok {
+            return Err(RelayClientError::Deserialization(
+                "relay sealed_pq_v1 send returned ok=false".to_string(),
+            ));
+        }
+        Ok(receipt)
+    }
+
+    /// Poll unread envelopes via authenticated `GET /v2/messages?limit=N`.
+    pub async fn poll_messages(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        limit: usize,
+    ) -> Result<RelayMessagesPage, RelayClientError> {
+        self.poll_messages_page(identity, limit, None, None).await
+    }
+
+    /// Poll unread envelopes with optional exclusive `after_id` cursor and optional
+    /// `type` filter (`session_setup`, `message`) via authenticated `GET /v2/messages`.
+    pub async fn poll_messages_page(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        limit: usize,
+        after_id: Option<&str>,
+        msg_type: Option<&str>,
+    ) -> Result<RelayMessagesPage, RelayClientError> {
+        let bounded = limit.clamp(1, MAX_RELAY_POLL_BATCH);
+        let mut path_and_query = format!("/v2/messages?limit={bounded}");
+        if let Some(cursor) = after_id {
+            if !is_safe_message_id(cursor) {
+                tracing::warn!(
+                    cursor_snippet = %sanitize_log_snippet(cursor.as_bytes(), 120),
+                    "refusing unsafe after_id cursor"
+                );
+                return Err(RelayClientError::InvalidUrl(
+                    "refusing unsafe after_id cursor".to_string(),
+                ));
+            }
+            path_and_query.push_str("&after_id=");
+            path_and_query.push_str(cursor);
+        }
+        if let Some(mt) = msg_type {
+            if mt.is_empty()
+                || mt.len() > 64
+                || !mt
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                tracing::warn!(
+                    type_snippet = %sanitize_log_snippet(mt.as_bytes(), 120),
+                    "refusing unsafe message type filter"
+                );
+                return Err(RelayClientError::InvalidUrl(
+                    "refusing unsafe message type filter".to_string(),
+                ));
+            }
+            path_and_query.push_str("&type=");
+            path_and_query.push_str(mt);
+        }
+        let resp = self
+            .send_signed(identity, "GET", &path_and_query, Vec::new())
+            .await?;
+        read_json_or_error(resp, MAX_MESSAGES_RESPONSE_BYTES).await
+    }
+
+    /// Acknowledge and delete message `message_id` via authenticated `POST /v2/messages/{id}/ack`.
+    pub async fn ack(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        message_id: &str,
+    ) -> Result<(), RelayClientError> {
+        if !is_safe_message_id(message_id) {
+            tracing::warn!(
+                id_snippet = %sanitize_log_snippet(message_id.as_bytes(), 120),
+                "refusing unsafe message id on ack"
+            );
+            return Err(RelayClientError::InvalidUrl(
+                "refusing unsafe message id".to_string(),
+            ));
+        }
+        let path = format!("/v2/messages/{message_id}/ack");
+        let resp = self
+            .send_signed(identity, "POST", &path, Vec::new())
+            .await?;
+        let receipt: RelayAckReceipt = read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if !receipt.ok {
+            return Err(RelayClientError::Deserialization(
+                "relay ack returned ok=false".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Acknowledge up to [`MAX_RELAY_ACK_BATCH`] (100) message IDs in a single authenticated
+    /// `POST /v2/messages/ack-batch` call. If the remote relay returns HTTP `404` or `405`
+    /// (older relay without batch ACK), remembers `supports_batch_ack = false` and returns
+    /// [`BatchAckResult::Unsupported`] so callers fall back to single-message ACKs.
+    pub async fn ack_batch(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        ids: &[String],
+    ) -> Result<BatchAckResult, RelayClientError> {
+        if ids.is_empty() {
+            return Ok(BatchAckResult::Acked(0));
+        }
+        if !self.supports_batch_ack() {
+            return Ok(BatchAckResult::Unsupported);
+        }
+        if ids.len() > MAX_RELAY_ACK_BATCH {
+            return Err(RelayClientError::InvalidUrl(format!(
+                "ack_batch exceeds maximum batch size ({MAX_RELAY_ACK_BATCH})"
+            )));
+        }
+        for id in ids {
+            if !is_safe_message_id(id) {
+                tracing::warn!(
+                    id_snippet = %sanitize_log_snippet(id.as_bytes(), 120),
+                    "refusing unsafe message id on ack_batch"
+                );
+                return Err(RelayClientError::InvalidUrl(
+                    "refusing unsafe message id".to_string(),
+                ));
+            }
+        }
+        let body = serde_json::to_vec(&json!({ "ids": ids }))
+            .map_err(|_| RelayClientError::Deserialization("serialize ack_batch body".into()))?;
+        let resp = self
+            .send_signed(identity, "POST", "/v2/messages/ack-batch", body)
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            self.supports_batch_ack.store(false, Ordering::Relaxed);
+            return Ok(BatchAckResult::Unsupported);
+        }
+        let receipt: RelayAckBatchReceipt =
+            read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if !receipt.ok {
+            return Err(RelayClientError::Deserialization(
+                "relay ack-batch returned ok=false".to_string(),
+            ));
+        }
+        Ok(BatchAckResult::Acked(receipt.acked))
+    }
+
+    async fn send_signed(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        method: &str,
+        path_and_query: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::Response, RelayClientError> {
+        let request_url = format!("{}{}", self.base_url, path_and_query);
+        let created = Utc::now().timestamp().max(0) as u64;
+        let nonce = uuid::Uuid::new_v4().to_string();
+
+        let (did, sig_headers) = {
+            let id = identity.read().await;
+            let sig = id
+                .sign_relay_http_request(
+                    method,
+                    &request_url,
+                    &body,
+                    created,
+                    HTTPSIG_MAX_REQUEST_TTL_SECS,
+                    &nonce,
+                )
+                .map_err(|e| RelayClientError::Signing(e.to_string()))?;
+            (id.did().to_string(), sig)
+        };
+
+        let req_method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| RelayClientError::InvalidUrl(format!("invalid HTTP method: {e}")))?;
+
+        let mut builder = self
+            .http
+            .request(req_method, &request_url)
+            .header(HEADER_LAYR0_DID, &did)
+            .header("content-digest", &sig_headers.content_digest)
+            .header("date", &sig_headers.date)
+            .header("signature-input", &sig_headers.signature_input)
+            .header("signature", &sig_headers.signature);
+
+        if !body.is_empty() {
+            builder = builder
+                .header("content-type", "application/json")
+                .body(body);
+        }
+
+        builder
+            .send()
+            .await
+            .map_err(|e| RelayClientError::Transport(e.to_string()))
+    }
+}
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, RelayClientError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(RelayClientError::Deserialization(format!(
+            "relay response exceeds {max_bytes}-byte limit"
+        )));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| RelayClientError::Transport(e.to_string()))?
+    {
+        if chunk.len() > max_bytes.saturating_sub(out.len()) {
+            return Err(RelayClientError::Deserialization(format!(
+                "relay response exceeds {max_bytes}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn sanitize_log_snippet(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(max_chars.min(text.len()));
+    for ch in text.chars() {
+        if out.len() >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+async fn read_http_error(resp: reqwest::Response, status: reqwest::StatusCode) -> RelayClientError {
+    let bytes = read_bounded_bytes(resp, MAX_ERROR_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
+    let snippet = sanitize_log_snippet(&bytes, 200);
+    // Log a short control-escaped snippet server-side ONLY; NEVER reflect untrusted
+    // relay error body text into daemon/MCP error strings (prompt-injection guard).
+    tracing::warn!(
+        status = status.as_u16(),
+        body_snippet = %snippet,
+        "relay returned non-success HTTP status"
+    );
+    RelayClientError::HttpStatus {
+        status: status.as_u16(),
+    }
+}
+
+async fn read_json_or_error<T: DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, RelayClientError> {
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(RelayClientError::SsrfBlocked(format!(
+            "relay returned forbidden redirect HTTP {}",
+            status.as_u16()
+        )));
+    }
+    if !status.is_success() {
+        return Err(read_http_error(resp, status).await);
+    }
+    let bytes = read_bounded_bytes(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        tracing::warn!(
+            error = %sanitize_log_snippet(e.to_string().as_bytes(), 200),
+            "malformed JSON in relay response"
+        );
+        RelayClientError::Deserialization("malformed JSON in relay response".to_string())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_relay_origins_identically_to_layr0_relay() {
+        assert_eq!(
+            normalize_relay_origin("HTTPS://RELAY.LAYR0.DEV:443/").unwrap(),
+            "https://relay.layr0.dev"
+        );
+        assert_eq!(
+            normalize_relay_origin("http://127.0.0.1:80/").unwrap(),
+            "http://127.0.0.1"
+        );
+        assert_eq!(
+            normalize_relay_origin("http://127.0.0.1:8787/").unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_relay_origin("http://[::1]:8787").unwrap(),
+            "http://[::1]:8787"
+        );
+
+        // Reject path, query, fragment, userinfo, non-http(s) scheme
+        assert!(normalize_relay_origin("https://relay.layr0.dev/prefix").is_err());
+        assert!(normalize_relay_origin("https://relay.layr0.dev/?x=1").is_err());
+        assert!(normalize_relay_origin("https://relay.layr0.dev/#frag").is_err());
+        assert!(normalize_relay_origin("https://user:pass@relay.layr0.dev").is_err());
+        assert!(normalize_relay_origin("ftp://relay.layr0.dev").is_err());
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_loopback_private_linklocal_and_local_hosts_by_default() {
+        for blocked in [
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787",
+            "https://127.0.0.1:8443",
+            "https://[::1]:8443",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://192.168.1.1",
+            "https://192.88.99.1",
+            "https://[fe80::1]",
+            "https://[fc00::1]",
+            "https://[2001::1]",
+            "https://[::ffff:0:10.0.0.1]",
+            "https://[3fff::1]",
+            "https://[5f00::1]",
+            "https://[2001:2::1]",
+            "https://[2001:10::1]",
+            "https://[2001:20::1]",
+            "https://[2001:db8::1]",
+            "https://[2002:c000:0204::1]",
+            "https://[64:ff9b::10.0.0.1]",
+            "https://[64:ff9b:1::10.0.0.1]",
+            "https://localhost:8443",
+            "https://foo.localhost",
+            "https://metadata.google.internal",
+            "https://intranet",
+        ] {
+            let err = validate_and_resolve_relay_target(blocked, false)
+                .await
+                .err()
+                .expect("expected SSRF rejection");
+            assert!(
+                matches!(err, RelayClientError::SsrfBlocked(_)),
+                "expected SsrfBlocked for '{blocked}', got: {err:?}"
+            );
+        }
+
+        // With allow_insecure_local_relay=true, ONLY explicit loopback IPs are allowed over http://
+        assert!(
+            validate_and_resolve_relay_target("http://127.0.0.1:8787", true)
+                .await
+                .is_ok()
+        );
+        assert!(validate_and_resolve_relay_target("http://[::1]:8787", true)
+            .await
+            .is_ok());
+        // Private / cloud metadata / non-loopback HTTP still blocked even with opt-in!
+        for still_blocked in [
+            "http://169.254.169.254",
+            "http://10.0.0.1:8787",
+            "http://localhost:8787",
+            "http://relay.layr0.dev",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+        ] {
+            let err = validate_and_resolve_relay_target(still_blocked, true)
+                .await
+                .err()
+                .expect("expected SSRF rejection even with allow_insecure_local_relay");
+            assert!(
+                matches!(err, RelayClientError::SsrfBlocked(_)),
+                "expected SsrfBlocked for '{still_blocked}', got: {err:?}"
+            );
+        }
+    }
+}

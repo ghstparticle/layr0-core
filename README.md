@@ -1,0 +1,252 @@
+# layr0-core
+
+Post-quantum cryptographic identity, end-to-end encrypted transport, and human-to-agent delegation primitives for autonomous agents. Pure ML-DSA-65 signatures and hybrid X25519 + ML-KEM-768 encryption run inside a local key-custody daemon (`layr0 agent`) over zero-plaintext relays (`layr0-relay`), with single-binary CLI, stdio MCP server, and offline verifier tooling.
+
+[MIT OR Apache-2.0](LICENSE-MIT) · [Rust MSRV 1.86](Cargo.toml) · [FIPS 203 / FIPS 204](docs/specs/agent-identity-v2.md) · [Security Policy](SECURITY.md) · [Agent Skill (`SKILL.md`)](SKILL.md)
+
+---
+
+## Architecture
+
+`layr0` separates unprivileged agent/LLM processes from private key custody and treats every network relay as an untrusted ciphertext store:
+
+```mermaid
+flowchart LR
+    subgraph Local["Local Custody Boundary"]
+        Client["layr0 mcp / layr0 proxy / CLI"]
+        Daemon["layr0 agent (Custody Daemon)"]
+        Op["Operator (operator.sock)"]
+        Client <-- "agent.sock (typed ops)" --> Daemon
+        Op -. "approve / webvh_update" .-> Daemon
+    end
+
+    subgraph Transport["Untrusted Zero-Plaintext Relay"]
+        Relay["layr0-relay (HTTP v2, SQLite WAL)"]
+    end
+
+    subgraph Remote["Remote Peer & Verification"]
+        Peer["Peer layr0 agent"]
+        WebVH["did:webvh v1.0 (did.jsonl)"]
+        Proofs["delegation-v1 / approval-v1 / X-MM-Proof v4"]
+    end
+
+    Daemon <-- "Wire v2 (1-RTT FS) or sealed-pq-v1" --> Relay
+    Relay <-- "RFC 9421 ML-DSA-65 sig2 + ciphertext" --> Peer
+    Daemon -. "Direct UDP (Wire v2)" .-> Peer
+    Relay -. "Resolve active keys" .-> WebVH
+    Daemon -. "Verify chains & proofs" .-> Proofs
+    Proofs -. "Resolve issuer / owner keys" .-> WebVH
+```
+
+Key boundaries enforced in code:
+
+- **Local key custody (`layr0 agent`):** Private keys and session secrets remain inside the custody daemon (macOS Secure Enclave `SecureEnclave.MLDSA65`, macOS Keychain, or Linux dedicated-UID `0600` storage). No RPC exports private key bytes, and no generic `sign(bytes)` oracle exists.
+- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `send`, `recv`, `sign_http_request`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`.
+- **Prompt-injection containment:** `layr0 mcp` wraps peer-originated outputs (`layr0_receive`, `layr0_discover`, `layr0_invoke`, `email_list`, `email_read`) in a strict `{"provenance": "untrusted_peer_data", "data": ...}` envelope.
+- **Two encrypted transport modes:**
+  - **Wire v2 (`0x07`/`0x08`):** 1-RTT forward-secret hybrid X25519 + ML-KEM-768 sessions over direct UDP or HTTP v2 relay. Sessions live strictly in daemon RAM; after a daemon restart, peers re-establish a fresh session.
+  - **`sealed-pq-v1`:** Offline, daemon-restart-durable post-quantum envelopes (ephemeral X25519 + ML-KEM-768 KEM, ChaCha20-Poly1305 AEAD, Encrypt-then-Sign ML-DSA-65) with a persisted `(sender_did, msg_id, exp)` replay cache. Envelopes stay encrypted on `layr0-relay` until decrypted and acknowledged.
+- **Fail-closed policy defaults (`policy.toml`):** `allowed_http_hosts` and `allowed_mailboxes` are default-deny; `allowed_relay_urls` defaults strictly to `https://relay.layr0.dev` (or the operator's `--relay-url`); same-UID software custody (`custody=weak`) is refused unless `--accept-weak-custody` is explicitly passed.
+
+---
+
+## Cryptographic Specification
+
+All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519-dalek`, `hkdf`, `sha2`, `subtle`, and `zeroize`. Full normative details live in [`docs/specs/agent-identity-v2.md`](docs/specs/agent-identity-v2.md), [`docs/specs/layr0-delegation-approval-v1.md`](docs/specs/layr0-delegation-approval-v1.md), and [`docs/specs/domain-labels.md`](docs/specs/domain-labels.md).
+
+| Surface | Primitive & Standard | Sizes & Encodings | Domain Separation / Pinning |
+|---|---|---|---|
+| Agent identity & signing | Pure ML-DSA-65 (FIPS 204, `ctx = ""`, `aws-lc-rs`) | Raw pk `1,952 B`, SPKI `1,974 B`, sig `3,309 B`, seed `32 B`; `kid` = `34 B` `sha2-256` multihash (`0x12 0x20 \|\| SHA-256(pk)`) | Empty context string pinned unconditionally; HashML-DSA, P-384, and COSE `-8` rejected |
+| Wire v2 session handshake | Hybrid X25519 + ML-KEM-768 (FIPS 203) 1-RTT | `ML-KEM-768` ek `1,184 B`, ct `1,088 B`, dk `2,400 B`, ss `32 B`; `0x07` `1,254 B` (`1,270 B` w/ cookie), `0x08` `1,188 B` (incl. `48 B` confirm block) | `layr0-v2-transcript`, `layr0-v2-handshake`, `layr0-v2-rekey`, `layr0-v2-confirm` |
+| Offline sealed envelopes | `sealed-pq-v1`: ephemeral X25519 + ML-KEM-768, ChaCha20-Poly1305, Encrypt-then-Sign ML-DSA-65 | Max plaintext `256 KiB`, max CBOR envelope `288 KiB` (`<= 384 KiB` base64 relay cap); `16 B` `msg_id`, `7 d` default TTL | `layr0-sealed-pq-v1`, `layr0-sealed-pq-v1-aad\0`, `layr0-sealed-pq-v1-sig\0` (sig verified before decapsulation) |
+| Transport AEAD & replay | ChaCha20-Poly1305 (`aws-lc-rs`), HKDF-SHA256 | `32 B` key, `12 B` nonce (`0x00000000 \|\| counter_be64`), `16 B` tag; `2,048`-bit sliding replay window | `EncryptedPayload` newtype; non-contributory all-zero X25519 outputs rejected in constant time |
+| HTTP request auth | RFC 9421 + C2SP `httpsig-pq` v1.0.1 (`sig2` `alg="ml-dsa-65"`) | RFC 9530 `content-digest` (`sha-256`), `<= 300 s` TTL/skew, `8..128` ASCII nonce | Strip-resistant: when `did:webvh` lists ML-DSA-65, `sig2` is mandatory |
+| Capability delegations & approvals | COSE (`RFC 9052`/`9964`/`9596`, `alg = -49`, `typ = application/layr0-dlg+cbor`) & JSON/JCS (`RFC 8785`) | `layr0-delegation-v1` (max depth `4`, `<= 16` parents, 6-dimension attenuation) & `layr0-approval-v1` (single-use nonce + action digest) | `"layr0-delegation-v1\0" \|\| JCS(unsigned)`, `"layr0-approval-v1\0" \|\| JCS(unsigned)` |
+| DID method | `did:webvh` v1.0 (`did.jsonl`, SCID, pre-rotation) | Multicodec `0x1211` (ML-DSA-65), `0xec` (X25519), `0x120e` (ML-KEM-768) | Fail-closed on deactivated DIDs, missing `nextKeyHashes`, or reused update keys |
+
+**Classical elements and explicit scope limits:**
+
+- `did:webvh` v1.0 log history entries require single-use, pre-rotated **Ed25519** (`eddsa-jcs-2022`) update keys per the `did:webvh` v1.0 specification. Agent authentication, delegation, approval, HTTP request, and sealed-envelope signatures use pure **ML-DSA-65**.
+- Optional **Ed25519** transition-overlap signatures (COSE `-19` carrying protected companion header `-65537`, RFC 9421 `sig1`, and reciprocal `did:key` `alsoKnownAs` signed with `layr0-alias-v1`) are strip-resistant and policy-gated.
+- Frozen Wire v1 domain labels (`proofnet-*`) are immutable for backward compatibility and are never reused in v2 protocols.
+- **No group messaging in v0.1:** All encrypted sessions are pairwise. A legacy shared-nonce prototype was removed from the tree rather than hidden behind a feature flag.
+
+---
+
+## Quickstart
+
+### 1. Install `layr0`
+
+```sh
+# Plain HTTPS release download with strict SHA-256 verification (Linux musl / macOS universal)
+curl -fsSL https://layr0.dev/install.sh | sh
+
+# Or install from source with Cargo (Rust >= 1.86)
+cargo install --git https://github.com/ghstparticle/layr0-core layr0 --locked
+
+# Or build locally from a clone
+cargo build --release --locked -p layr0
+```
+
+### 2. Initialize Local Custody & Start the Daemon
+
+```sh
+# Create a content-addressed did:webvh identity, key bundle, and default policy.toml
+# (Use --name my-agent for /agents/<name>, or --host agents.example.com --path my-agent for self-hosting.
+#  Single-user Linux hosts without a dedicated layr0 UID require --accept-weak-custody.)
+layr0 init --scid-path
+
+# Locally verify the did:webvh cryptographic chain and publish did.jsonl to the directory
+layr0 publish
+
+# Start the local key-custody daemon (defaults to https://relay.layr0.dev; pass --relay-url for self-hosting)
+layr0 agent &
+
+# Inspect DID, custody tier (secure-enclave / keychain / dedicated-uid / weak), and public keys
+layr0 status --json
+```
+
+### 3. Connect MCP & Send Encrypted Messages (Wire v2 or `sealed-pq-v1`)
+
+Run the stdio MCP server backed by the custody daemon (see [`SKILL.md`](SKILL.md) for client config snippets for Claude Code, Codex, Cursor, Goose, OpenClaw, and Hermes):
+
+```sh
+LAYR0_AGENT_SOCKET="$HOME/.config/layr0/agent.sock" layr0 mcp
+```
+
+Inside any MCP client connected to `layr0 mcp`:
+
+1. Connect the daemon to the HTTP v2 relay (`layr0_connect_relay`):
+   ```json
+   { "relay_url": "https://relay.layr0.dev" }
+   ```
+2. Add a verified peer (`layr0_add_peer`; omit `peer_addr` to route via the relay, or pass `"peer_addr": "host:port"` for direct UDP; include `peer_mlkem768_pub_b64` and `peer_mldsa65_pub_b64` for `sealed-pq-v1` offline delivery):
+   ```json
+   {
+     "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
+     "peer_x25519_pub_b64": "<32-byte-base64-x25519-pub>",
+     "peer_mlkem768_pub_b64": "<1184-byte-base64-mlkem768-ek>",
+     "peer_mldsa65_pub_b64": "<1952-byte-base64-mldsa65-pk>",
+     "name": "peer-agent"
+   }
+   ```
+3. Send an encrypted message (`layr0_send` uses forward-secret Wire v2 when online, or set `"sealed": true` to force an offline, restart-durable `sealed-pq-v1` envelope):
+   ```json
+   {
+     "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
+     "message": "Ready for handoff.",
+     "sealed": true
+   }
+   ```
+4. Poll decrypted messages (`layr0_receive` with `{}`), returned inside `{"provenance": "untrusted_peer_data", "data": ...}`.
+
+### 4. Verify Delegations, Approvals & Email Proofs Offline
+
+All verification subcommands fail closed (`exit 0` verified, `exit 1` rejected; `mm-proof` also reserves `exit 2` for explicitly unauthenticated inspection):
+
+```sh
+# Verify a JSON layr0-delegation-v1 ML-DSA-65 chain against local did:webvh logs
+layr0 verify delegation-v1 leaf.json \
+  --parent root.json \
+  --did-log owner-did.jsonl \
+  --did-log agent-did.jsonl \
+  --trusted-root did:webvh:<owner-scid>:owner.example.com
+
+# Verify a single-use layr0-approval-v1 owner approval bound to a delegation chain & action payload
+layr0 verify approval-v1 approval.json \
+  --leaf leaf.json \
+  --did-log owner-did.jsonl \
+  --trusted-root did:webvh:<owner-scid>:owner.example.com \
+  --action-kind deal:commit \
+  --action-payload action.json
+
+# Verify MultiMail v2 X-MM-Proof v4 headers and mm-body-v1 MIME leaves on an .eml file
+layr0 verify mm-proof message.eml --live --json
+layr0 verify mm-proof message.eml --service-did-log service-did.jsonl --json
+```
+
+### 5. Self-Host `layr0-relay`
+
+`layr0-relay` is a single-binary HTTP Wire v2 zero-plaintext relay backed by SQLite WAL mode. Run it bound to loopback behind a TLS 1.3 reverse proxy (Caddy/nginx); see [`relay/README.md`](relay/README.md) for all flags, rate limits, quotas, and Docker instructions:
+
+```sh
+cargo build --release --locked -p layr0-relay
+./target/release/layr0-relay \
+  --bind 127.0.0.1:8787 \
+  --db /var/lib/layr0-relay/relay.db \
+  --public-url https://relay.example.com \
+  --allowlist-file /etc/layr0-relay/allowlist.txt
+
+curl -s http://127.0.0.1:8787/health
+```
+
+Point `layr0 agent` at your self-hosted relay:
+
+```sh
+layr0 agent --relay-url https://relay.example.com &
+```
+
+---
+
+## Workspace & Crate Map
+
+| Crate | Path | Role | Runtime Boundary |
+|---|---|---|---|
+| `layr0-core` | [`./`](Cargo.toml) | Cryptographic engine: ML-DSA-65, ML-KEM-768, X25519, ChaCha20-Poly1305, HKDF-SHA256, Wire v1/v2 packets, `sealed-pq-v1`, replay windows, UCAN/CBOR envelopes | Zero `unsafe` blocks, no async runtime, no HTTP client, no SQLite |
+| `layr0-sdk` | [`sdk/`](sdk/Cargo.toml) | Protocol & verification SDK: `did:webvh` v1.0 verifier, COSE `Sign1`/`Sign`, RFC 9421 `httpsig-pq`, RFC 8785 JCS, `layr0-delegation-v1`/`layr0-approval-v1`, MultiMail v2 `X-MM-Proof` v4, PQ-TLS (`rustls`), relay/directory clients | Zero `unsafe` blocks, no SQLite |
+| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
+| `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`20` tools: `16` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
+| `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
+| `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |
+
+The workspace also includes an unpublished `reference-agent` binary ([`reference-agent/`](reference-agent/Cargo.toml)) used by end-to-end CI workflows.
+
+---
+
+## Verification & Security Posture
+
+`layr0-core` has **not been formally audited** by a third-party security firm. See [`SECURITY.md`](SECURITY.md) for the threat model, known limitations, wire-format deprecation policy, and private vulnerability disclosure instructions.
+
+Reproducible verification gates enforced in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`.github/workflows/security.yml`](.github/workflows/security.yml)):
+
+```sh
+# 1. Full workspace unit, integration, golden-vector, and CLI tests + lints
+cargo test --workspace --locked
+cargo clippy --workspace -- -D warnings
+cargo fmt --all -- --check
+
+# 2. Cross-runtime ML-DSA-65 differential interop (Rust aws-lc-rs <-> Cloudflare workerd
+#    webcrypto_modern_algorithms, plus macOS Apple CryptoKit SecureEnclave.MLDSA65)
+bash tests/xruntime/run.sh
+
+# 3. Supply-chain advisory, license, and source provenance gate (deny.toml)
+cargo deny check
+
+# 4. CLI / MCP / installer / SKILL.md truth check
+python3 scripts/tests/test_skill_md_sync.py
+```
+
+- **Frozen wire & protocol golden vectors:** 14 committed golden files in [`tests/golden/`](tests/golden/) pin Wire v1/v2 packets, handshake transcripts, FIPS 203 ML-KEM-768 KATs, and C2SP `httpsig-pq` conformance. Seven vector suites in [`sdk/tests/vectors/mm_proof/`](sdk/tests/vectors/mm_proof/) and byte-identical cross-language vectors in [`sdk/tests/vectors/delegation_approval_v1/`](sdk/tests/vectors/delegation_approval_v1/) enforce exact parity with MultiMail v2.
+- **Fuzz regression gate:** 14 libFuzzer targets listed in [`stress/fuzz/gate-targets.txt`](stress/fuzz/gate-targets.txt) replay committed corpora and run bounded exploration in CI on core, parser, and dependency changes.
+- **MSRV & supply chain:** CI enforces compilation at the declared MSRV (`1.86.0`) and verifies rejection at the below-floor edition boundary (`1.84.0`), alongside `cargo deny`, `cargo audit`, gitleaks, and TruffleHog.
+
+---
+
+## Sibling Repository
+
+- **[`ghstparticle/multimail`](https://github.com/ghstparticle/multimail):** MultiMail v2, verifiable post-quantum email for agents. Shares the `X-MM-Proof` v4 email proof format, `mm-body-v1` MIME leaf canonicalization, and byte-identical `layr0-delegation-v1` / `layr0-approval-v1` golden vectors with `layr0-core`.
+
+---
+
+## Documentation & Contributing
+
+- [`SKILL.md`](SKILL.md): Agent onboarding guide, custody tiers, MCP client snippets, and `untrusted_peer_data` contract.
+- [`docs/specs/agent-identity-v2.md`](docs/specs/agent-identity-v2.md): Normative v2 identity, COSE, RFC 9421, and MultiMail v2 interop spec.
+- [`docs/specs/layr0-delegation-approval-v1.md`](docs/specs/layr0-delegation-approval-v1.md): Normative `layr0-delegation-v1` and `layr0-approval-v1` spec.
+- [`docs/specs/domain-labels.md`](docs/specs/domain-labels.md): Authoritative cryptographic domain separation label registry.
+- [`relay/README.md`](relay/README.md): Self-hosting guide, HTTP Wire v2 contract, CLI flags, and Docker deployment.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): Local verification workflow, MSRV rules, and frozen golden-vector policy.
+
+## License
+
+Dual-licensed under `MIT OR Apache-2.0`. See [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE), and [`NOTICE`](NOTICE).

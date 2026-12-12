@@ -1,0 +1,480 @@
+//! Closed typed CBOR RPC protocol between clients (`layr0 mcp`, `layr0 proxy`,
+//! CLI subcommands) and the `layr0 agent` custody daemon (KTD8 / R17).
+//!
+//! Security invariants enforced by the type system:
+//! - NO key-export operation exists.
+//! - NO generic `sign(bytes)` oracle exists.
+//! - `#[serde(deny_unknown_fields)]` rejects unknown or smuggled fields fail-closed.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use layr0_sdk::agent_card::Capability;
+
+use crate::custody::CustodyLevel;
+
+/// Wire protocol version byte prefixed before every socket frame.
+pub const SOCKET_PROTOCOL_VERSION: u8 = 1;
+
+/// Maximum CBOR RPC frame payload size (4 MiB).
+pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Closed set of typed operations accepted by `layr0 agent`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AgentOp {
+    /// Inspect daemon identity, custody level, wire versions, and peer counts.
+    Status,
+
+    /// Connect the daemon to an authorized Layr0 Wire v2 HTTP relay.
+    ConnectRelay { relay_url: String },
+
+    /// Register a peer and initiate a wire v2 hybrid X25519+ML-KEM-768 handshake.
+    Connect {
+        peer_did: String,
+        peer_x25519_pub_b64: String,
+        #[serde(default)]
+        peer_wire_versions: Vec<u16>,
+        /// Optional UDP endpoint (`host:port`) for direct peer-to-peer delivery.
+        #[serde(default)]
+        peer_addr: Option<String>,
+        /// Optional base64-encoded 1,184-byte ML-KEM-768 encapsulation key for `sealed-pq-v1` offline delivery.
+        #[serde(default)]
+        peer_mlkem768_pub_b64: Option<String>,
+        /// Optional base64-encoded 1,952-byte ML-DSA-65 public key for verifying inbound `sealed-pq-v1` envelopes.
+        #[serde(default)]
+        peer_mldsa65_pub_b64: Option<String>,
+    },
+
+    /// Encrypt and transmit an application payload over an established session, or
+    /// asynchronously via a `sealed-pq-v1` offline post-quantum envelope over the relay.
+    Send {
+        peer_did: String,
+        #[serde(with = "serde_bytes_vec")]
+        payload: Vec<u8>,
+        /// Delivery mode control:
+        /// - `Some(true)`: force asynchronous `sealed-pq-v1` offline envelope over HTTP v2 relay.
+        /// - `Some(false)`: strict forward-secret Wire v2 ONLY (forbid silent fallback to `sealed-pq-v1`).
+        /// - `None` (default): prefer interactive Wire v2; automatically fall back to `sealed-pq-v1`
+        ///   if the peer is offline, has a pinned ML-KEM-768 key, and `policy.allow_sealed_fallback` is true.
+        #[serde(default)]
+        sealed: Option<bool>,
+    },
+
+    /// Drain decrypted inbound messages queued by the daemon's session manager.
+    Recv {
+        #[serde(default)]
+        max_messages: Option<usize>,
+    },
+
+    /// Sign an outbound HTTP request with RFC 9421 `sig2` (`ml-dsa-65`) + optional `sig1` (`ed25519`).
+    SignHttpRequest {
+        method: String,
+        target_uri: String,
+        #[serde(with = "serde_bytes_vec", default)]
+        body: Vec<u8>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        signature_agent_url: Option<String>,
+    },
+
+    /// Issue a policy-checked v2 COSE delegation (`COSE_Sign1` or overlap `COSE_Sign`).
+    IssueDelegation {
+        aud: String,
+        sub: String,
+        cmd: String,
+        #[serde(default)]
+        pol: Vec<Vec<String>>,
+        ttl_secs: u64,
+        #[serde(default)]
+        prf: Vec<String>,
+        #[serde(default)]
+        meta: Option<BTreeMap<String, String>>,
+        #[serde(default)]
+        dual_sign: bool,
+    },
+
+    /// Issue a policy-gated pure ML-DSA-65 `COSE_Sign1 -49` `/email/send` delegation
+    /// bound to a configured MultiMail mailbox and service DID (PR4a).
+    IssueEmailDelegation {
+        mailbox: String,
+        ttl_secs: u64,
+        #[serde(default)]
+        service_did: Option<String>,
+    },
+
+    /// Sign an A2A Agent Card using RFC 8785 JCS + detached JWS (`ML-DSA-65` + optional `Ed25519`).
+    SignCard {
+        name: String,
+        description: String,
+        #[serde(default)]
+        capabilities: Vec<Capability>,
+        #[serde(default)]
+        oversight_mode: Option<String>,
+        #[serde(default)]
+        supported_message_types: Vec<String>,
+        #[serde(default)]
+        groups: Vec<String>,
+    },
+
+    /// Perform a pre-rotated `did:webvh` log update (key rotation or legacy alias bind).
+    /// Requires `operator.sock` + either isolated operator UID or out-of-band `operator_secret`.
+    WebvhUpdate {
+        action: WebvhUpdateAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_secret: Option<String>,
+    },
+
+    /// Operator approval or denial for a parked out-of-policy request.
+    /// Requires `operator.sock` + either isolated operator UID or out-of-band `operator_secret`.
+    Approve {
+        approval_id: String,
+        allow: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_secret: Option<String>,
+    },
+
+    /// Encrypt and transmit an application payload carrying an owner-issued
+    /// `layr0-delegation-v1` chain (and optional `layr0-approval-v1` record) over
+    /// Wire v2 or `sealed-pq-v1`. Agent custody NEVER signs or mints owner records.
+    SendAuthorized {
+        peer_did: String,
+        #[serde(with = "serde_bytes_vec")]
+        payload: Vec<u8>,
+        #[serde(default)]
+        sealed: Option<bool>,
+        /// Optional raw JSON string of a `layr0-delegation-v1` record or `{ leaf, parents }` bundle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_delegation_json: Option<String>,
+        /// Optional raw JSON string of a `layr0-approval-v1` record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_approval_json: Option<String>,
+        /// When `true` and `owner_delegation_json` is `None`, read and attach the
+        /// operator-provisioned `<state_dir>/owner_delegation.json` bundle (read-only).
+        #[serde(default)]
+        attach_owner_delegation: bool,
+        /// Optional concrete `<domain>:<action>` kind bound to `owner_approval_json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_kind: Option<String>,
+        /// Optional canonical JSON action payload bound to `owner_approval_json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_payload_json: Option<String>,
+        /// Optional concrete action resource bound to `owner_approval_json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_resource: Option<String>,
+        /// Optional monetary amount in minor currency units bound to `owner_approval_json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_amount_minor: Option<u64>,
+        /// Optional ISO-4217 uppercase 3-letter currency bound to `owner_approval_json`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_currency: Option<String>,
+    },
+
+    /// Read the operator-provisioned read-only `<state_dir>/owner_delegation.json`
+    /// chain bundle (if present) and configured `trusted_owner_roots`. Never writes
+    /// or signs any owner delegation.
+    GetOwnerDelegation,
+
+    /// Verify a `layr0-delegation-v1` pure ML-DSA-65 chain against operator-configured
+    /// `trusted_owner_roots` (empty = fail-closed) and verified `did:webvh` logs
+    /// (`WebvhKeyResolverV1`).
+    VerifyDelegationV1 {
+        /// Raw JSON string of the leaf `layr0-delegation-v1` record (`<= 32 KiB`).
+        leaf_json: String,
+        /// Optional raw JSON strings of parent `layr0-delegation-v1` records (`<= 16`).
+        #[serde(default)]
+        parents_json: Vec<String>,
+        /// Optional inline `did.jsonl` logs verified via `verify_did_log` (deactivated logs always fail closed).
+        #[serde(default)]
+        did_logs: Vec<String>,
+        /// Optional required leaf subject DID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_subject: Option<String>,
+        /// Optional required root owner DID (must also belong to policy `trusted_owner_roots`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_owner_did: Option<String>,
+        /// Optional clock skew tolerance (`0..=300`, default `0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock_skew_secs: Option<u64>,
+    },
+
+    /// Verify a `layr0-approval-v1` pure ML-DSA-65 human-owner approval bound to a
+    /// `layr0-delegation-v1` chain, atomically checking and persisting `approval.nonce`
+    /// to `<state_dir>/approval_nonces.cbor` ONLY AFTER cryptographic verification succeeds.
+    VerifyApprovalV1 {
+        /// Raw JSON string of the `layr0-approval-v1` record (`<= 32 KiB`).
+        approval_json: String,
+        /// Raw JSON string of the leaf `layr0-delegation-v1` record (`<= 32 KiB`).
+        leaf_json: String,
+        /// Optional raw JSON strings of parent `layr0-delegation-v1` records (`<= 16`).
+        #[serde(default)]
+        parents_json: Vec<String>,
+        /// Optional inline `did.jsonl` logs verified via `verify_did_log` (deactivated logs always fail closed).
+        #[serde(default)]
+        did_logs: Vec<String>,
+        /// Required concrete `<domain>:<action>` kind (wildcards forbidden).
+        action_kind: String,
+        /// Expected 64-hex lowercase SHA-256 action digest (exclusive with `action_payload_json`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_digest: Option<String>,
+        /// Canonical JSON action payload (`SHA-256(JCS(payload))`; exclusive with `action_digest`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_payload_json: Option<String>,
+        /// Optional required acting agent DID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_agent_did: Option<String>,
+        /// Optional required root owner DID (must also belong to policy `trusted_owner_roots`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_owner_did: Option<String>,
+        /// Optional concrete action resource (wildcard `*` rejected).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_resource: Option<String>,
+        /// Optional monetary amount in minor currency units.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_amount_minor: Option<u64>,
+        /// Optional ISO-4217 uppercase 3-letter currency.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_currency: Option<String>,
+        /// Optional clock skew tolerance (`0..=300`, default `0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock_skew_secs: Option<u64>,
+    },
+}
+
+impl AgentOp {
+    /// Stable short operation name used in `audit.jsonl` entries.
+    pub const fn op_name(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::ConnectRelay { .. } => "connect_relay",
+            Self::Connect { .. } => "connect",
+            Self::Send { .. } => "send",
+            Self::Recv { .. } => "recv",
+            Self::SignHttpRequest { .. } => "sign_http_request",
+            Self::IssueDelegation { .. } => "issue_delegation",
+            Self::IssueEmailDelegation { .. } => "issue_email_delegation",
+            Self::SignCard { .. } => "sign_card",
+            Self::WebvhUpdate { .. } => "webvh_update",
+            Self::Approve { .. } => "approve",
+            Self::SendAuthorized { .. } => "send_authorized",
+            Self::GetOwnerDelegation => "get_owner_delegation",
+            Self::VerifyDelegationV1 { .. } => "verify_delegation_v1",
+            Self::VerifyApprovalV1 { .. } => "verify_approval_v1",
+        }
+    }
+}
+
+/// Allowed `did:webvh` log mutations.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebvhUpdateAction {
+    /// Rotate the primary ML-DSA-65 signing key via a single-use pre-rotated update key.
+    RotateMldsa65,
+    /// Bind the optional legacy Ed25519 `did:key` alias with a reciprocal `layr0-alias-v1` proof.
+    BindLegacyAlias,
+}
+
+/// Decrypted message returned by `AgentOp::Recv`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DaemonInboxMessage {
+    pub from_did: String,
+    #[serde(with = "serde_bytes_vec")]
+    pub payload: Vec<u8>,
+    pub received_at: String,
+    pub wire_version: u16,
+    /// `true` when delivered via an asynchronous `sealed-pq-v1` offline envelope.
+    #[serde(default)]
+    pub sealed: bool,
+    /// Optional daemon-computed JSON verification summary when the inbound message
+    /// carried a `layr0-authorized-message-v1` (`layr0-delegation-v1` / `layr0-approval-v1`) bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_auth_json: Option<String>,
+}
+
+/// Typed response envelope returned by `layr0 agent`. Never contains private key material.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum AgentResponse {
+    Status {
+        did: String,
+        kid: String,
+        legacy_did: Option<String>,
+        mldsa65_pub_b64: String,
+        x25519_pub_b64: String,
+        /// Base64-encoded 1,184-byte ML-KEM-768 encapsulation key for `sealed-pq-v1` offline delivery.
+        #[serde(default)]
+        mlkem768_pub_b64: String,
+        legacy_ed25519_pub_b64: Option<String>,
+        custody_level: CustodyLevel,
+        wire_versions: Vec<u16>,
+        require_pq: bool,
+        listen_addr: String,
+        peer_count: usize,
+        pinned_v2_peers: usize,
+        pending_approvals: Vec<String>,
+        protocol_version: u8,
+        /// Daemon-owned 26-char Crockford Base32 ULID session ID assigned to the caller.
+        #[serde(default)]
+        session_id: String,
+        /// Bound mailboxes configured in `policy.toml` (`allowed_mailboxes`).
+        #[serde(default)]
+        allowed_mailboxes: Vec<String>,
+        /// Configured MultiMail v2 service DID (`multimail_service_did`), if any.
+        #[serde(default)]
+        multimail_service_did: Option<String>,
+        /// Connected HTTP v2 relay origin URL, if any.
+        #[serde(default)]
+        relay_url: Option<String>,
+        /// Operator-configured trusted owner root DIDs (empty = fail-closed).
+        #[serde(default)]
+        trusted_owner_roots: Vec<String>,
+        /// `true` when a read-only operator-provisioned `<state_dir>/owner_delegation.json` exists.
+        #[serde(default)]
+        has_owner_delegation: bool,
+    },
+
+    RelayConnected {
+        relay_url: String,
+        status: String,
+    },
+
+    Connected {
+        peer_did: String,
+        peer_id: u32,
+        wire_version: u16,
+        session_ready: bool,
+    },
+
+    Sent {
+        peer_did: String,
+        bytes_sent: usize,
+        packets_sent: usize,
+        wire_version: u16,
+        /// `true` when delivered via an asynchronous `sealed-pq-v1` offline envelope.
+        #[serde(default)]
+        sealed: bool,
+    },
+
+    Received {
+        messages: Vec<DaemonInboxMessage>,
+    },
+
+    SignedHttpRequest {
+        #[serde(default)]
+        did: String,
+        /// Daemon-owned 26-char Crockford Base32 ULID covered as `layr0-session` in `sig2`.
+        #[serde(default)]
+        session_id: String,
+        content_digest: String,
+        date: String,
+        signature_input: String,
+        signature: String,
+        signature_agent: Option<String>,
+    },
+
+    DelegationIssued {
+        #[serde(with = "serde_bytes_vec")]
+        cose_bytes: Vec<u8>,
+        dual_signed: bool,
+    },
+
+    CardSigned {
+        card_json: String,
+    },
+
+    WebvhUpdated {
+        did: String,
+        version_id: String,
+        kid: String,
+        did_jsonl: String,
+    },
+
+    Approved {
+        approval_id: String,
+        allow: bool,
+    },
+
+    PendingApproval {
+        approval_id: String,
+        reason: String,
+    },
+
+    OwnerDelegation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_json: Option<String>,
+        #[serde(default)]
+        trusted_owner_roots: Vec<String>,
+    },
+
+    DelegationVerified {
+        result_json: String,
+    },
+
+    ApprovalVerified {
+        result_json: String,
+    },
+
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+mod serde_bytes_vec {
+    use base64::prelude::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
+        } else {
+            serializer.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesOrB64;
+
+        impl<'de> serde::de::Visitor<'de> for BytesOrB64 {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("CBOR byte string, byte sequence, or base64 string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                BASE64_STANDARD.decode(v).map_err(E::custom)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesOrB64)
+    }
+}

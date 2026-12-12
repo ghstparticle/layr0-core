@@ -1,0 +1,161 @@
+name: reference-agent-release-check
+
+concurrency:
+  group: ref-agent-release-check
+  cancel-in-progress: false
+
+# One bounded owner-authorized check; no cron and no workflow enabling.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_reserved_pair:
+        description: "Use the existing reserved E2E pair for five live register/setup/echo rounds"
+        required: true
+        type: boolean
+        default: false
+
+# U4 (plan 2026-07-01-001): least-privilege — this workflow carries staging
+# secrets; it must also never hold write
+# scope on the repo.
+permissions:
+  contents: read
+
+jobs:
+  staging-round-trip:
+    name: staging round-trip
+    # Note for contributors: this test hits live relay.layr0.dev and
+    # directory.layr0.dev, registering fixed allowlisted staging test
+    # identities. If the staging infrastructure is down, this test will fail.
+    # Live staging and secrets are separate from ordinary PR gating. Keep the
+    # existing nightly coverage and allow explicit manual validation.
+    if: github.event_name == 'workflow_dispatch' && inputs.confirm_reserved_pair
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUST_LOG: info
+      # Hard-fail ceiling — matches docs/benchmarks/2026-04-14-t2fm-baseline.md.
+      T2FM_HARD_FAIL_MS: 15000
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          # Explicit: with a SHA ref the action can no longer infer the
+          # toolchain from the @ref name (it reads @stable/@1.x from the ref).
+          toolchain: stable
+          components: clippy
+
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-ref-agent-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ref-agent-
+            ${{ runner.os }}-cargo-
+
+      - name: Build reference-agent (release for realistic T2FM)
+        run: cargo build --locked --release -p reference-agent
+
+      - name: Clippy (reference-agent, deny warnings)
+        run: cargo clippy --locked -p reference-agent --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --locked -p reference-agent --lib
+
+      - name: Build live test binary without staging secrets
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p reference-agent --test e2e --no-run --message-format=json > build-e2e.json
+          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "e2e" and .executable != null) | .executable' build-e2e.json)
+          [ -x "$binary" ]
+          printf 'E2E_TEST_BINARY=%s\n' "$binary" >> "$GITHUB_ENV"
+
+      - name: Build reserved inbox safeguard
+        run: cargo build --locked -p layr0-sdk --example reserved_inbox_preflight
+
+      - name: Check reserved inboxes without acknowledgments
+        env:
+          LAYR0_APPROVED_LIVE_VERIFY: existing-reserved-e2e-pair
+          E2E_ALICE_SEED: ${{ secrets.E2E_ALICE_SEED }}
+          E2E_BOB_SEED: ${{ secrets.E2E_BOB_SEED }}
+        run: timeout 40s target/debug/examples/reserved_inbox_preflight
+
+      - name: Staging health preflight
+        id: preflight
+        env:
+          E2E_ALICE_SEED: ${{ secrets.E2E_ALICE_SEED }}
+          E2E_BOB_SEED: ${{ secrets.E2E_BOB_SEED }}
+        run: |
+          set -euo pipefail
+          # Additive classification layer (U3): probe directory reachability +
+          # the two E2E DIDs' allowlist membership BEFORE the round-trip, so a
+          # red here means "staging down or E2E DID dropped from allowlist",
+          # not a transport regression. It never substitutes for the round-trip.
+          "$E2E_TEST_BINARY" --ignored --nocapture staging_health_preflight | tee preflight.log
+          # The test prints a structured {"preflight":...} line; require the
+          # healthy form. A non-healthy class panics the test (non-zero exit)
+          # before we get here, but assert the line too for an explicit signal.
+          if ! grep -E '^\{"preflight":"ok"\}' preflight.log >/dev/null; then
+            echo "::error::staging preflight did not report healthy"
+            grep -E '^\{"preflight":' preflight.log || true
+            exit 1
+          fi
+          echo "preflight OK: staging reachable and both E2E DIDs allowlisted"
+
+      - name: Run in-process e2e against staging
+        id: e2e
+        env:
+          E2E_ALICE_SEED: ${{ secrets.E2E_ALICE_SEED }}
+          E2E_BOB_SEED: ${{ secrets.E2E_BOB_SEED }}
+        run: |
+          set -euo pipefail
+          # The `#[ignore]` e2e test is the source of truth — it spins both
+          # sides in one process, which is how the rest of the plan uses
+          # the binary too.
+          : > e2e.log
+          for round in 1 2 3 4 5; do
+            round_log="e2e-round-${round}.log"
+            timeout 90s "$E2E_TEST_BINARY" --ignored --nocapture staging_round_trip | tee "$round_log"
+            connections=$(grep -c 'relay WebSocket connected' "$round_log" || true)
+            [ "$connections" -ge 2 ] || { echo "::error::round ${round} did not observe both WebSockets"; exit 1; }
+            cat "$round_log" >> e2e.log
+          done
+
+      - name: Extract T2FM JSON and enforce hard-fail ceiling
+        run: |
+          set -euo pipefail
+          grep -E '^\{"ok":' e2e.log | jq -s '.' > acceptance.json
+          jq -e --argjson ceiling "$T2FM_HARD_FAIL_MS" 'length == 5 and all(.[]; .ok == true and (.duration_ms | type == "number" and . >= 0 and . == floor and . < $ceiling))' acceptance.json >/dev/null
+          connections=$(grep -c 'relay WebSocket connected' e2e.log || true)
+          [ "$connections" -ge 10 ] || { echo "::error::ten real WebSocket connections were not observed"; exit 1; }
+          jq '.[-1]' acceptance.json > t2fm.json
+          echo "Five reserved-pair encrypted round trips passed within the per-round ceiling"
+
+      - name: Upload T2FM artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: t2fm-${{ github.run_id }}
+          path: |
+            preflight.log
+            e2e.log
+            t2fm.json
+            acceptance.json
+          retention-days: 30
+
+      - name: On failure, dump last 50 log lines
+        if: failure()
+        run: |
+          echo "::group::preflight.log (tail -50)"
+          tail -n 50 preflight.log 2>/dev/null || echo "(no preflight.log)"
+          echo "::endgroup::"
+          echo "::group::e2e.log (tail -50)"
+          tail -n 50 e2e.log 2>/dev/null || echo "(no e2e.log)"
+          echo "::endgroup::"
+

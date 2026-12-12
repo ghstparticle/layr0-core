@@ -1,0 +1,18 @@
+{
+  "alice_eph_seed": 51,
+  "alice_static_seed": 17,
+  "bob_eph_seed": 68,
+  "bob_static_seed": 34,
+  "expected_confirm_key_hex": "ed2dbcf6f4e95cf3e80faf7e270b613815968c61bf520be44671778c1dae3d58",
+  "expected_confirm_tag_hex": "90887325d3dcd3c1ca7020c7a7d1862c0069f672cdc28c1e06477418688deb9a",
+  "expected_initiator_recv_hex": "aa7b07ea0cb945676f1ddfa493e4fb03c350368067850adb84c4252c6ca3852c",
+  "expected_initiator_send_hex": "5eb6b584348128c0938cb3eff9f67d8e9faf14a8cb957d0d99558ec89054526e",
+  "expected_rekey_recv_hex": "43933d2a477b9265d07c0976980a95769c1b8851e16c3d68415efd558af5f2a4",
+  "expected_rekey_send_hex": "3c7dcff01453d2242e849680eccaad772fa749b502419ecf4266a2946c3f6156",
+  "expected_transcript_hash_hex": "fbbc3e4cce331da8265db27acb75a1f7341b2789339408e28508496b247dd1ce",
+  "mlkem_ct_fill": 165,
+  "mlkem_ek_fill": 90,
+  "mlkem_ss_hex": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+  "offered_versions": 3,
+  "selected_version": 2
+}

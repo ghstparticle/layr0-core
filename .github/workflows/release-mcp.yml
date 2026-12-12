@@ -1,0 +1,213 @@
+name: Release layr0 MCP
+
+# `mcp-v*` tags produce the four native archives consumed by mcp/install.sh.
+# A workflow_dispatch run validates the version and builds every artifact, but
+# the release job remains tag-push-only so dry runs cannot create a release.
+
+on:
+  push:
+    tags:
+      - "mcp-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "MCP version to validate against mcp/Cargo.toml (for example 0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate-release:
+    name: Validate MCP release intent
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.release.outputs.release_tag }}
+      should_release: ${{ steps.release.outputs.should_release }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Assert tag and crate version match
+        id: release
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          crate_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' mcp/Cargo.toml | head -n 1)"
+          [ -n "$crate_version" ] || {
+            echo "::error::could not read mcp/Cargo.toml package version"
+            exit 1
+          }
+
+          expected_tag="mcp-v${crate_version}"
+          candidate_tag="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            candidate_tag="mcp-v${DISPATCH_VERSION}"
+          fi
+
+          is_release_candidate() {
+            case "$1" in
+              mcp-v*) [ "$1" = "$expected_tag" ] ;;
+              *) return 1 ;;
+            esac
+          }
+
+          is_release_candidate "$expected_tag" || exit 1
+          if is_release_candidate "py-v${crate_version}"; then
+            echo "::error::Python tag unexpectedly passed the MCP predicate"
+            exit 1
+          fi
+          if is_release_candidate "mcp-v${crate_version}-mismatch"; then
+            echo "::error::mismatched MCP tag unexpectedly passed the predicate"
+            exit 1
+          fi
+
+          if ! is_release_candidate "$candidate_tag"; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "::error::release tag ${candidate_tag} must equal ${expected_tag}"
+            exit 1
+          fi
+
+          echo "Validated ${candidate_tag} against mcp/Cargo.toml"
+          {
+            echo "release_tag=${candidate_tag}"
+            echo "should_release=true"
+            echo "version=${crate_version}"
+          } >> "$GITHUB_OUTPUT"
+
+  conformance:
+    name: Conformance + state-boundary gate
+    needs: validate-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          toolchain: stable
+      - name: No ignored normative cases
+        run: |
+          if grep -rn '#\[ignore' mcp/tests mcp/src; then
+            echo "::error::ignored test found — the conformance gate runs everything"
+            exit 1
+          fi
+      # U5 (GHST-1156): a release artifact ships only behind the full
+      # binary-level protocol matrix and the encrypted state-boundary suite.
+      # No live-network dependency — loopback and pipes only.
+      - name: Conformance + idempotency + ownership + state boundary
+        run: >-
+          cargo test -p layr0-mcp --locked
+          --test mcp_conformance --test mcp_idempotency
+          --test owner_exclusivity --test mcp_a2a_state_boundary
+
+  package:
+    name: Package manifest gate
+    needs: validate-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          toolchain: stable
+      - name: Create package without registry verification
+        run: cargo package -p layr0-mcp --no-verify --locked
+      - name: Build workspace-backed MCP crate
+        run: cargo build -p layr0-mcp --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: validate-release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-14
+            target: aarch64-apple-darwin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build -p layr0-mcp --release --locked --target "${{ matrix.target }}"
+      - name: Archive and checksum
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive="layr0-mcp-${VERSION}-${TARGET}.tar.gz"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          cp "target/${TARGET}/release/layr0-mcp" LICENSE-MIT LICENSE-APACHE NOTICE "$stage/"
+          chmod 0755 "$stage/layr0-mcp"
+          mkdir -p dist
+          tar -C "$stage" -czf "dist/${archive}" layr0-mcp LICENSE-MIT LICENSE-APACHE NOTICE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "$archive" > "${archive}.sha256" && sha256sum -c "${archive}.sha256")
+          else
+            (cd dist && shasum -a 256 "$archive" > "${archive}.sha256" && shasum -a 256 -c "${archive}.sha256")
+          fi
+      - name: Upload release artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: layr0-mcp-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub release
+    needs: [validate-release, conformance, package, build]
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/mcp-v') &&
+      needs.validate-release.outputs.should_release == 'true' &&
+      (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums and artifact count
+        run: |
+          set -euo pipefail
+          archive_count="$(find dist -type f -name '*.tar.gz' | wc -l | tr -d ' ')"
+          checksum_count="$(find dist -type f -name '*.sha256' | wc -l | tr -d ' ')"
+          [ "$archive_count" -eq 4 ]
+          [ "$checksum_count" -eq 4 ]
+          while IFS= read -r checksum; do
+            (cd "$(dirname "$checksum")" && sha256sum -c "$(basename "$checksum")")
+          done < <(find dist -type f -name '*.sha256' -print)
+      - name: Create release and upload artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.release_tag }}
+        run: >-
+          gh release create "$RELEASE_TAG"
+          dist/*.tar.gz dist/*.sha256
+          --repo "$GITHUB_REPOSITORY"
+          --verify-tag
+          --title "layr0 MCP ${RELEASE_TAG#mcp-v}"
+          --generate-notes

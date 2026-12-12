@@ -1,0 +1,15 @@
+# Known Public Claims — intentional, suppress these matches
+# These are facts the org advertises publicly on purpose. A content match whose
+# matched text also matches one of these patterns is SUPPRESSED (not a finding).
+#
+# Format: one extended-regex/PCRE pattern per line (left of `|`), then `| reason`.
+# The `| reason` is documentation only — the script matches on the pattern.
+#
+# Suppression is PER-PATTERN, not per-file: a file that contains an allowlisted
+# "Lean 4" still flags on any co-located non-allowlisted term.
+# Keep this list TIGHT — every entry weakens the gate by exactly one pattern.
+# Blank lines and lines starting with # are ignored.
+
+\bLean 4\b | Formal-verification claim is advertised publicly at multimail.dev/verified
+\bCloudflare Workers\b | layr0 runs on Cloudflare Workers — publicly documented deployment stack
+proofs/lakefile\.lean | layr0-infra Lean build path referenced in CI; Lean 4 proofs are an advertised public claim

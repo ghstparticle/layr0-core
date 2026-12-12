@@ -1,0 +1,24 @@
+# Standalone harness crate (detached from the layr0-core workspace via the empty
+# [workspace] table) so it never perturbs the main build/CI. Path-deps the crate
+# under test.
+[package]
+name = "layr0-stress"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "layr0-stress"
+path = "src/main.rs"
+
+[dependencies]
+layr0-core = { path = "../.." }
+rand = "0.8"
+rand_chacha = "0.3"
+libc = "0.2"   # setrlimit(RLIMIT_AS) for the OOM backstop (orchestrator-owned guard)
+
+[profile.release]
+panic = "unwind"   # the runner relies on catch_unwind; never abort

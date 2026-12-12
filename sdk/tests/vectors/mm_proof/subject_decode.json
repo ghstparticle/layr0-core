@@ -1,0 +1,152 @@
+{
+  "description": "Deterministic §5.5 header unfolding & RFC 2047 Subject decoding vectors",
+  "cases": [
+    {
+      "name": "plain_ascii_trimmed",
+      "raw": "  Quarterly security report \t ",
+      "expected_valid": true,
+      "expected_decoded": "Quarterly security report",
+      "expected_error_tag": null
+    },
+    {
+      "name": "empty_subject",
+      "raw": "  \t  ",
+      "expected_valid": true,
+      "expected_decoded": "",
+      "expected_error_tag": null
+    },
+    {
+      "name": "folded_multiline_ascii",
+      "raw": "Quarterly security\r\n report for\r\n\tQ4",
+      "expected_valid": true,
+      "expected_decoded": "Quarterly security report for\tQ4",
+      "expected_error_tag": null
+    },
+    {
+      "name": "utf8_b_encoding",
+      "raw": "=?UTF-8?B?Q2Fmw6kg4piV?=",
+      "expected_valid": true,
+      "expected_decoded": "Café ☕",
+      "expected_error_tag": null
+    },
+    {
+      "name": "utf8_q_encoding",
+      "raw": "=?utf-8?q?Hello_Caf=C3=A9?=",
+      "expected_valid": true,
+      "expected_decoded": "Hello Café",
+      "expected_error_tag": null
+    },
+    {
+      "name": "iso_8859_1_q_encoding",
+      "raw": "=?ISO-8859-1?Q?Caf=E9?=",
+      "expected_valid": true,
+      "expected_decoded": "Café",
+      "expected_error_tag": null
+    },
+    {
+      "name": "windows_1252_q_encoding",
+      "raw": "=?windows-1252?Q?Budget:_=80500?=",
+      "expected_valid": true,
+      "expected_decoded": "Budget: €500",
+      "expected_error_tag": null
+    },
+    {
+      "name": "us_ascii_q_encoding",
+      "raw": "=?US-ASCII?Q?Status=3A_OK?=",
+      "expected_valid": true,
+      "expected_decoded": "Status: OK",
+      "expected_error_tag": null
+    },
+    {
+      "name": "adjacent_encoded_words_folded",
+      "raw": "=?UTF-8?B?UXVhcnRlcmx5IHNlY3VyaXR5IHJlcG9ydA==?=\r\n =?UTF-8?Q?_(=C2=A74)?=",
+      "expected_valid": true,
+      "expected_decoded": "Quarterly security report (§4)",
+      "expected_error_tag": null
+    },
+    {
+      "name": "mixed_plain_and_encoded_words",
+      "raw": "Re: =?UTF-8?Q?caf=C3=A9?= =?UTF-8?B?IOKYlQ==?= meeting",
+      "expected_valid": true,
+      "expected_decoded": "Re: café ☕ meeting",
+      "expected_error_tag": null
+    },
+    {
+      "name": "reject_encoded_crlf",
+      "raw": "=?UTF-8?B?SGVsbG8NCldvcmxk?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_encoded_trailing_lf",
+      "raw": "=?UTF-8?Q?Hello=0A?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_encoded_nul",
+      "raw": "=?UTF-8?Q?Hello=00World?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_bare_lf",
+      "raw": "Hello\n World",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_unfolded_crlf_without_wsp",
+      "raw": "Hello\r\nWorld",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_unknown_charset",
+      "raw": "=?KOI8-R?B?SGVsbG8=?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "UnsupportedCharset"
+    },
+    {
+      "name": "reject_invalid_utf8_in_encoded_word",
+      "raw": "=?UTF-8?Q?=FF=FE?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "InvalidCharsetBytes"
+    },
+    {
+      "name": "reject_non_ascii_in_us_ascii_word",
+      "raw": "=?US-ASCII?Q?=80?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "InvalidCharsetBytes"
+    },
+    {
+      "name": "reject_non_canonical_b64_pad_bits_2eq",
+      "raw": "=?utf-8?B?QR==?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_non_canonical_b64_pad_bits_1eq",
+      "raw": "=?utf-8?B?QUJ=?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    },
+    {
+      "name": "reject_utf8_7_byte_euro_encoded_word",
+      "raw": "=?€?=",
+      "expected_valid": false,
+      "expected_decoded": null,
+      "expected_error_tag": "MalformedSubject"
+    }
+  ]
+}

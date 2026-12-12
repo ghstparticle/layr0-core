@@ -1,0 +1,29 @@
+# Targets used by the conditional security-change CI gate (GHST-662). Single
+# source of truth — the CI job reads this file; do not hardcode the list.
+# Core/parser, dependency, harness and CI PRs retain the 60s exploration budget.
+# Other SDK/agent PRs replay committed corpus seeds; replay alone does not claim
+# the 60s bug-detection rate. Relevant main/manual runs retain exploration.
+#
+# Membership rule: a target belongs here ONLY if stress/harness/teeth.sh proves
+# it CATCHes a representative injected bug at the CI budget (60s, committed-corpus
+# only). Proven 2026-06-13: 14/14 below CATCH at 60s.
+#
+# DELIBERATELY EXCLUDED (kept as nightly canaries, GHST-664):
+#   d_ucan, d_envelope_cbor — serde-derived CBOR idempotence is vacuous by
+#   construction (an encoder bug applies symmetrically to both compared
+#   encodings, so the oracle can never fire). teeth.sh asserts they MISS; a
+#   green from them would be meaningless, so they must not block.
+r_decode_packet_type
+r_wire_one
+r_wire_two
+r_wire_six
+r_wire_cookie
+r_ucan_from_cbor
+r_signed_ucan
+r_envelope_cbor
+r_process_inbound
+r_inbound_sealed
+d_wire_one
+d_wire_two
+d_wire_six
+d_wire_cookie

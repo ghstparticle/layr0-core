@@ -1,0 +1,127 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AgentCard",
+  "description": "Agent Card: a signed, self-describing advertisement of an agent's identity and capabilities, exchanged over layr0 after session establishment.\n\nInspired by Google A2A Agent Cards but adapted for layr0's cryptographic identity model. The card is signed with the agent's Ed25519 key and can be verified by any peer holding the agent's `did:key`.\n\nThis struct is the **single source of truth** for the Agent Card shape. The directory validates incoming cards against a JSON Schema generated from this struct via `schemars`; regenerate `sdk/schema/agent_card.schema.json` whenever the fields change. See `sdk/tests/schema.rs` for the sync check.",
+  "type": "object",
+  "required": [
+    "capabilities",
+    "description",
+    "fingerprint",
+    "groups",
+    "identity",
+    "name",
+    "oversight_mode",
+    "supported_message_types",
+    "version"
+  ],
+  "properties": {
+    "capabilities": {
+      "description": "List of capabilities this agent offers",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Capability"
+      }
+    },
+    "description": {
+      "description": "Agent description",
+      "type": "string"
+    },
+    "fingerprint": {
+      "description": "Human-readable fingerprint (`pn:XXXXXXXXX`)",
+      "type": "string"
+    },
+    "groups": {
+      "description": "Groups this agent belongs to",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "identity": {
+      "description": "The agent's `did:key:z6Mk...` identity",
+      "type": "string"
+    },
+    "name": {
+      "description": "Human-readable agent name",
+      "type": "string"
+    },
+    "oversight_mode": {
+      "description": "Current oversight mode for this agent",
+      "type": "string"
+    },
+    "signature": {
+      "description": "Base64-encoded Ed25519 signature over the card contents (excluding this field; legacy v1).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "signatures": {
+      "description": "Detached JWS signatures over RFC 8785 JCS-canonicalized card bytes (`ML-DSA-65`, plus optional `Ed25519` during transition overlap; R13).",
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/DetachedJws"
+      }
+    },
+    "supported_message_types": {
+      "description": "Message types this agent can handle",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "version": {
+      "description": "Agent Card format version",
+      "type": "string"
+    },
+    "wire_versions": {
+      "description": "Supported wire protocol versions advertised by this agent (e.g. `[2, 1]`). Absent on legacy v1 cards (interpreted as `[1]`). Covered by `signature`.",
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint16",
+        "minimum": 0.0
+      }
+    }
+  },
+  "definitions": {
+    "Capability": {
+      "description": "A capability advertised by an agent in its Agent Card.",
+      "type": "object",
+      "required": [
+        "command",
+        "description"
+      ],
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "input_schema": true
+      }
+    },
+    "DetachedJws": {
+      "description": "Detached JWS entry matching the A2A `AgentCardSignature` object shape.",
+      "type": "object",
+      "required": [
+        "protected",
+        "signature"
+      ],
+      "properties": {
+        "header": {
+          "description": "Optional unprotected header metadata (never trusted for algorithm selection)."
+        },
+        "protected": {
+          "description": "Base64url-encoded (no padding) JSON protected header.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Base64url-encoded (no padding) raw signature bytes.",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

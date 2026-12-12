@@ -1,0 +1,16 @@
+# Known Public Endpoints — NOT false positives
+# These URLs are intentionally public and should not be flagged.
+# One per line.
+
+https://relay.layr0.dev
+https://directory.layr0.dev
+https://sandbox.layr0.dev
+https://layr0.dev
+wss://relay.layr0.dev/ws
+https://github.com/ghstparticle/layr0-core
+https://github.com/multimail-dev/layr0-core
+https://github.com/multimail-dev/layr0-mcp
+https://github.com/multimail-dev/thinking-mcp
+https://github.com/multimail-dev/multimail-python
+https://github.com/multimail-dev/multimail-cli
+https://github.com/multimail-dev/mcp-server

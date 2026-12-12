@@ -1,0 +1,726 @@
+//! Typed policy engine and out-of-policy approval queue for `layr0 agent` (U13 / R17).
+//!
+//! Policy is loaded from `<state_dir>/policy.toml` and enforces:
+//! - Unix socket peer authorization (`allowed_uids`, `allowed_gids`, `operator_uids`)
+//! - Strict disjointness between `allowed_uids` and `operator_uids` in dedicated-UID mode
+//! - `IssueDelegation`:
+//!   - `allowed_cmd_prefixes`
+//!   - `allowed_audiences` (out-of-policy audience parks as `PendingApproval(id)` and fails closed on timeout)
+//!   - `max_ttl_secs` (`<= 86_400` s / 24h for `/email/*`)
+//!   - `bound_from` (`pol` MUST contain a single `["==", ".from", bound_from]`; duplicate `.from` rejected)
+//! - `SignHttpRequest`: **default-deny** `allowed_http_hosts` allowlist (empty = deny all;
+//!   explicit hostnames or explicit `"*"` opt-in required).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use layr0_sdk::delegation_v2::{normalize_addr_spec, PolicyPredicate};
+
+/// Maximum default delegation TTL (24 hours per R9 / U13).
+pub const MAX_EMAIL_DELEGATION_TTL_SECS: u64 = 86_400;
+
+/// Unique approval handle for a parked out-of-policy request.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ApprovalId(pub String);
+
+impl ApprovalId {
+    pub fn generate() -> Self {
+        Self(format!("apr-{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ApprovalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Typed result of policy evaluation — makes skipping approval or conflating
+/// pending with allowed unrepresentable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allowed,
+    PendingApproval { id: ApprovalId, reason: String },
+    Denied(String),
+}
+
+/// Daemon policy loaded from `<state_dir>/policy.toml`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyConfig {
+    /// Authorized Unix UIDs permitted to connect to the agent socket (`agent.sock`).
+    /// Empty means only the daemon's own effective UID is allowed.
+    pub allowed_uids: Vec<u32>,
+    /// Authorized Unix GIDs permitted to connect to `agent.sock` (e.g. `layr0-clients`).
+    pub allowed_gids: Vec<u32>,
+    /// UIDs authorized to connect to `operator.sock` for `Approve` / `WebvhUpdate`.
+    /// Empty means only the daemon's own effective UID is allowed.
+    pub operator_uids: Vec<u32>,
+    /// Allowed capability command prefixes for `IssueDelegation` (e.g. `["/email/", "/a2a/"]`).
+    pub allowed_cmd_prefixes: Vec<String>,
+    /// Pre-approved delegation audiences (`aud` DIDs). Audiences outside this list
+    /// park for explicit operator approval via `layr0 approve <id>` on `operator.sock`
+    /// and fail closed on timeout.
+    pub allowed_audiences: Vec<String>,
+    /// Maximum delegation TTL in seconds (default 86400 = 24h).
+    pub max_ttl_secs: u64,
+    /// Optional bound sender mailbox (`addr-spec`). When set, `IssueDelegation`
+    /// requires a single `["==", ".from", "<bound_from>"]` predicate in `pol`.
+    pub bound_from: Option<String>,
+    /// Bound-mailbox allowlist for `IssueEmailDelegation` (**default-deny** when empty!).
+    /// Only mailboxes listed here are pre-approved for `/email/send` delegations;
+    /// unbound mailboxes are denied immediately in same-UID mode or parked for
+    /// operator approval ONLY when dedicated-UID operator isolation is active.
+    pub allowed_mailboxes: Vec<String>,
+    /// Configured MultiMail v2 service DID used as `aud` for `IssueEmailDelegation`
+    /// (fails closed when unconfigured or mismatched!).
+    pub multimail_service_did: Option<String>,
+    /// Host allowlist for `SignHttpRequest` (`target_uri` host).
+    /// **Default-deny:** empty denies all outbound HTTP signing! Add explicit hostnames
+    /// (e.g. `["directory.layr0.dev", "relay.layr0.dev"]`) or explicit `"*"` to opt in.
+    pub allowed_http_hosts: Vec<String>,
+    /// Relay origin URL allowlist for `ConnectRelay` (normalized `scheme://host[:port]`).
+    /// When empty, permits ONLY `https://relay.layr0.dev` plus any operator `--relay-url`
+    /// passed to `layr0 agent`. When populated, enforces a strict allowlist (plus any
+    /// explicit operator `--relay-url`). Never permits arbitrary untrusted URLs.
+    pub allowed_relay_urls: Vec<String>,
+    /// Optional peer DID allowlist enforced consistently across both direct UDP and HTTP
+    /// relay paths (`Connect`, `Send`, and inbound relay packets). Empty permits any peer.
+    pub allowed_peers: Vec<String>,
+    /// Seconds a parked out-of-policy request waits for `layr0 approve` before failing closed.
+    pub approval_timeout_secs: u64,
+    /// Whether `AgentOp::Send` with `sealed: None` may automatically fall back to non-FS
+    /// `sealed-pq-v1` offline envelopes when a peer has a pinned ML-KEM-768 key and no
+    /// interactive Wire v2 handshake completes. Set `false` for strict forward-secrecy only.
+    pub allow_sealed_fallback: bool,
+    /// Trusted human-owner root `did:webvh` DIDs for `layr0-delegation-v1` and
+    /// `layr0-approval-v1` verification. **Default empty = fail-closed** (all owner
+    /// delegation/approval verifications are rejected with `UNTRUSTED_ROOT` until an
+    /// operator explicitly configures at least one trusted owner root DID).
+    pub trusted_owner_roots: Vec<String>,
+    /// Allow caller-supplied inline `did_logs` fallback on `VerifyDelegationV1` /
+    /// `VerifyApprovalV1` for offline testing ONLY (**default `false`**).
+    /// Even when `true`, live `did:webvh` fetches and operator `<state_dir>/did_logs/`
+    /// ALWAYS take precedence over inline logs, and deactivation ALWAYS wins.
+    pub allow_inline_did_logs: bool,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            allowed_uids: Vec::new(),
+            allowed_gids: Vec::new(),
+            operator_uids: Vec::new(),
+            allowed_cmd_prefixes: vec!["/email/".to_string(), "/a2a/".to_string()],
+            allowed_audiences: Vec::new(),
+            max_ttl_secs: MAX_EMAIL_DELEGATION_TTL_SECS,
+            bound_from: None,
+            allowed_mailboxes: Vec::new(),
+            multimail_service_did: None,
+            allowed_http_hosts: Vec::new(),
+            allowed_relay_urls: Vec::new(),
+            allowed_peers: Vec::new(),
+            approval_timeout_secs: 30,
+            allow_sealed_fallback: true,
+            trusted_owner_roots: Vec::new(),
+            allow_inline_did_logs: false,
+        }
+    }
+}
+
+impl PolicyConfig {
+    /// Load `<state_dir>/policy.toml` if present, otherwise return safe defaults.
+    pub fn load_or_default(state_dir: &Path) -> Result<Self, String> {
+        let path = state_dir.join("policy.toml");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+    }
+
+    /// Write `policy.toml` to `state_dir` if it does not yet exist.
+    pub fn write_default_if_missing(&self, state_dir: &Path) -> Result<(), String> {
+        let path = state_dir.join("policy.toml");
+        if path.exists() {
+            return Ok(());
+        }
+        let rendered = toml::to_string_pretty(self)
+            .map_err(|e| format!("serialize default policy.toml: {e}"))?;
+        crate::custody::atomic_write_bytes(&path, rendered.as_bytes(), 0o600)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Returns `true` ONLY when dedicated-UID client isolation is active (`allowed_uids` is
+    /// non-empty), effective `operator_uids` (explicit or `[daemon_uid]`) is strictly
+    /// disjoint from `allowed_uids`, AND (when `allowed_gids` is non-empty on Unix) no
+    /// effective operator UID has a primary GID in `allowed_gids` (P0 #1 / Round-2 Nit 2).
+    pub fn has_isolated_operator(&self, daemon_uid: u32) -> bool {
+        if self.allowed_uids.is_empty() {
+            return false;
+        }
+        let effective_operators: &[u32] = if self.operator_uids.is_empty() {
+            std::slice::from_ref(&daemon_uid)
+        } else {
+            &self.operator_uids
+        };
+        if !effective_operators
+            .iter()
+            .all(|op_uid| !self.allowed_uids.contains(op_uid))
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        if !self.allowed_gids.is_empty() {
+            for &op_uid in effective_operators {
+                let pw = unsafe { libc::getpwuid(op_uid) };
+                if pw.is_null() {
+                    return false;
+                }
+                let primary_gid = unsafe { (*pw).pw_gid };
+                if self.allowed_gids.contains(&primary_gid) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// When dedicated-UID client separation is active (`allowed_uids` configured),
+    /// validate that `operator_uids` (or `daemon_uid` when `operator_uids` is empty)
+    /// is strictly disjoint from `allowed_uids` so agent clients can never hold
+    /// operator approval or key-rotation privileges (P0 #1).
+    pub fn validate_disjoint_uids(&self, daemon_uid: u32) -> Result<(), String> {
+        if self.allowed_uids.is_empty() {
+            return Ok(());
+        }
+        let effective_operators: Vec<u32> = if self.operator_uids.is_empty() {
+            vec![daemon_uid]
+        } else {
+            self.operator_uids.clone()
+        };
+        for op_uid in &effective_operators {
+            if self.allowed_uids.contains(op_uid) {
+                return Err(format!(
+                    "policy misconfiguration: UID {op_uid} appears in both allowed_uids \
+                     (agent clients) and operator_uids; agent and operator UIDs MUST be disjoint"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check whether a socket caller (`uid`, `gid`) is authorized to issue agent ops.
+    pub fn authorize_peer(&self, daemon_uid: u32, peer_uid: u32, peer_gid: u32) -> bool {
+        if self.allowed_uids.is_empty() && self.allowed_gids.is_empty() {
+            return peer_uid == daemon_uid;
+        }
+        self.allowed_uids.contains(&peer_uid) || self.allowed_gids.contains(&peer_gid)
+    }
+
+    /// Check whether a socket caller is authorized on `operator.sock` for `Approve` / `WebvhUpdate`.
+    pub fn authorize_operator(&self, daemon_uid: u32, peer_uid: u32) -> bool {
+        if self.operator_uids.is_empty() {
+            peer_uid == daemon_uid
+        } else {
+            self.operator_uids.contains(&peer_uid)
+        }
+    }
+
+    /// Evaluate an `IssueDelegation` request against `policy.toml`.
+    pub fn evaluate_delegation(
+        &self,
+        aud: &str,
+        cmd: &str,
+        pol: &[Vec<String>],
+        ttl_secs: u64,
+    ) -> PolicyDecision {
+        // 1. Validate TTL bounds (fail closed).
+        if ttl_secs == 0 {
+            return PolicyDecision::Denied("delegation ttl_secs must be > 0".into());
+        }
+        let effective_max_ttl = if cmd.starts_with("/email/") {
+            self.max_ttl_secs.min(MAX_EMAIL_DELEGATION_TTL_SECS)
+        } else {
+            self.max_ttl_secs
+        };
+        if ttl_secs > effective_max_ttl {
+            return PolicyDecision::Denied(format!(
+                "delegation ttl_secs ({ttl_secs}) exceeds policy max_ttl_secs ({effective_max_ttl})"
+            ));
+        }
+
+        // 2. Validate command prefix allowlist.
+        if !self
+            .allowed_cmd_prefixes
+            .iter()
+            .any(|prefix| cmd.starts_with(prefix))
+        {
+            return PolicyDecision::Denied(format!(
+                "delegation cmd '{cmd}' is not permitted by allowed_cmd_prefixes"
+            ));
+        }
+
+        // 3. Validate all policy predicates parse cleanly; reject duplicate `.from`
+        // predicates fail-closed (never let the last one silently win); enforce `bound_from`.
+        let mut parsed_from: Option<String> = None;
+        for stmt in pol {
+            match PolicyPredicate::parse(stmt) {
+                Ok(PolicyPredicate::FromEquals(addr)) => {
+                    if parsed_from.is_some() {
+                        return PolicyDecision::Denied(
+                            "duplicate .from predicate in delegation policy".into(),
+                        );
+                    }
+                    parsed_from = Some(addr);
+                }
+                Err(e) => {
+                    return PolicyDecision::Denied(format!(
+                        "unsupported/invalid pol predicate: {e}"
+                    ));
+                }
+            }
+        }
+        if let Some(bound) = &self.bound_from {
+            let expected = normalize_addr_spec(bound);
+            match parsed_from {
+                Some(ref actual) if *actual == expected => {}
+                Some(ref actual) => {
+                    return PolicyDecision::Denied(format!(
+                        "delegation pol.from '{actual}' does not match policy bound_from '{expected}'"
+                    ));
+                }
+                None => {
+                    return PolicyDecision::Denied(format!(
+                        "delegation missing required pol.from predicate matching bound_from '{expected}'"
+                    ));
+                }
+            }
+        }
+
+        // 4. Audience allowlist: in-policy -> Allowed; out-of-policy -> PendingApproval!
+        if self.allowed_audiences.iter().any(|a| a == aud) {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::PendingApproval {
+                id: ApprovalId::generate(),
+                reason: format!("audience '{aud}' is outside policy allowed_audiences"),
+            }
+        }
+    }
+
+    /// Evaluate a policy-gated `IssueEmailDelegation` request (`cmd = "/email/send"`,
+    /// `pol = [["==", ".from", mailbox]]`, `ttl_secs <= 86_400`).
+    ///
+    /// Returns `(PolicyDecision, Option<(normalized_mailbox, resolved_service_did)>)`.
+    /// Hard policy violations (invalid mailbox, TTL `0` or `> 86_400`, missing/mismatched
+    /// MultiMail service DID, disallowed `/email/send` command prefix) ALWAYS return
+    /// `PolicyDecision::Denied` and are NEVER parked.
+    /// An unbound mailbox (not in `allowed_mailboxes`, default-deny when empty) returns
+    /// `PolicyDecision::PendingApproval` — which the daemon denies immediately in same-UID
+    /// mode and parks ONLY when `has_isolated_operator()` is true.
+    pub fn evaluate_email_delegation(
+        &self,
+        mailbox: &str,
+        ttl_secs: u64,
+        requested_service_did: Option<&str>,
+    ) -> (PolicyDecision, Option<(String, String)>) {
+        // 1. Validate & normalize mailbox addr-spec.
+        let normalized_mailbox = normalize_addr_spec(mailbox);
+        if !is_valid_email_addr_spec(&normalized_mailbox) {
+            return (
+                PolicyDecision::Denied(format!(
+                    "invalid mailbox address '{mailbox}' for email delegation"
+                )),
+                None,
+            );
+        }
+
+        // 2. Enforce strict TTL bounds: 1..=min(max_ttl_secs, 86_400).
+        if ttl_secs == 0 {
+            return (
+                PolicyDecision::Denied("email delegation ttl_secs must be > 0".into()),
+                None,
+            );
+        }
+        let effective_max_ttl = self.max_ttl_secs.min(MAX_EMAIL_DELEGATION_TTL_SECS);
+        if ttl_secs > effective_max_ttl {
+            return (
+                PolicyDecision::Denied(format!(
+                    "email delegation ttl_secs ({ttl_secs}) exceeds max allowed ({effective_max_ttl}s)"
+                )),
+                None,
+            );
+        }
+
+        // 3. Ensure `/email/send` is permitted by `allowed_cmd_prefixes`.
+        if !self
+            .allowed_cmd_prefixes
+            .iter()
+            .any(|prefix| "/email/send".starts_with(prefix))
+        {
+            return (
+                PolicyDecision::Denied(
+                    "email delegation cmd '/email/send' is not permitted by allowed_cmd_prefixes"
+                        .into(),
+                ),
+                None,
+            );
+        }
+
+        // 4. Resolve & validate MultiMail service DID (`aud`). Fail closed if unconfigured or mismatched!
+        let resolved_aud = match (
+            self.multimail_service_did
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            requested_service_did
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(configured), Some(req)) if configured == req => configured.to_string(),
+            (Some(configured), Some(req)) => {
+                return (
+                    PolicyDecision::Denied(format!(
+                        "service_did '{req}' does not match configured multimail_service_did '{configured}'"
+                    )),
+                    None,
+                );
+            }
+            (Some(configured), None) => configured.to_string(),
+            (None, Some(req)) if self.allowed_audiences.iter().any(|a| a == req) => req.to_string(),
+            (None, Some(req)) => {
+                return (
+                    PolicyDecision::Denied(format!(
+                        "multimail_service_did is unconfigured and service_did '{req}' is not in allowed_audiences"
+                    )),
+                    None,
+                );
+            }
+            (None, None) => {
+                return (
+                    PolicyDecision::Denied(
+                        "multimail_service_did is not configured in policy.toml".into(),
+                    ),
+                    None,
+                );
+            }
+        };
+
+        // 5. Enforce bound-mailbox allowlist (default-deny when `allowed_mailboxes` is empty!).
+        let is_bound = self
+            .allowed_mailboxes
+            .iter()
+            .any(|m| normalize_addr_spec(m) == normalized_mailbox);
+        if is_bound {
+            (
+                PolicyDecision::Allowed,
+                Some((normalized_mailbox, resolved_aud)),
+            )
+        } else {
+            let reason = if self.allowed_mailboxes.is_empty() {
+                format!(
+                    "mailbox '{normalized_mailbox}' is not bound (allowed_mailboxes is empty; default-deny)"
+                )
+            } else {
+                format!("mailbox '{normalized_mailbox}' is not in policy allowed_mailboxes")
+            };
+            (
+                PolicyDecision::PendingApproval {
+                    id: ApprovalId::generate(),
+                    reason,
+                },
+                Some((normalized_mailbox, resolved_aud)),
+            )
+        }
+    }
+
+    /// Evaluate a `SignHttpRequest` target URI against `allowed_http_hosts` (**default-deny**, P1 #4).
+    ///
+    /// An empty `allowed_http_hosts` rejects every request (`host_not_allowed`). Operators must
+    /// explicitly list allowed hostnames (or `"*"` for explicit wildcard opt-in).
+    pub fn evaluate_http_sign(&self, target_uri: &str) -> PolicyDecision {
+        let parsed = match reqwest::Url::parse(target_uri) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some() => u,
+            _ => {
+                return PolicyDecision::Denied(format!(
+                    "invalid target_uri '{target_uri}' for RFC 9421 signing"
+                ));
+            }
+        };
+        let host = parsed.host_str().unwrap_or_default();
+        if self.allowed_http_hosts.is_empty() {
+            return PolicyDecision::Denied(format!(
+                "host_not_allowed: allowed_http_hosts is empty (default-deny); add '{host}' to policy.toml"
+            ));
+        }
+        if self
+            .allowed_http_hosts
+            .iter()
+            .any(|h| h == "*" || h.eq_ignore_ascii_case(host))
+        {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::Denied(format!(
+                "host_not_allowed: target host '{host}' is not permitted by policy allowed_http_hosts"
+            ))
+        }
+    }
+
+    /// Evaluate a `ConnectRelay` URL against `allowed_relay_urls` and any operator-supplied
+    /// `--relay-url` (fail-closed; never permits arbitrary attacker URLs).
+    ///
+    /// - When `allowed_relay_urls` is empty AND the operator supplied `--relay-url`:
+    ///   locks the daemon strictly to that operator `--relay-url` (does NOT permit
+    ///   switching to `https://relay.layr0.dev`!).
+    /// - When `allowed_relay_urls` is empty AND no operator `--relay-url` was supplied:
+    ///   permits ONLY `https://relay.layr0.dev`.
+    /// - When `allowed_relay_urls` is populated: enforces the explicit normalized allowlist
+    ///   (plus any explicit operator `--relay-url`).
+    pub fn evaluate_relay_url(
+        &self,
+        raw_url: &str,
+        operator_relay_url: Option<&str>,
+    ) -> PolicyDecision {
+        let candidate = match crate::agent::relay_http::normalize_relay_origin(raw_url) {
+            Ok(norm) => norm,
+            Err(e) => {
+                return PolicyDecision::Denied(format!("invalid relay_url '{raw_url}': {e}"));
+            }
+        };
+
+        let normalized_operator = operator_relay_url
+            .and_then(|u| crate::agent::relay_http::normalize_relay_origin(u).ok());
+
+        if self.allowed_relay_urls.is_empty() {
+            if let Some(op_norm) = normalized_operator {
+                if candidate == op_norm {
+                    return PolicyDecision::Allowed;
+                }
+                return PolicyDecision::Denied(format!(
+                    "relay URL '{candidate}' is not permitted (daemon is locked to operator --relay-url '{op_norm}'; add additional URLs to allowed_relay_urls in policy.toml)"
+                ));
+            }
+            if candidate == crate::agent::relay_http::DEFAULT_MANAGED_RELAY_URL {
+                return PolicyDecision::Allowed;
+            }
+            return PolicyDecision::Denied(format!(
+                "relay URL '{candidate}' is not permitted (default allows only {}; add to allowed_relay_urls in policy.toml)",
+                crate::agent::relay_http::DEFAULT_MANAGED_RELAY_URL
+            ));
+        }
+
+        if normalized_operator
+            .as_deref()
+            .is_some_and(|op_norm| op_norm == candidate)
+        {
+            return PolicyDecision::Allowed;
+        }
+
+        let matched = self.allowed_relay_urls.iter().any(|entry| {
+            crate::agent::relay_http::normalize_relay_origin(entry)
+                .is_ok_and(|norm| norm == candidate)
+        });
+        if matched {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::Denied(format!(
+                "relay URL '{candidate}' is not in policy allowed_relay_urls"
+            ))
+        }
+    }
+
+    /// Evaluate a peer DID against `allowed_peers` consistently across UDP and relay paths.
+    /// Empty `allowed_peers` permits any peer DID; populated `allowed_peers` enforces a strict allowlist.
+    pub fn evaluate_peer(&self, peer_did: &str) -> PolicyDecision {
+        if self.allowed_peers.is_empty() || self.allowed_peers.iter().any(|p| p == peer_did) {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::Denied(format!(
+                "peer DID '{peer_did}' is not permitted by policy allowed_peers"
+            ))
+        }
+    }
+}
+
+/// Validate normalized email `addr-spec` syntax (rejects whitespace, controls,
+/// angle brackets, slashes, empty local/domain parts, and malformed dots).
+pub fn is_valid_email_addr_spec(addr: &str) -> bool {
+    if addr.is_empty() || addr.len() > 254 {
+        return false;
+    }
+    if addr.bytes().any(|b| {
+        b <= 0x20 || b == 0x7f || matches!(b, b',' | b'<' | b'>' | b'/' | b'\\' | b'?' | b'#')
+    }) {
+        return false;
+    }
+    let Some((local, domain)) = addr.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.contains('@')
+    {
+        return false;
+    }
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Concurrent approval registry tracking parked out-of-policy requests.
+#[derive(Default)]
+pub struct ApprovalRegistry {
+    pending: Mutex<HashMap<ApprovalId, PendingEntry>>,
+}
+
+struct PendingEntry {
+    summary: String,
+    tx: oneshot::Sender<bool>,
+}
+
+impl ApprovalRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a parked request and return a oneshot receiver that resolves
+    /// when an operator runs `layr0 approve <id>` on `operator.sock`.
+    pub fn register(&self, id: ApprovalId, summary: String) -> oneshot::Receiver<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().insert(id, PendingEntry { summary, tx });
+        rx
+    }
+
+    /// Resolve a pending request (`allow = true` or `false`). Returns `Err` if unknown/expired.
+    pub fn resolve(&self, id: &ApprovalId, allow: bool) -> Result<(), String> {
+        let entry = self
+            .pending
+            .lock()
+            .remove(id)
+            .ok_or_else(|| format!("no pending approval found for id '{id}'"))?;
+        let _ = entry.tx.send(allow);
+        Ok(())
+    }
+
+    /// Remove an expired approval entry on timeout (fail-closed cleanup).
+    pub fn cancel(&self, id: &ApprovalId) {
+        self.pending.lock().remove(id);
+    }
+
+    /// List currently pending approval IDs and summaries (served ONLY on `operator.sock`!).
+    pub fn list_pending(&self) -> Vec<String> {
+        self.pending
+            .lock()
+            .iter()
+            .map(|(id, e)| format!("{id}: {}", e.summary))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_relay_policy_permits_managed_and_operator_only() {
+        let pol = PolicyConfig::default();
+        assert_eq!(
+            pol.evaluate_relay_url("https://relay.layr0.dev", None),
+            PolicyDecision::Allowed
+        );
+        assert_eq!(
+            pol.evaluate_relay_url("HTTPS://RELAY.LAYR0.DEV:443/", None),
+            PolicyDecision::Allowed
+        );
+        assert!(matches!(
+            pol.evaluate_relay_url("https://evil.example", None),
+            PolicyDecision::Denied(_)
+        ));
+        assert_eq!(
+            pol.evaluate_relay_url("http://127.0.0.1:8787/", Some("http://127.0.0.1:8787")),
+            PolicyDecision::Allowed
+        );
+        // P2-1: When operator configured --relay-url with empty allowed_relay_urls,
+        // switching to https://relay.layr0.dev MUST fail closed!
+        assert!(matches!(
+            pol.evaluate_relay_url(
+                "https://relay.layr0.dev",
+                Some("https://private.relay.example")
+            ),
+            PolicyDecision::Denied(_)
+        ));
+    }
+
+    #[test]
+    fn populated_allowed_relay_urls_enforces_strict_allowlist() {
+        let pol = PolicyConfig {
+            allowed_relay_urls: vec!["https://relay.corp.example:8443/".to_string()],
+            ..PolicyConfig::default()
+        };
+        assert_eq!(
+            pol.evaluate_relay_url("HTTPS://RELAY.CORP.EXAMPLE:8443", None),
+            PolicyDecision::Allowed
+        );
+        // Managed default is NOT allowed when explicit allowlist is populated.
+        assert!(matches!(
+            pol.evaluate_relay_url("https://relay.layr0.dev", None),
+            PolicyDecision::Denied(_)
+        ));
+        assert!(matches!(
+            pol.evaluate_relay_url("https://evil.example", None),
+            PolicyDecision::Denied(_)
+        ));
+    }
+
+    #[test]
+    fn allowed_peers_policy_enforces_strict_list_when_populated() {
+        let open = PolicyConfig::default();
+        assert_eq!(
+            open.evaluate_peer("did:webvh:abc:example.com:agents:bob"),
+            PolicyDecision::Allowed
+        );
+
+        let strict = PolicyConfig {
+            allowed_peers: vec!["did:webvh:abc:example.com:agents:bob".to_string()],
+            ..PolicyConfig::default()
+        };
+        assert_eq!(
+            strict.evaluate_peer("did:webvh:abc:example.com:agents:bob"),
+            PolicyDecision::Allowed
+        );
+        assert!(matches!(
+            strict.evaluate_peer("did:webvh:xyz:example.com:agents:mallory"),
+            PolicyDecision::Denied(_)
+        ));
+    }
+}

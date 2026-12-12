@@ -1,0 +1,296 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_infrastructure:
+        description: "Explicitly run private infrastructure proofs and proof-drift checks"
+        type: boolean
+        default: false
+      drift_base:
+        description: "Ancestor commit SHA required when run_infrastructure is true"
+        type: string
+        required: false
+
+# U4 (plan 2026-07-01-001): least-privilege before the repo flips public — a
+# fork PR must never run with write scope. Jobs needing more must declare it
+# at job level.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test + Clippy
+    timeout-minutes: 30
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      security: ${{ steps.scope.outputs.security }}
+      explore: ${{ steps.scope.outputs.explore }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: scope
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/ci-change-scope.sh
+      - name: Check CI scope classification
+        run: python3 -m unittest discover -s scripts/tests -p 'test_ci_change_scope.py'
+      - name: Check reserved-pair release gate policy
+        run: python3 scripts/tests/test_release_acceptance_workflow.py
+      - name: No ignored normative MCP cases
+        run: |
+          if grep -rn '#\[ignore' mcp/tests mcp/src; then
+            echo "::error::ignored test found — workspace tests must run all normative MCP cases"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        with:
+          # Explicit: with a SHA ref the action can no longer infer the
+          # toolchain from the @ref name (it reads @stable/@1.x from the ref).
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Fetch locked dependencies for offline artifact checks
+        run: cargo fetch --locked
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace -- -D warnings
+      - run: cargo fmt --all -- --check
+
+  # Cross-runtime ML-DSA-65 differential interop (U12 / R15):
+  # Proves Rust <-> Cloudflare workerd (webcrypto_modern_algorithms) in both directions
+  # for raw ML-DSA-65 (empty ctx passes, non-empty ctx fails), COSE_Sign1, and RFC 9421 sig2.
+  cross-runtime-mldsa:
+    needs: test
+    if: ${{ !cancelled() }}
+    name: Cross-runtime ML-DSA-65 (Rust <-> workerd)
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: stable
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Run Rust <-> workerd bidirectional ML-DSA-65 harness
+        run: bash tests/xruntime/run.sh
+
+  # A Rust/MSRV promise matters when Rust code, manifests or CI checks change.
+  msrv:
+    needs: test
+    if: ${{ !cancelled() && needs.test.outputs.rust == 'true' }}
+    name: MSRV ${{ matrix.toolchain }} (${{ matrix.expectation }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 1.86 is the DECLARED floor: the strictest dependency declaration in the
+          # locked graph (icu_* 2.2.0 / idna_adapter 1.2.2 declare rust-version 1.86).
+          - toolchain: 1.86.0
+            expectation: supported
+          # Below-floor guard uses 1.84, NOT 1.85: cargo does not hard-enforce a
+          # dependency's declared rust-version at check time, and 1.85 happens to
+          # compile the tree. 1.84 is the mechanically-enforceable boundary — edition
+          # 2024 (base64ct 1.8.3) stabilized in 1.85, so 1.84 cannot even parse it and
+          # fails hard. This proves the tree needs >1.84; the 1.86 declaration is the
+          # honest promise above that.
+          - toolchain: 1.84.0
+            expectation: rejected
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # 1.x (resolved 2026-07-01)
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-msrv-${{ matrix.toolchain }}-${{ hashFiles('**/Cargo.lock') }}
+      - name: Check locked workspace at the MSRV boundary
+        env:
+          EXPECTATION: ${{ matrix.expectation }}
+        run: |
+          set +e
+          cargo check --workspace --locked --all-targets --all-features
+          check_status=$?
+          set -e
+
+          if [ "$EXPECTATION" = "supported" ]; then
+            [ "$check_status" -eq 0 ] || {
+              echo "::error::declared MSRV failed the locked workspace check"
+              exit 1
+            }
+          else
+            [ "$check_status" -ne 0 ] || {
+              echo "::error::below-floor toolchain (1.84, edition-2024 boundary) unexpectedly passed"
+              exit 1
+            }
+          fi
+
+  lean4-proofs:
+    name: Lean 4 formal proofs (layr0-infra)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_infrastructure && (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    steps:
+      # Install a reviewed release before introducing private checkout access.
+      - name: Install pinned elan release
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/elan-v4.2.4.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            https://github.com/leanprover/elan/releases/download/v4.2.4/elan-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63 "$archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/elan-v4.2.4"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/elan-v4.2.4"
+          "$RUNNER_TEMP/elan-v4.2.4/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Checkout layr0-infra
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: multimail-dev/layr0-infra
+          token: ${{ secrets.LAYR0_INFRA_TOKEN }}
+          persist-credentials: false
+          path: layr0-infra
+      # Private build outputs must not be saved in the public core repo's cache.
+      - name: Build proofs
+        working-directory: layr0-infra/proofs
+        run: lake build
+      - name: Verify no sorry
+        working-directory: layr0-infra/proofs
+        run: |
+          if grep -rn "sorry" Layr0/*.lean Layr0.lean; then exit 1; fi
+      - name: Verify no axiom
+        working-directory: layr0-infra/proofs
+        run: |
+          if grep -rn "^axiom " Layr0/*.lean Layr0.lean; then exit 1; fi
+
+  # Replay corpus on SDK/agent changes. Core/parser, dependency, harness or CI
+  # changes keep pre-merge exploration; relevant main/manual runs do so too.
+  fuzz-gate:
+    needs: test
+    if: ${{ !cancelled() && needs.test.outputs.security == 'true' }}
+    name: Fuzz regression gate
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust nightly
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Cache cargo + fuzz build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            ~/.cargo/bin/cargo-fuzz
+            stress/fuzz/target/
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('stress/fuzz/Cargo.toml', '**/Cargo.lock') }}
+      - name: Install cargo-fuzz (skip if cached)
+        run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
+      # Teeth proven where they ship: teeth.sh shows every gate target CATCHes a
+      # representative injected bug at the full budget/corpus (GHST-657).
+      # Core/parser/dependency/harness/CI PRs retain that budget; other agent PRs
+      # replay corpus seeds. Main/manual runs explore. Vacuous CBOR diffs are excluded
+      # via gate-targets.txt (nightly canaries instead).
+      - name: Fuzz gate — committed corpus replay + bounded fuzz per target
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+          FUZZ_SECS: "60"
+          CI_EVENT: ${{ github.event_name }}
+          FUZZ_EXPLORE: ${{ needs.test.outputs.explore }}
+        run: |
+          fails=0
+          while read -r t; do
+            case "$t" in ''|\#*) continue ;; esac
+            if [ "$CI_EVENT" = "pull_request" ] && [ "$FUZZ_EXPLORE" != "true" ]; then
+              budget=(-runs=0)
+              label="committed corpus replay"
+            else
+              budget=(-max_total_time="$FUZZ_SECS")
+              label="${FUZZ_SECS}s exploration"
+            fi
+            echo "::group::fuzz $t ($label)"
+            if cargo fuzz run --fuzz-dir stress/fuzz "$t" -- "${budget[@]}"; then
+              echo "ok $t"
+            else
+              echo "::error::fuzz target $t crashed or failed to build"; fails=$((fails + 1))
+            fi
+            echo "::endgroup::"
+          done < stress/fuzz/gate-targets.txt
+          [ "$fails" -eq 0 ] || { echo "$fails fuzz target(s) failed"; exit 1; }
+
+  proof-drift-gate:
+    name: Proof-drift gate
+    # Private infra access is opt-in manual validation, never an ordinary PR job.
+    if: github.event_name == 'workflow_dispatch' && inputs.run_infrastructure && (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    env:
+      # WARN soak (GHST-672 Phase 2). Flip to "enforce" in Phase 3 after the
+      # warn window clears false positives. Kill-switch: vars.PROOF_DRIFT_GATE.
+      DRIFT_MODE: warn
+    steps:
+      - name: Checkout layr0-core (full history for stamp-SHA diffs)
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Validate drift comparison
+        env:
+          CI_DRIFT_BASE: ${{ inputs.drift_base }}
+        run: |
+          [[ "$CI_DRIFT_BASE" =~ ^[[:xdigit:]]{40}$ ]] || {
+            echo "::error::run_infrastructure requires a drift_base commit SHA"
+            exit 1
+          }
+          drift_base="$(git rev-parse --verify "${CI_DRIFT_BASE}^{commit}")"
+          git merge-base --is-ancestor "$drift_base" "$GITHUB_SHA"
+          [ "$drift_base" != "$GITHUB_SHA" ] || {
+            echo "::error::drift_base must precede the dispatched head"
+            exit 1
+          }
+      - name: Checkout layr0-infra proofs
+        uses: actions/checkout@v5
+        with:
+          repository: multimail-dev/layr0-infra
+          token: ${{ secrets.LAYR0_INFRA_TOKEN }}
+          path: layr0-infra
+      - name: Validate manifest <-> stamps
+        run: ./scripts/proof-drift.sh --check-config --proofs-dir layr0-infra/proofs/Layr0
+      - name: Detect proof drift
+        # PR_BODY passed via env (not inline) to avoid shell injection from PR text.
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ inputs.drift_base }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          ./scripts/proof-drift.sh \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --proofs-dir layr0-infra/proofs/Layr0 \
+            --mode "$DRIFT_MODE" \
+            --trailer "${PR_BODY:-}"

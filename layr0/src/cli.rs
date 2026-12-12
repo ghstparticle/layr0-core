@@ -1,0 +1,385 @@
+//! Clap CLI surface for the single `layr0` binary (U14 / U17 / R19).
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "layr0",
+    version,
+    about = "Layr0 PQC v2 single static binary: custody daemon, stdio MCP server, RFC 9421 proxy, and DID/delegation CLI"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run the key-custody and session-manager daemon (the sole process holding private keys)
+    Agent {
+        /// State directory holding lock, identity.cbor, peers.cbor, policy.toml, audit.jsonl
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Agent Unix domain socket path (default: <state_dir>/agent.sock)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Operator-only Unix domain socket path (default: <state_dir>/operator.sock, mode 0600)
+        #[arg(long)]
+        operator_socket: Option<PathBuf>,
+        /// UDP bind address for direct wire-v2 handshakes and transport
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+        /// Fail closed on wire v1 handshakes (require hybrid ML-KEM-768 wire v2)
+        #[arg(long, env = "LAYR0_REQUIRE_PQ", default_value_t = false)]
+        require_pq: bool,
+        /// Explicitly opt in to same-UID software custody (custody=weak)
+        #[arg(long, default_value_t = false)]
+        accept_weak_custody: bool,
+        /// Additional Unix UIDs authorized to connect via SO_PEERCRED / getpeereid
+        #[arg(long = "allow-uid")]
+        allow_uid: Vec<u32>,
+        /// Additional Unix GIDs authorized to connect (sets socket mode 0660)
+        #[arg(long = "allow-gid")]
+        allow_gid: Vec<u32>,
+        /// Optional Layr0 Wire v2 HTTP relay origin URL (e.g. https://relay.layr0.dev)
+        #[arg(long, env = "LAYR0_RELAY_URL")]
+        relay_url: Option<String>,
+        /// Allow plaintext http:// relay URLs strictly on loopback (127.0.0.1 / [::1]) for local dev/tests ONLY
+        #[arg(
+            long,
+            env = "LAYR0_ALLOW_INSECURE_LOCAL_RELAY",
+            default_value_t = false
+        )]
+        allow_insecure_local_relay: bool,
+        /// Trusted human-owner root `did:webvh` DID for `layr0-delegation-v1` / `layr0-approval-v1` verification (repeatable; empty = fail-closed)
+        #[arg(
+            long = "trusted-owner-root",
+            env = "LAYR0_TRUSTED_OWNER_ROOTS",
+            value_delimiter = ','
+        )]
+        trusted_owner_roots: Vec<String>,
+    },
+
+    /// Initialize a persistent PQC v2 identity, did:webvh log, and default policy.toml
+    Init {
+        /// State directory (default: $LAYR0_STATE_DIR / $LAYR0_CONFIG_DIR / ~/.config/layr0)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Agent display name / directory slug (default: "agent" unless --directory without --name or --scid-path is set)
+        #[arg(long)]
+        name: Option<String>,
+        /// Host domain for did:webvh (default: directory.layr0.dev; pass --host for self-hosting)
+        #[arg(long)]
+        host: Option<String>,
+        /// Directory base URL for did:webvh hosting (e.g. https://directory.layr0.dev; defaults to content-addressed /dids/<scid> when --name is omitted)
+        #[arg(long)]
+        directory: Option<String>,
+        /// Create a content-addressed anti-squatting `did:webvh:<scid>:<host>:dids:<scid>` identity
+        #[arg(long, default_value_t = false)]
+        scid_path: bool,
+        /// Optional slash-separated path under host (default: agents/<name> on directory, or dids/<scid> with --scid-path)
+        #[arg(long)]
+        path: Option<String>,
+        /// Bind a MultiMail mailbox address (enforces pol.from in policy.toml)
+        #[arg(long)]
+        multimail: Option<String>,
+        /// Also generate a legacy Ed25519 key for dual-sign overlap & reciprocal alsoKnownAs alias
+        #[arg(long, default_value_t = true)]
+        with_legacy_ed25519: bool,
+        /// Explicitly opt in to same-UID software custody (required on Linux without dedicated UID)
+        #[arg(long, default_value_t = false)]
+        accept_weak_custody: bool,
+        /// Overwrite an existing identity (still refused while a daemon holds <state_dir>/lock)
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Print machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Show identity, custody level, wire versions, and running daemon status
+    Status {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        operator_socket: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Run the MCP server (stdio by default; --http opt-in; wraps peer data as untrusted_peer_data)
+    Mcp {
+        /// Serve MCP over HTTP instead of the default stdio transport
+        #[arg(long, default_value_t = false)]
+        http: bool,
+        /// HTTP port when --http is passed (0 = auto-assign free port)
+        #[arg(long, default_value = "0")]
+        port: u16,
+        /// Relay server URL
+        #[arg(long)]
+        relay: Option<String>,
+        /// Agent name
+        #[arg(long)]
+        name: Option<String>,
+        /// Protocol operating mode ("dual" or "stateless")
+        #[arg(long)]
+        mcp_protocol: Option<String>,
+        /// Explicit layr0 agent Unix socket (defaults to $LAYR0_AGENT_SOCKET if set)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Run the RFC 9421 outbound signing forward proxy (CONNECT tunnels pass through unsigned)
+    Proxy {
+        /// Local address to listen for HTTP proxy requests
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: String,
+        /// Unix socket path for `layr0 agent`
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// State directory used to locate default agent.sock if --socket / LAYR0_AGENT_SOCKET unset
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Upgrade plain http:// client proxy requests to https:// upstream after signing
+        #[arg(long, default_value_t = false)]
+        upgrade_https: bool,
+        /// Optional Signature-Agent JWKS URL header value
+        #[arg(long)]
+        signature_agent_url: Option<String>,
+        /// Optional Proxy-Authorization token (>= 64 ASCII token chars; prefer LAYR0_PROXY_AUTH_TOKEN env var over CLI argv to avoid `ps` leakage; random 256-bit hex generated if omitted)
+        #[arg(long, env = "LAYR0_PROXY_AUTH_TOKEN", hide_env_values = true)]
+        auth_token: Option<String>,
+    },
+
+    /// Typed signing operations delegated to `layr0 agent` (never exposes a generic sign(bytes) oracle)
+    Sign {
+        #[command(subcommand)]
+        kind: SignSubcommand,
+    },
+
+    /// Verify v2 COSE delegations, JCS A2A Agent Cards, and MultiMail v2 X-MM-Proof `.eml` files
+    Verify {
+        #[command(subcommand)]
+        kind: VerifySubcommand,
+    },
+
+    /// Produce a JCS-canonicalized A2A Agent Card signed via `layr0 agent`
+    Card {
+        #[arg(long, default_value = "layr0-agent")]
+        name: String,
+        #[arg(long, default_value = "Layr0 PQC v2 agent")]
+        description: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+
+    /// Operator approval or denial for a parked out-of-policy daemon request (requires dedicated-UID operator isolation, interactive TTY, & operator.sock)
+    Approve {
+        /// Approval ID printed by `layr0 status` on operator.sock
+        approval_id: String,
+        /// Deny instead of approving
+        #[arg(long, default_value_t = false)]
+        deny: bool,
+        /// Operator Unix socket path (default: <state_dir>/operator.sock)
+        #[arg(long)]
+        operator_socket: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+
+    /// Verify and publish `<state_dir>/did.jsonl` to its Layr0 directory (`POST https://<host>/dids/<scid>/did.jsonl` or `/agents/<name>/did.jsonl`)
+    Publish {
+        /// State directory holding `did.jsonl` (default: $LAYR0_STATE_DIR / $LAYR0_CONFIG_DIR / ~/.config/layr0)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Optional directory base URL override (default: derived from did:webvh host)
+        #[arg(long)]
+        directory: Option<String>,
+        /// Allow --directory host to differ from the did:webvh host (e.g. local staging/mock testing)
+        #[arg(long, default_value_t = false)]
+        allow_directory_mismatch: bool,
+        /// Print machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Inspect `<state_dir>/audit.jsonl` entries
+    Audit {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Show only the last N entries
+        #[arg(long, default_value = "50")]
+        tail: usize,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SignSubcommand {
+    /// Issue a policy-checked v2 COSE delegation via `layr0 agent`
+    Delegation {
+        #[arg(long)]
+        aud: String,
+        #[arg(long)]
+        sub: String,
+        #[arg(long)]
+        cmd: String,
+        /// Optional `.from` mailbox binding (`["==", ".from", "<addr>"]`)
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, default_value = "3600")]
+        ttl_secs: u64,
+        #[arg(long, default_value_t = false)]
+        dual_sign: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+}
+
+/// `layr0 verify approval-v1` arguments (boxed to keep `VerifySubcommand` small).
+#[derive(clap::Args, Debug, Clone)]
+pub struct ApprovalV1CliArgs {
+    /// Path to the `layr0-approval-v1` JSON record
+    pub approval: PathBuf,
+    /// Path to the leaf `layr0-delegation-v1` JSON record the approval is bound to
+    #[arg(long)]
+    pub leaf: PathBuf,
+    #[command(flatten)]
+    pub chain: DelegationV1ChainArgs,
+    /// Required concrete action kind (e.g. `deal:commit`, `email:send`)
+    #[arg(long)]
+    pub action_kind: String,
+    /// Expected lowercase hex SHA-256 action digest
+    #[arg(
+        long,
+        conflicts_with = "action_payload",
+        required_unless_present = "action_payload"
+    )]
+    pub action_digest: Option<String>,
+    /// Canonical action payload JSON file (expected digest = SHA-256(JCS(payload)))
+    #[arg(long)]
+    pub action_payload: Option<PathBuf>,
+    /// Required acting agent DID
+    #[arg(long)]
+    pub expected_agent: Option<String>,
+    /// Concrete action resource checked against delegated scopes (wildcard `*` rejected)
+    #[arg(long)]
+    pub action_resource: Option<String>,
+    /// Action amount in minor currency units checked against `max_amount_minor`
+    #[arg(long)]
+    pub action_amount_minor: Option<u64>,
+    /// ISO-4217 currency of `--action-amount-minor`
+    #[arg(long)]
+    pub action_currency: Option<String>,
+    /// Already-consumed approval nonce (repeatable; replay guard)
+    #[arg(long = "used-nonce")]
+    pub used_nonce: Vec<String>,
+}
+
+/// Shared `layr0-delegation-v1` chain inputs for `verify delegation-v1` / `verify approval-v1`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct DelegationV1ChainArgs {
+    /// Parent delegation JSON record (repeatable, at most 16)
+    #[arg(long = "parent")]
+    pub parents: Vec<PathBuf>,
+    /// `did.jsonl` log supplying issuer/owner ML-DSA-65 keys (repeatable; deactivated DIDs resolve to no keys)
+    #[arg(long = "did-log")]
+    pub did_logs: Vec<PathBuf>,
+    /// Pinned key `DID=BASE64URL` of a raw 1,952-byte ML-DSA-65 public key (repeatable)
+    #[arg(long = "public-key")]
+    pub public_keys: Vec<String>,
+    /// Trusted root owner DID (repeatable, at least one)
+    #[arg(long = "trusted-root", required = true)]
+    pub trusted_roots: Vec<String>,
+    /// Required leaf subject DID
+    #[arg(long)]
+    pub expected_subject: Option<String>,
+    /// Verification time in Unix seconds (default: now)
+    #[arg(long)]
+    pub now: Option<u64>,
+    /// Clock skew tolerance in seconds (0..=300, default 0)
+    #[arg(long)]
+    pub clock_skew_secs: Option<u64>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VerifySubcommand {
+    /// Verify a JCS-signed A2A Agent Card JSON file against a `did.jsonl` log file
+    Card {
+        /// Path to Agent Card JSON file
+        card_path: PathBuf,
+        /// Path to `did.jsonl` log file
+        did_jsonl_path: PathBuf,
+    },
+    /// Verify a base64-encoded v2 COSE delegation token against a `did.jsonl` log file
+    Delegation {
+        /// Base64-encoded COSE_Sign1 / COSE_Sign delegation bytes
+        token_b64: String,
+        /// Path to issuer `did.jsonl` log file
+        did_jsonl_path: PathBuf,
+        /// Expected command path (e.g. /email/send)
+        #[arg(long)]
+        cmd: String,
+        /// Optional presented From mailbox address for pol.from enforcement
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Verify a JSON `layr0-delegation-v1` ML-DSA-65 owner-to-agent delegation chain
+    ///
+    /// Exit codes: 0 = chain verified; 1 = rejected (prints `CODE: message`).
+    #[command(name = "delegation-v1")]
+    DelegationV1 {
+        /// Path to the leaf `layr0-delegation-v1` JSON record
+        leaf: PathBuf,
+        #[command(flatten)]
+        chain: DelegationV1ChainArgs,
+    },
+    /// Verify a JSON `layr0-approval-v1` human-owner approval bound to a `layr0-delegation-v1` chain
+    ///
+    /// Exit codes: 0 = approval verified (record the printed nonce as consumed before acting);
+    /// 1 = rejected (prints `CODE: message`).
+    #[command(name = "approval-v1")]
+    ApprovalV1(Box<ApprovalV1CliArgs>),
+    /// Verify MultiMail v2 `X-MM-Proof` v4 headers and `mm-body-v1` MIME leaves on an `.eml` file
+    ///
+    /// Exit codes: 0 = cryptographically verified & authenticated against a pinned service DID;
+    /// 1 = verification error / untrusted / tampered; 2 = unauthenticated self-consistency check only.
+    MmProof {
+        /// Path to raw RFC 5322 `.eml` file
+        eml: PathBuf,
+        /// Path to local service `did.jsonl` log file (offline authenticated verification; pins service DID)
+        #[arg(long)]
+        service_did_log: Option<PathBuf>,
+        /// Optional path to local agent `did.jsonl` log file
+        #[arg(long)]
+        agent_did_log: Option<PathBuf>,
+        /// Fetch `did:webvh` logs live over HTTPS (TLS 1.3 minimum, prefers X25519MLKEM768, redirects refused; pins the built-in MultiMail v2 production service DID unless --trusted-service-did is passed)
+        #[arg(long, default_value_t = false)]
+        live: bool,
+        /// Structural/self-consistency inspection using embedded `pk=1` ONLY (DOES NOT verify service signature; ALWAYS reports valid=false, authenticated=false, and exits with code 2)
+        #[arg(long, default_value_t = false)]
+        offline_unauthenticated: bool,
+        /// Pinned trusted service DID (repeatable; hard failure exit 1 if verified `iss` does not match; checked BEFORE any network fetch)
+        #[arg(long = "trusted-service-did")]
+        trusted_service_did: Vec<String>,
+        /// Explicitly require verified service DID to match `--trusted-service-did` (always enforced when `--trusted-service-did` is supplied)
+        #[arg(long, default_value_t = false)]
+        require_trusted_service: bool,
+        /// Allow `--live` to inspect an unpinned service DID (opt-in ONLY; NEVER reports valid=true, authenticated=true, or exit 0 — exits with code 2)
+        #[arg(long, default_value_t = false)]
+        allow_untrusted_service: bool,
+        /// Forensic verification: check claim/delegation expiry at the proof's `iat` while checking `did:webvh` logs at current time, enforcing `iat <= now + 300s` and binding `iat` to each key's `[active_from, active_until]` window (note: a compromised historical key can still backdate within its historical window)
+        #[arg(long, default_value_t = false)]
+        at_signed_time: bool,
+        /// Print machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
