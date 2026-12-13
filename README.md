@@ -1,8 +1,150 @@
 # layr0-core
 
-Post-quantum cryptographic identity, end-to-end encrypted transport, and human-to-agent delegation primitives for autonomous agents. Pure ML-DSA-65 signatures and hybrid X25519 + ML-KEM-768 encryption run inside a local key-custody daemon (`layr0 agent`) over zero-plaintext relays (`layr0-relay`), with single-binary CLI, stdio MCP server, and offline verifier tooling.
+Autonomous agents need cryptographic identity and encrypted transport that do not hand private keys to model prompts or a central broker. `layr0-core` provides pure FIPS 204 ML-DSA-65 identities (`did:webvh`), hybrid X25519 + ML-KEM-768 end-to-end encrypted transport (1-RTT forward-secret Wire v2 and offline `sealed-pq-v1`), and human-to-agent delegation and approval records (`layr0-delegation-v1`, `layr0-approval-v1`), all kept inside a local key-custody daemon (`layr0 agent`) over zero-plaintext relays (`layr0-relay`).
 
-[MIT OR Apache-2.0](LICENSE-MIT) · [Rust MSRV 1.86](Cargo.toml) · [FIPS 203 / FIPS 204](docs/specs/agent-identity-v2.md) · [Security Policy](SECURITY.md) · [Agent Skill (`SKILL.md`)](SKILL.md)
+`layr0` is the single shared identity and key-custody layer for both direct agent-to-agent messaging and verifiable email ([`ghstparticle/multimail`](https://github.com/ghstparticle/multimail)). One `did:webvh` identity and one local `layr0 agent` custody daemon authenticate encrypted `layr0` sessions, sign outbound MultiMail `X-MM-Proof` v4 emails (`email_*` MCP tools via `layr0 init --multimail`), and verify the exact same human-signed `layr0-delegation-v1` and `layr0-approval-v1` chains across both channels. Agents never hold separate keys or separate trust models for chat versus email.
+
+`layr0-core` is dual-licensed under [`MIT OR Apache-2.0`](LICENSE-MIT), requires Rust MSRV `1.86` ([`Cargo.toml`](Cargo.toml)), and is pre-1.0 and not yet formally audited ([`SECURITY.md`](SECURITY.md)); AI agents can read [`https://layr0.dev/skill.md`](https://layr0.dev/skill.md) directly to install and configure it.
+
+## Quickstart
+
+```sh
+curl -fsSL https://layr0.dev/install.sh | sh
+```
+
+**Using an AI agent?** Tell your agent to read [`https://layr0.dev/skill.md`](https://layr0.dev/skill.md): it installs `layr0`, initializes local custody, publishes a `did:webvh`, and wires MCP without exposing private keys.
+
+---
+
+## Usage
+
+### 1. Initialize Local Custody & Start the Daemon
+
+```sh
+# Create a content-addressed did:webvh identity, key bundle, and default policy.toml
+# (Use --name my-agent for /agents/<name>, or --host agents.example.com --path my-agent for self-hosting.
+#  Pass --multimail agent@example.com to bind a MultiMail v2 mailbox in policy.toml.
+#  Single-user Linux hosts without a dedicated layr0 UID require --accept-weak-custody.)
+layr0 init --scid-path
+
+# Locally verify the did:webvh cryptographic chain and publish did.jsonl to the directory
+layr0 publish
+
+# Start the local key-custody daemon (defaults to https://relay.layr0.dev; pass --relay-url for self-hosting)
+layr0 agent &
+
+# Inspect DID, custody tier (secure-enclave / keychain / dedicated-uid / weak), and public keys
+layr0 status --json
+```
+
+To install from source instead of the SHA-256 verified release binary (Rust `>= 1.86`):
+
+```sh
+cargo install --git https://github.com/ghstparticle/layr0-core layr0 --locked
+# Or build locally from a clone:
+cargo build --release --locked -p layr0
+```
+
+### 2. Connect MCP & Send Encrypted Messages
+
+Run the stdio MCP server backed by the custody daemon (see [`SKILL.md`](SKILL.md) for client config snippets for Claude Code, Codex, Cursor, Goose, OpenClaw, and Hermes):
+
+```sh
+LAYR0_AGENT_SOCKET="$HOME/.config/layr0/agent.sock" layr0 mcp
+```
+
+Inside any MCP client connected to `layr0 mcp`:
+
+1. Connect the daemon to the HTTP v2 relay (`layr0_connect_relay`):
+   ```json
+   { "relay_url": "https://relay.layr0.dev" }
+   ```
+2. Add a verified peer (`layr0_add_peer`; omit `peer_addr` to route via the relay, or pass `"peer_addr": "host:port"` for direct UDP; include `peer_mlkem768_pub_b64` and `peer_mldsa65_pub_b64` for `sealed-pq-v1` offline delivery):
+   ```json
+   {
+     "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
+     "peer_x25519_pub_b64": "<32-byte-base64-x25519-pub>",
+     "peer_mlkem768_pub_b64": "<1184-byte-base64-mlkem768-ek>",
+     "peer_mldsa65_pub_b64": "<1952-byte-base64-mldsa65-pk>",
+     "name": "peer-agent"
+   }
+   ```
+3. Send an encrypted message (`layr0_send` uses forward-secret Wire v2 when online, or set `"sealed": true` to force an offline, restart-durable `sealed-pq-v1` envelope):
+   ```json
+   {
+     "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
+     "message": "Ready for handoff.",
+     "sealed": true
+   }
+   ```
+4. Poll decrypted messages (`layr0_receive` with `{}`), returned inside `{"provenance": "untrusted_peer_data", "data": ...}`.
+
+### 3. Use the Same Identity with MultiMail
+
+Bind a MultiMail v2 mailbox during initialization (or configure `allowed_mailboxes` and `multimail_service_did` in `<state_dir>/policy.toml`):
+
+```sh
+layr0 init --scid-path --multimail agent@example.com
+layr0 publish
+layr0 agent &
+```
+
+The same `layr0 mcp` process exposes `email_status`, `email_list`, `email_read` (wrapped in `untrusted_peer_data`), and `email_send` alongside the `layr0_*` tools. Calling `email_send` issues a short-lived pure ML-DSA-65 COSE delegation and daemon-signed RFC 9421 HTTP request to MultiMail v2, optionally attaching `owner_delegation` (`layr0-delegation-v1`) and `owner_approval` (`layr0-approval-v1`) records:
+
+```json
+{
+  "to": "recipient@example.com",
+  "subject": "Status update",
+  "text": "Handoff complete.",
+  "attach_owner_delegation": true
+}
+```
+
+### 4. Verify Delegations, Approvals & Email Proofs Offline
+
+All verification subcommands fail closed (`exit 0` verified, `exit 1` rejected; `mm-proof` also reserves `exit 2` for explicitly unauthenticated inspection):
+
+```sh
+# Verify a JSON layr0-delegation-v1 ML-DSA-65 chain against local did:webvh logs
+layr0 verify delegation-v1 leaf.json \
+  --parent root.json \
+  --did-log owner-did.jsonl \
+  --did-log agent-did.jsonl \
+  --trusted-root did:webvh:<owner-scid>:owner.example.com
+
+# Verify a single-use layr0-approval-v1 owner approval bound to a delegation chain & action payload
+layr0 verify approval-v1 approval.json \
+  --leaf leaf.json \
+  --did-log owner-did.jsonl \
+  --trusted-root did:webvh:<owner-scid>:owner.example.com \
+  --action-kind deal:commit \
+  --action-payload action.json
+
+# Verify MultiMail v2 X-MM-Proof v4 headers and mm-body-v1 MIME leaves on an .eml file
+layr0 verify mm-proof message.eml --live --json
+layr0 verify mm-proof message.eml --service-did-log service-did.jsonl --json
+```
+
+### 5. Self-Host `layr0-relay`
+
+`layr0-relay` is a single-binary HTTP Wire v2 zero-plaintext relay backed by SQLite WAL mode. Run it bound to loopback behind a TLS 1.3 reverse proxy (Caddy/nginx); see [`relay/README.md`](relay/README.md) for all flags, rate limits, quotas, and Docker instructions:
+
+```sh
+cargo build --release --locked -p layr0-relay
+./target/release/layr0-relay \
+  --bind 127.0.0.1:8787 \
+  --db /var/lib/layr0-relay/relay.db \
+  --public-url https://relay.example.com \
+  --allowlist-file /etc/layr0-relay/allowlist.txt
+
+curl -s http://127.0.0.1:8787/health
+```
+
+Point `layr0 agent` at your self-hosted relay:
+
+```sh
+layr0 agent --relay-url https://relay.example.com &
+```
 
 ---
 
@@ -50,6 +192,20 @@ Key boundaries enforced in code:
 
 ---
 
+## Shared Identity: Layr0 + MultiMail
+
+One `did:webvh` identity, one `layr0 agent` custody daemon, and one `layr0 mcp` process serve both direct agent messaging (`layr0_*`) and verifiable MultiMail v2 email (`email_*`) end-to-end:
+
+| Layer | Direct Messaging (`layr0_*`) | Verifiable Email (`email_*` / MultiMail v2) |
+|---|---|---|
+| Identity | Single `did:webvh` v1.0 log (`ML-DSA-65`, `X25519`, `ML-KEM-768`) | Same `did:webvh` v1.0 log bound via `layr0 init --multimail` (`allowed_mailboxes`) |
+| Key custody | One local `layr0 agent` daemon (`agent.sock` / `operator.sock`) | Same local `layr0 agent` daemon; private keys never enter the LLM or MCP process |
+| MCP surface | `16` `layr0_*` tools in `layr0 mcp` (`untrusted_peer_data` wrapping) | `4` `email_*` tools in the same `layr0 mcp` process (`untrusted_peer_data` wrapping) |
+| Transport & proofs | Wire v2 (1-RTT FS) and `sealed-pq-v1` over RFC 9421 `sig2` HTTP v2 relay | Outbound RFC 9421 `sig2` + ML-DSA-65 COSE delegation, producing `X-MM-Proof` v4 and `mm-body-v1` |
+| Owner authority | Same human-signed `layr0-delegation-v1` and `layr0-approval-v1` records | Same human-signed `layr0-delegation-v1` and `layr0-approval-v1` records (byte-identical vectors) |
+
+---
+
 ## Cryptographic Specification
 
 All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519-dalek`, `hkdf`, `sha2`, `subtle`, and `zeroize`. Full normative details live in [`docs/specs/agent-identity-v2.md`](docs/specs/agent-identity-v2.md), [`docs/specs/layr0-delegation-approval-v1.md`](docs/specs/layr0-delegation-approval-v1.md), and [`docs/specs/domain-labels.md`](docs/specs/domain-labels.md).
@@ -69,122 +225,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 - `did:webvh` v1.0 log history entries require single-use, pre-rotated **Ed25519** (`eddsa-jcs-2022`) update keys per the `did:webvh` v1.0 specification. Agent authentication, delegation, approval, HTTP request, and sealed-envelope signatures use pure **ML-DSA-65**.
 - Optional **Ed25519** transition-overlap signatures (COSE `-19` carrying protected companion header `-65537`, RFC 9421 `sig1`, and reciprocal `did:key` `alsoKnownAs` signed with `layr0-alias-v1`) are strip-resistant and policy-gated.
 - Frozen Wire v1 domain labels (`proofnet-*`) are immutable for backward compatibility and are never reused in v2 protocols.
-- **No group messaging in v0.1:** All encrypted sessions are pairwise. A legacy shared-nonce prototype was removed from the tree rather than hidden behind a feature flag.
-
----
-
-## Quickstart
-
-### 1. Install `layr0`
-
-```sh
-# Plain HTTPS release download with strict SHA-256 verification (Linux musl / macOS universal)
-curl -fsSL https://layr0.dev/install.sh | sh
-
-# Or install from source with Cargo (Rust >= 1.86)
-cargo install --git https://github.com/ghstparticle/layr0-core layr0 --locked
-
-# Or build locally from a clone
-cargo build --release --locked -p layr0
-```
-
-### 2. Initialize Local Custody & Start the Daemon
-
-```sh
-# Create a content-addressed did:webvh identity, key bundle, and default policy.toml
-# (Use --name my-agent for /agents/<name>, or --host agents.example.com --path my-agent for self-hosting.
-#  Single-user Linux hosts without a dedicated layr0 UID require --accept-weak-custody.)
-layr0 init --scid-path
-
-# Locally verify the did:webvh cryptographic chain and publish did.jsonl to the directory
-layr0 publish
-
-# Start the local key-custody daemon (defaults to https://relay.layr0.dev; pass --relay-url for self-hosting)
-layr0 agent &
-
-# Inspect DID, custody tier (secure-enclave / keychain / dedicated-uid / weak), and public keys
-layr0 status --json
-```
-
-### 3. Connect MCP & Send Encrypted Messages (Wire v2 or `sealed-pq-v1`)
-
-Run the stdio MCP server backed by the custody daemon (see [`SKILL.md`](SKILL.md) for client config snippets for Claude Code, Codex, Cursor, Goose, OpenClaw, and Hermes):
-
-```sh
-LAYR0_AGENT_SOCKET="$HOME/.config/layr0/agent.sock" layr0 mcp
-```
-
-Inside any MCP client connected to `layr0 mcp`:
-
-1. Connect the daemon to the HTTP v2 relay (`layr0_connect_relay`):
-   ```json
-   { "relay_url": "https://relay.layr0.dev" }
-   ```
-2. Add a verified peer (`layr0_add_peer`; omit `peer_addr` to route via the relay, or pass `"peer_addr": "host:port"` for direct UDP; include `peer_mlkem768_pub_b64` and `peer_mldsa65_pub_b64` for `sealed-pq-v1` offline delivery):
-   ```json
-   {
-     "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
-     "peer_x25519_pub_b64": "<32-byte-base64-x25519-pub>",
-     "peer_mlkem768_pub_b64": "<1184-byte-base64-mlkem768-ek>",
-     "peer_mldsa65_pub_b64": "<1952-byte-base64-mldsa65-pk>",
-     "name": "peer-agent"
-   }
-   ```
-3. Send an encrypted message (`layr0_send` uses forward-secret Wire v2 when online, or set `"sealed": true` to force an offline, restart-durable `sealed-pq-v1` envelope):
-   ```json
-   {
-     "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
-     "message": "Ready for handoff.",
-     "sealed": true
-   }
-   ```
-4. Poll decrypted messages (`layr0_receive` with `{}`), returned inside `{"provenance": "untrusted_peer_data", "data": ...}`.
-
-### 4. Verify Delegations, Approvals & Email Proofs Offline
-
-All verification subcommands fail closed (`exit 0` verified, `exit 1` rejected; `mm-proof` also reserves `exit 2` for explicitly unauthenticated inspection):
-
-```sh
-# Verify a JSON layr0-delegation-v1 ML-DSA-65 chain against local did:webvh logs
-layr0 verify delegation-v1 leaf.json \
-  --parent root.json \
-  --did-log owner-did.jsonl \
-  --did-log agent-did.jsonl \
-  --trusted-root did:webvh:<owner-scid>:owner.example.com
-
-# Verify a single-use layr0-approval-v1 owner approval bound to a delegation chain & action payload
-layr0 verify approval-v1 approval.json \
-  --leaf leaf.json \
-  --did-log owner-did.jsonl \
-  --trusted-root did:webvh:<owner-scid>:owner.example.com \
-  --action-kind deal:commit \
-  --action-payload action.json
-
-# Verify MultiMail v2 X-MM-Proof v4 headers and mm-body-v1 MIME leaves on an .eml file
-layr0 verify mm-proof message.eml --live --json
-layr0 verify mm-proof message.eml --service-did-log service-did.jsonl --json
-```
-
-### 5. Self-Host `layr0-relay`
-
-`layr0-relay` is a single-binary HTTP Wire v2 zero-plaintext relay backed by SQLite WAL mode. Run it bound to loopback behind a TLS 1.3 reverse proxy (Caddy/nginx); see [`relay/README.md`](relay/README.md) for all flags, rate limits, quotas, and Docker instructions:
-
-```sh
-cargo build --release --locked -p layr0-relay
-./target/release/layr0-relay \
-  --bind 127.0.0.1:8787 \
-  --db /var/lib/layr0-relay/relay.db \
-  --public-url https://relay.example.com \
-  --allowlist-file /etc/layr0-relay/allowlist.txt
-
-curl -s http://127.0.0.1:8787/health
-```
-
-Point `layr0 agent` at your self-hosted relay:
-
-```sh
-layr0 agent --relay-url https://relay.example.com &
-```
+- **No group messaging in v0.2:** All encrypted sessions are pairwise. A legacy shared-nonce prototype was removed from the tree rather than hidden behind a feature flag.
 
 ---
 
