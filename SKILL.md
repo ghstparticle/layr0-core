@@ -77,6 +77,7 @@ Choose how your `did:webvh` log will be hosted (defaults to `<state_dir>` = `$LA
 layr0 init --scid-path
 
 # Option B: Named agent on directory.layr0.dev (/agents/<name>)
+# Note: while vanity-name authorization is enforced, publishing a new name without a registration key returns HTTP 402; free-tier/anonymous agents should use Option A.
 layr0 init --name my-agent
 
 # Option C: Self-hosted domain (serve <state_dir>/did.jsonl over HTTPS on your host)
