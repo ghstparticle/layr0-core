@@ -1,6 +1,46 @@
+# Without this, a custom config replaces gitleaks' built-in rules and the scan
+# detects nothing.
+[extend]
+useDefault = true
+
+# Audited non-secrets. Each entry is anchored to the whole detected value, so it
+# never hides a different value on the same line or in the same file. Do not add
+# path entries: a real credential in a test file must still be reported.
 [allowlist]
-description = "layr0 false positives"
-regexTarget = "match"
+description = "Public identifiers and published or synthetic test values"
 regexes = [
-  '''did:key:z[1-9A-HJ-NP-Za-km-z]+''',
+  # Complete Ed25519 did:key identifier: a public key (multicodec 0xed01).
+  '''^z6Mk[1-9A-HJ-NP-Za-km-z]{44}$''',
+  # The same kind of identifier, wrapped by the terminal in the demo recording.
+  '''^z6MkoHtQk7HaDRqbpfjVJthuBNoAssmn$''',
+
+  # Made-up did:key identifiers in tests.
+  '''^z6MkAlicePinnedV2$''',
+  '''^zSpoofedLayr0$''',
+
+  # Mutated did:key identifiers in the fuzz corpus.
+  '''^z3MkehRgf7yJb$''',
+  '''^z6MkehRgf7AuyJbgaGfGfYsAdoA$''',
+  '''^z6MkehRgf7yJdgaGfYsdo/sKBEdP3dj2CYhowcdQjqSJgvVdcaud$''',
+  '''^z7Mke7yJGfYsdoAYhowQdcjqSvuacVgJsKdBPke/$''',
+
+  # Published C2SP httpsig-pq v1.0.1 conformance seed.
+  '''^40342eccce31032955f04c14256fa8cb6b6269bdc22d6ee62fd00d9338759773$''',
+
+  # Expected outputs in tests/golden/handshake_v2_transcript.json, derived from
+  # the fixed seeds in that file.
+  '''^ed2dbcf6f4e95cf3e80faf7e270b613815968c61bf520be44671778c1dae3d58$''',
+  '''^43933d2a477b9265d07c0976980a95769c1b8851e16c3d68415efd558af5f2a4$''',
+  '''^3c7dcff01453d2242e849680eccaad772fa749b502419ecf4266a2946c3f6156$''',
+
+  # Code and prose, not values: a Rust type name and an algorithm name.
+  '''^V2HybridSecrets$''',
+  '''^ChaCha20-Poly1305$''',
+
+  # Former test inputs, now only in git history, which CI also scans. The last is
+  # base64 of "different-key".
+  '''^z6MkABCDEFGHIJ1234567890$''',
+  '''^z6MkGraduateTestPeer$''',
+  '''^z6MkUnknownPeerTestDID$''',
+  '''^ZGlmZmVyZW50LWtleQ==$''',
 ]

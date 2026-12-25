@@ -304,8 +304,8 @@ pub struct AgentState {
     /// Keyed on receiver_index so a remote restart (new index) gets a response
     /// while loop echoes (same index) are suppressed.
     /// Mutex-serialized writers: relay_bridge::process_relay_message (bridge task +
-    /// webhook path), layr0_add_peer (retain on stale session), layr0_deregister
-    /// (clear). All access serialized by Mutex<AgentState>. Lost on restart (by design).
+    /// webhook path), layr0_add_peer / layr0_bail / layr0_reject (retain), and
+    /// clear_session_state (clear on reconnect or identity change). All access serialized by Mutex<AgentState>. Lost on restart (by design).
     pub session_setup_responded: HashSet<(String, u32)>,
     /// Local allowlist: peers graduated from prior sandbox exchanges.
     /// Loaded from `<config_dir>/allowlist.json` at startup. Written back on
@@ -1311,9 +1311,50 @@ impl AgentState {
         self.blocklist.iter().any(|e| e.did == did)
     }
 
+    /// Install a newly connected agent and relay.
+    ///
+    /// `peer_id`s index one agent's sessions and every agent allocates them
+    /// from 0. An id kept from the previous agent would alias whichever peer
+    /// the new one admits first, so everything keyed to the old agent's
+    /// sessions goes in the same step. Peers stay known by DID and need a new
+    /// `session_setup`; trust, notices and the inbox are keyed by DID and stay.
+    fn install_agent(&mut self, agent: StandaloneAgent, relay: WsRelayClient) {
+        for peer in &mut self.peers {
+            peer.peer_id = None;
+            peer.reset_handshake();
+        }
+        self.clear_session_state();
+        self.agent = Some(agent);
+        self.relay = Some(relay);
+    }
+
+    /// Forget state that is only meaningful for the current agent's sessions.
+    /// Dropping the invoke waiters ends their wait: a reply encrypted to a
+    /// discarded session can no longer arrive.
+    fn clear_session_state(&mut self) {
+        self.session_tickets.clear();
+        self.session_setup_responded.clear();
+        self.pending_invoke_replies.clear();
+        self.pending_legacy_invoke_by_peer.clear();
+    }
+
+    /// Forget everything bound to the current identity. The allowlist,
+    /// graduated_peers and blocklist are persistent trust records that survive
+    /// identity rotation.
+    fn clear_identity_state(&mut self) {
+        self.identity = None;
+        self.identity_did = None;
+        self.agent = None;
+        self.relay = None;
+        self.peers.clear();
+        self.inbox.clear();
+        self.notice_injected_peers.clear();
+        self.clear_session_state();
+    }
+
     /// Called with the MCP state lock held, before removing DID identity metadata.
     /// Retire both tracked sessions and any older duplicate SDK DID mappings.
-    fn retire_rejected_sessions(&self, did: &str) -> Result<(), String> {
+    fn retire_peer_sessions(&self, did: &str) -> Result<(), String> {
         let Some(agent) = self.agent.as_ref() else {
             return Ok(());
         };
@@ -1331,13 +1372,13 @@ impl AgentState {
             {
                 agent
                     .remove_peer(peer_id)
-                    .map_err(|e| format!("failed to retire rejected peer session: {e}"))?;
+                    .map_err(|e| format!("failed to retire peer session: {e}"))?;
             }
         }
         while agent.peer_dids_contains(did) {
             agent
                 .remove_peer_by_did(did)
-                .map_err(|e| format!("failed to retire rejected peer DID mapping: {e}"))?;
+                .map_err(|e| format!("failed to retire peer DID mapping: {e}"))?;
         }
         Ok(())
     }
@@ -2264,6 +2305,7 @@ pub async fn handle_tool_call(
             }
             write_key_atomic(&key_path, &key_b64)
                 .map_err(|e| format!("failed to write identity key: {e}"))?;
+            state.clear_identity_state();
             state.identity_did = Some(did.clone());
             state.identity = Some(si);
             Ok(json!({
@@ -2298,6 +2340,7 @@ pub async fn handle_tool_call(
                 .map_err(|e| format!("invalid signing key: {e}"))?;
             let did = si.to_did_key();
             let fp = Fingerprint::from_verifying_key(si.verifying_key());
+            state.clear_identity_state();
             state.identity_did = Some(did.clone());
             state.identity = Some(si);
             Ok(json!({ "did": did, "fingerprint": fp.as_str() }))
@@ -2354,8 +2397,7 @@ pub async fn handle_tool_call(
                 }
             }
 
-            state.agent = Some(agent);
-            state.relay = Some(relay);
+            state.install_agent(agent, relay);
 
             Ok(json!({
                 "status": "connected",
@@ -2440,6 +2482,8 @@ pub async fn handle_tool_call(
                 return Ok(res);
             }
 
+            let mut name = args.get("name").and_then(|v| v.as_str()).map(String::from);
+
             // Ready means learned remote index AND our setup was delivered.
             // A local receiver index exists from add_peer and must not count.
             if let Some(existing) = state.peers.iter().find(|p| p.did == did) {
@@ -2457,6 +2501,7 @@ pub async fn handle_tool_call(
                     // Not Ready — re-drive session_setup instead of stale success.
                     return drive_session_setup(state, did, PeerId(pid), true).await;
                 }
+                name = name.or_else(|| existing.name.clone());
                 state.peers.retain(|p| p.did != did);
                 state.session_tickets.remove(did);
                 state.session_setup_responded.retain(|(d, _)| d != did);
@@ -2489,12 +2534,9 @@ pub async fn handle_tool_call(
                     .map_err(|e| format!("failed to establish crypto session: {e}"))?
             };
 
-            let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
-            state.peers.push(PeerEntry::new(
-                did.to_string(),
-                name.clone(),
-                Some(peer_id.0),
-            ));
+            state
+                .peers
+                .push(PeerEntry::new(did.to_string(), name, Some(peer_id.0)));
             return drive_session_setup(state, did, peer_id, false).await;
         }
 
@@ -3021,6 +3063,10 @@ pub async fn handle_tool_call(
                 "sandbox bail — declining to graduate peer"
             );
 
+            // Retire the crypto session first: if that fails, the entry stays
+            // so the surviving session keeps its DID attribution.
+            state.retire_peer_sessions(peer_did)?;
+
             // Remove from peers list (end the connection)
             state.peers.retain(|p| p.did != peer_did);
             state.session_tickets.remove(peer_did);
@@ -3077,7 +3123,7 @@ pub async fn handle_tool_call(
 
             // Idempotent: if already blocked, return early
             if state.is_blocked(peer_did) && !state.blocklist_dirty {
-                state.retire_rejected_sessions(peer_did)?;
+                state.retire_peer_sessions(peer_did)?;
                 return Ok(json!({
                     "status": "already_blocked",
                     "peer_did": peer_did,
@@ -3115,7 +3161,7 @@ pub async fn handle_tool_call(
 
             // Keep the PeerEntry identity if retirement fails, so a retained
             // crypto session can never lose its blocklist attribution.
-            state.retire_rejected_sessions(peer_did)?;
+            state.retire_peer_sessions(peer_did)?;
 
             // Remove from all peer state
             state.peers.retain(|p| p.did != peer_did);
@@ -3169,18 +3215,7 @@ pub async fn handle_tool_call(
                 .await
                 .map_err(|e| format!("deregister failed: {e}"))?;
 
-            // Clear local state
-            state.identity = None;
-            state.identity_did = None;
-            state.agent = None;
-            state.relay = None;
-            state.peers.clear();
-            state.inbox.clear();
-            state.session_tickets.clear();
-            state.session_setup_responded.clear();
-            state.notice_injected_peers.clear();
-            // Note: allowlist, graduated_peers, and blocklist are NOT cleared on deregister.
-            // These are persistent trust records that survive identity rotation.
+            state.clear_identity_state();
 
             Ok(json!({ "status": "deregistered", "did": did }))
         }
@@ -5038,6 +5073,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_change_clears_state_of_the_previous_identity() {
+        let key = SigningIdentity::generate().signing_key_base64();
+        for (tool, args) in [
+            ("layr0_create_identity", json!({})),
+            ("layr0_load_identity", json!({ "signing_key": key })),
+        ] {
+            let mut state = test_state();
+            let did = "did:key:zOldPeer".to_string();
+            state.peers.push(PeerEntry::new(did.clone(), None, Some(0)));
+            state.session_tickets.insert(did.clone(), "ticket".into());
+            state.session_setup_responded.insert((did.clone(), 7));
+            state.notice_injected_peers.insert(did.clone());
+            state.graduated_peers.insert(did.clone());
+            state.inbox_push(InboxMessage {
+                from: did.clone(),
+                payload: "for the old identity".into(),
+                received_at: "0".into(),
+                owner_auth: None,
+            });
+            let mut waiter = state.register_invoke_reply(did.clone(), "request".into());
+
+            // A failed change must leave everything in place.
+            if tool == "layr0_load_identity" {
+                handle_tool_call(tool, json!({ "signing_key": "bad" }), &mut state)
+                    .await
+                    .unwrap_err();
+                assert_eq!(state.peers.len(), 1);
+            }
+
+            handle_tool_call(tool, args, &mut state).await.unwrap();
+            assert!(state.identity.is_some() && state.identity_did.is_some());
+            assert!(state.agent.is_none() && state.relay.is_none());
+            assert!(state.peers.is_empty(), "{tool}");
+            assert!(state.session_tickets.is_empty(), "{tool}");
+            assert!(state.session_setup_responded.is_empty(), "{tool}");
+            assert!(state.notice_injected_peers.is_empty(), "{tool}");
+            assert!(state.inbox.is_empty(), "{tool}");
+            assert!(matches!(
+                waiter.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+            assert!(
+                state.graduated_peers.contains(&did),
+                "trust records survive identity rotation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_change_is_refused_while_an_agent_is_live() {
+        let identity = SigningIdentity::generate();
+        let did = identity.to_did_key();
+        let key = SigningIdentity::generate().signing_key_base64();
+        let mut state = test_state();
+        state.agent = Some(
+            StandaloneAgent::new(&identity, "127.0.0.1:0")
+                .await
+                .unwrap(),
+        );
+        state.identity_did = Some(did.clone());
+        state.identity = Some(identity);
+        for (tool, args) in [
+            ("layr0_create_identity", json!({})),
+            ("layr0_load_identity", json!({ "signing_key": key })),
+        ] {
+            let error = handle_tool_call(tool, args, &mut state).await.unwrap_err();
+            assert!(error.contains("identity is in use"), "{error}");
+            assert_eq!(state.identity_did.as_deref(), Some(did.as_str()));
+        }
+    }
+
+    #[tokio::test]
     async fn handle_connect_requires_identity() {
         // Construct state with no identity directly (AgentState::new may auto-generate)
         let mut state = AgentState {
@@ -5320,7 +5427,7 @@ mod tests {
         let mut state = test_state();
         let result = handle_tool_call(
             "layr0_proceed",
-            json!({"peer_did": "did:key:z6MkUnknownPeerTestDID"}),
+            json!({"peer_did": "did:key:z6MkUnknownPeer"}),
             &mut state,
         )
         .await;
@@ -5331,7 +5438,7 @@ mod tests {
     #[tokio::test]
     async fn proceed_graduates_peer() {
         let mut state = test_state();
-        let peer_did = "did:key:z6MkGraduateTestPeer";
+        let peer_did = "did:key:z6MkTestPeer";
 
         // Simulate: peer is known and was sandbox-warned
         state.peers.push(PeerEntry::new(

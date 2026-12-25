@@ -293,3 +293,61 @@ async fn standalone_udp_v2_cookie_challenge_retry_under_load() {
         .expect("bob should receive decrypted message after cookie retry");
     assert_eq!(msg.payload, b"udp-v2-under-load-cookie-ok");
 }
+
+/// A removed responder peer cannot open a new session under its retired id,
+/// whether or not it had completed a handshake before removal.
+#[tokio::test]
+async fn standalone_removed_responder_peer_cannot_handshake_again() {
+    for handshake_first in [false, true] {
+        let alice_id = SigningIdentity::generate();
+        let bob_id = SigningIdentity::generate();
+        let alice_did = alice_id.to_did_key();
+        let alice = StandaloneAgent::new(&alice_id, "127.0.0.1:0")
+            .await
+            .unwrap();
+        let bob = StandaloneAgent::new(&bob_id, "127.0.0.1:0").await.unwrap();
+        let alice_pid = bob
+            .register_v2_responder_peer(
+                alice.dh_public_key(),
+                Some(&alice_did),
+                alice.local_addr().unwrap(),
+            )
+            .unwrap();
+
+        if handshake_first {
+            let bob_pid = alice
+                .initiate_handshake_udp(
+                    bob.dh_public_key(),
+                    None,
+                    bob.local_addr().unwrap(),
+                    &[2, 1],
+                )
+                .await
+                .unwrap();
+            for _ in 0..100 {
+                if alice.peer_session_ready(bob_pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(alice.peer_session_ready(bob_pid));
+            alice.remove_peer(bob_pid).unwrap();
+        }
+
+        bob.remove_peer(alice_pid).unwrap();
+        assert!(!bob.peer_dids_contains(&alice_did));
+
+        let bob_pid = alice
+            .initiate_handshake_udp(
+                bob.dh_public_key(),
+                None,
+                bob.local_addr().unwrap(),
+                &[2, 1],
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!alice.peer_session_ready(bob_pid));
+        assert_eq!(bob.session_manager().peer_count(), 0);
+    }
+}

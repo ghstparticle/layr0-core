@@ -442,6 +442,9 @@ async fn handle_session_setup(msg: &RelayMessage, state: &Arc<AppState>) {
         }
     };
 
+    // Whether this handler created the peer entry (as opposed to giving a
+    // session to one already known by DID), so a failure undoes only that.
+    let mut entry_created = false;
     if unknown_peer {
         // MAC verified as Initiator against the DID-derived pubkey. Only now
         // do we touch the directory and commit a durable peer slot.
@@ -494,9 +497,23 @@ async fn handle_session_setup(msg: &RelayMessage, state: &Arc<AppState>) {
         match agent.add_relay_peer(&pk, &msg.from) {
             Ok(peer_id) => {
                 info!(from = %msg.from, peer_id = peer_id.0, "auto-added peer (MAC-verified)");
-                agent_state
-                    .peers
-                    .push(PeerEntry::new(msg.from.clone(), None, Some(peer_id.0)));
+                // Reuse an entry known by DID but without a session (after a
+                // reconnect, or from discovery): a second entry for the DID
+                // would be shadowed by the first in every lookup.
+                match agent_state.peers.iter_mut().find(|p| p.did == msg.from) {
+                    Some(entry) => {
+                        entry.peer_id = Some(peer_id.0);
+                        entry.reset_handshake();
+                    }
+                    None => {
+                        entry_created = true;
+                        agent_state.peers.push(PeerEntry::new(
+                            msg.from.clone(),
+                            None,
+                            Some(peer_id.0),
+                        ));
+                    }
+                }
             }
             Err(e) => {
                 warn!(from = %msg.from, error = %e, "failed to auto-add peer post-verify");
@@ -552,7 +569,13 @@ async fn handle_session_setup(msg: &RelayMessage, state: &Arc<AppState>) {
             // non-contributory ephemeral).
             if committed_here {
                 let _ = agent.remove_peer_by_did(&msg.from);
-                agent_state.peers.retain(|p| p.did != msg.from);
+                if entry_created {
+                    agent_state.peers.retain(|p| p.did != msg.from);
+                } else if let Some(entry) = agent_state.peers.iter_mut().find(|p| p.did == msg.from)
+                {
+                    entry.peer_id = None;
+                    entry.reset_handshake();
+                }
             }
             return;
         }

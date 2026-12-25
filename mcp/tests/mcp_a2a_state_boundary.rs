@@ -697,6 +697,97 @@ fn restart_rejects_old_session_ciphertext_and_recovers() {
     });
 }
 
+/// Reconnecting replaces the agent, whose peer ids restart at 0. The first
+/// peer to connect afterwards must not be taken for the trusted peer that held
+/// id 0 before: it is attributed to its own DID, gets the sandbox notice, and
+/// never receives messages meant for the trusted peer.
+#[test]
+fn reconnect_never_aliases_a_trusted_peer_to_a_new_one() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let runtime = runtime();
+    runtime.block_on(async {
+        let net = Arc::new(MockNet::default());
+        let net_url = start_mock_net(Arc::clone(&net)).await;
+        let dirs = ["local", "trusted", "stranger"]
+            .map(|tag| TempConfigDir::new(&format!("reconnect-{tag}")));
+        let local = Agent::start("local", dirs[0].path(), &net_url);
+        let trusted = Agent::start("trusted", dirs[1].path(), &net_url);
+        let stranger = Agent::start("stranger", dirs[2].path(), &net_url);
+        let local_did = bring_online(&local, &net_url).await;
+        let trusted_did = bring_online(&trusted, &net_url).await;
+        let stranger_did = bring_online(&stranger, &net_url).await;
+
+        establish_session(&local, &trusted_did).await;
+        for (tool, status) in [
+            ("layr0_proceed", "graduated"),
+            ("layr0_promote", "promoted"),
+        ] {
+            let result = local.call(tool, json!({ "peer_did": trusted_did })).await;
+            assert_eq!(result["status"], status, "{result}");
+        }
+
+        let reconnect = || async {
+            let result = local
+                .call("layr0_connect_relay", json!({ "relay_url": net_url }))
+                .await;
+            assert_eq!(result["status"], "connected", "{result}");
+        };
+        let next_batch = || async {
+            // Wait on the depth, not on receive: an empty receive would
+            // already spend the once-per-peer notice.
+            wait_for("inbound delivery", Duration::from_secs(30), || async {
+                (local.status().await["inbox_depth"] == json!(1)).then_some(())
+            })
+            .await;
+            receive(&local).await
+        };
+        reconnect().await;
+
+        // The stranger is now the new agent's first peer.
+        establish_session(&stranger, &local_did).await;
+        let to_local = json!({ "peer_did": local_did, "message": "hi" });
+        let sent = stranger.call("layr0_send", to_local.clone()).await;
+        assert_eq!(sent["status"], "sent", "{sent}");
+        let batch = next_batch().await;
+        assert_eq!(batch["messages"][0]["from"], stranger_did.as_str());
+        assert_eq!(batch["untrusted_peers"], json!([stranger_did]));
+        assert!(batch["system_notice"].is_string());
+
+        // Nothing goes to the trusted peer until it has a session of its own.
+        let to_trusted = json!({ "peer_did": trusted_did, "message": "secret" });
+        let refused = local.call("layr0_send", to_trusted.clone()).await;
+        assert!(
+            refused["__tool_error"]
+                .as_str()
+                .is_some_and(|e| e.contains("no crypto session")),
+            "{refused}"
+        );
+        assert!(net.message_frames(&trusted_did).is_empty());
+
+        establish_session(&local, &trusted_did).await;
+        let sent = local.call("layr0_send", to_trusted).await;
+        assert_eq!(sent["status"], "sent", "{sent}");
+        let received = wait_for("trusted delivery", Duration::from_secs(30), || async {
+            let received = receive(&trusted).await;
+            (received["count"] == json!(1)).then_some(received)
+        })
+        .await;
+        assert_eq!(received["messages"][0]["payload"], "secret");
+
+        // A peer known by DID but without a session can initiate again.
+        reconnect().await;
+        let bailed = stranger
+            .call("layr0_bail", json!({ "peer_did": local_did }))
+            .await;
+        assert_eq!(bailed["status"], "bailed", "{bailed}");
+        establish_session(&stranger, &local_did).await;
+        let sent = stranger.call("layr0_send", to_local).await;
+        assert_eq!(sent["status"], "sent", "{sent}");
+        let batch = next_batch().await;
+        assert_eq!(batch["messages"][0]["from"], stranger_did.as_str());
+    });
+}
+
 /// W2 (GHST-1165 follow-up): a message larger than one relay frame budget
 /// (256 KiB of packet bytes) round-trips over the relay path — the sender's
 /// `layr0_send` fragments via `prepare_outbound_fragmented`, the mock relay

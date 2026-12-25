@@ -1860,7 +1860,7 @@ impl SessionManager {
     ///   state change: a reply never replaces a session (no reply ping-pong).
     ///
     /// Known limit (GHST-1406): recovery is initiator-driven. If only ONE side
-    /// expires (reachable only via `tick`, which no consumer drives yet) and
+    /// expires (reachable only via `tick`, which not every consumer drives) and
     /// rebuilds, the other side — still upgraded on the old peer ephemeral —
     /// treats the rebuilt side's reply as stale; traffic resumes only once
     /// that side re-initiates. The keypair/confirmation model in GHST-1406
@@ -2724,6 +2724,30 @@ impl V2PeerDirectory {
         by_addr.entry(peer_addr).or_default().push(idx);
     }
 
+    /// Stop accepting initial wire v2 handshakes for `peer_id`.
+    ///
+    /// Returns `true` if a registration was removed. Call this before
+    /// [`SessionManager::remove_peer`] when retiring a peer: a registration
+    /// left behind lets the holder of that key open a new session under the
+    /// retired id.
+    pub fn remove_peer(&self, peer_id: PeerId) -> bool {
+        let mut peers = self.peers.write();
+        let mut by_addr = self.by_addr.write();
+        let mut removed = false;
+        while let Some(pos) = peers.iter().position(|p| p.peer_id == peer_id) {
+            peers.remove(pos);
+            by_addr.retain(|_, indices| {
+                indices.retain(|&idx| idx != pos);
+                for idx in indices.iter_mut().filter(|idx| **idx > pos) {
+                    *idx -= 1;
+                }
+                !indices.is_empty()
+            });
+            removed = true;
+        }
+        removed
+    }
+
     /// Number of registered v2 responder peers.
     pub fn len(&self) -> usize {
         self.peers.read().len()
@@ -2943,6 +2967,72 @@ mod tests {
             .unwrap();
         bob.complete_ephemeral_exchange(PeerId(0), alice_eph)
             .unwrap();
+    }
+
+    /// Removing a directory entry blocks that key and leaves the address index
+    /// of the remaining peers intact.
+    #[test]
+    fn v2_directory_remove_peer_rejects_removed_key_only() {
+        let responder_id = IdentityKeypair::generate();
+        let responder_pub = *responder_id.public_key();
+        let responder_secret = StaticSecret::from(responder_id.secret().to_bytes());
+        let responder = SessionManager::new(responder_id);
+        let directory = V2PeerDirectory::new();
+        let cookies = CookieManager::new();
+        let addr = |n: u8| SocketAddr::from(([127, 0, 0, n], 9000));
+
+        let initiators: Vec<SessionManager> = (1..=3u8)
+            .map(|n| {
+                let id = IdentityKeypair::generate();
+                let public = *id.public_key();
+                let shared = kdf::compute_static_shared(&responder_secret, &public).unwrap();
+                directory.register_peer(
+                    PeerId(n.into()),
+                    public,
+                    None,
+                    addr(n),
+                    Zeroizing::new(mac::compute_hint_key(&shared)),
+                );
+                SessionManager::new(id)
+            })
+            .collect();
+
+        assert!(directory.remove_peer(PeerId(1)));
+        assert!(!directory.remove_peer(PeerId(1)));
+        assert_eq!(directory.len(), 2);
+
+        let dispatch = |n: u8| {
+            let init = initiators[usize::from(n) - 1]
+                .initiate_v2_handshake(
+                    &responder_pub,
+                    PeerId(0),
+                    OversightMode::Autonomous,
+                    crate::protocol::wire::WIRE_VERSIONS_V1_V2,
+                    None,
+                )
+                .unwrap();
+            directory.dispatch_inbound_init(
+                &responder,
+                &cookies,
+                &init,
+                addr(n),
+                OversightMode::Autonomous,
+            )
+        };
+        for n in [2u8, 3] {
+            let hmacs_before = directory.hmac_check_count();
+            dispatch(n).unwrap();
+            assert_eq!(
+                directory.hmac_check_count() - hmacs_before,
+                1,
+                "remaining peer {n} must still resolve through its address"
+            );
+            assert!(responder
+                .receiver_index_for_peer(PeerId(n.into()))
+                .is_some());
+        }
+        assert!(dispatch(1).is_err());
+        assert!(responder.receiver_index_for_peer(PeerId(1)).is_none());
     }
 
     /// Two SessionManagers exchange messages through byte buffers.

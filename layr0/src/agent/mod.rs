@@ -1078,6 +1078,64 @@ impl AgentDaemon {
         self.did_by_peer_id.lock().get(&peer_id.0).cloned()
     }
 
+    /// Retire a peer id: stop admitting its handshakes, drop its crypto session,
+    /// then forget its DID. If the session cannot be dropped the DID mapping is
+    /// kept and the error returned, so a live session never outlives its DID.
+    fn retire_peer(&self, peer_id: PeerId) -> Result<(), ProofNetError> {
+        self.v2_peer_dir.remove_peer(peer_id);
+        match self.session_manager.remove_peer(peer_id) {
+            // `PeerNotFound`: no session was ever established, or it already expired.
+            Ok(()) | Err(ProofNetError::PeerNotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.did_by_peer_id.lock().remove(&peer_id.0);
+        Ok(())
+    }
+
+    /// Resolve the DID that owns an authenticated session and apply the
+    /// per-peer policy. A session with no known DID, or whose DID is denied,
+    /// is retired and `None` is returned: the caller must drop the packet.
+    fn authorize_session_peer(&self, peer_id: PeerId, src: SocketAddr) -> Option<String> {
+        let reason = match self.peer_did_for_id(peer_id) {
+            Some(did) if matches!(self.policy.evaluate_peer(&did), PolicyDecision::Allowed) => {
+                return Some(did);
+            }
+            Some(_) => "peer denied by policy",
+            None => "no known DID for session",
+        };
+        tracing::warn!(peer_id = peer_id.0, %src, reason, "dropped inbound UDP packet");
+        if let Err(e) = self.retire_peer(peer_id) {
+            tracing::warn!(peer_id = peer_id.0, error = %e, "failed to retire session");
+        }
+        None
+    }
+
+    /// Start a wire v2 handshake, only if `peer_id` is still the id registered
+    /// for `peer_did`. The peer book stays locked throughout, so a concurrent
+    /// `Connect` cannot retire the id and then have a session created under it.
+    fn initiate_peer_handshake(
+        &self,
+        peer_did: &str,
+        peer_pub: &x25519_dalek::PublicKey,
+        peer_id: PeerId,
+    ) -> Result<Vec<u8>, ProofNetError> {
+        let mut book = self.peers_by_did.lock();
+        let entry = book
+            .get_mut(peer_did)
+            .filter(|e| e.peer_id == peer_id)
+            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
+        let init_pkt = self.session_manager.initiate_v2_handshake(
+            peer_pub,
+            peer_id,
+            OversightMode::Autonomous,
+            WIRE_VERSIONS_V1_V2,
+            None,
+        )?;
+        entry.awaiting_confirm = true;
+        entry.last_handshake_init_at = Some(Instant::now());
+        Ok(init_pkt)
+    }
+
     async fn run_session_tick(&self) {
         let actions = self.session_manager.tick();
         for (peer_id, action) in actions {
@@ -1182,25 +1240,23 @@ impl AgentDaemon {
                 }
             }
             Ok(PacketType::HandshakeRespPQ) => {
-                let peer_did = self.find_did_by_addr(src);
-                if let Some(ref did) = peer_did {
-                    if !matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed) {
-                        tracing::debug!(%src, "dropped inbound 0x08 HandshakeRespPQ denied by policy");
-                        return;
-                    }
-                }
-                match self
-                    .session_manager
-                    .complete_v2_handshake_resp(raw, peer_did.as_deref())
-                {
+                // The receiver index identifies the peer, not the source address:
+                // a peer may have roamed, or share its address with another.
+                match self.session_manager.complete_v2_handshake_resp(raw, None) {
                     Ok(peer_id) => {
-                        if let Some(did) = peer_did {
-                            if let Some(entry) = self.peers_by_did.lock().get_mut(&did) {
-                                entry.peer_id = peer_id;
-                                entry.wire_version = WIRE_VERSION_2;
-                                entry.awaiting_confirm = false;
-                                entry.last_handshake_init_at = None;
-                            }
+                        let Some(did) = self.authorize_session_peer(peer_id, src) else {
+                            return;
+                        };
+                        self.session_manager.pin_peer_v2(Some(&did), None);
+                        if let Some(entry) = self
+                            .peers_by_did
+                            .lock()
+                            .get_mut(&did)
+                            .filter(|e| e.peer_id == peer_id)
+                        {
+                            entry.wire_version = WIRE_VERSION_2;
+                            entry.awaiting_confirm = false;
+                            entry.last_handshake_init_at = None;
                         }
                         let _ = self.persist_peers();
                         self.handshake_notify.notify_waiters();
@@ -1213,14 +1269,9 @@ impl AgentDaemon {
             Ok(PacketType::Data) | Ok(PacketType::ApplicationMessage) => {
                 match self.session_manager.process_inbound_assembled(raw) {
                     Ok(InboundOutcome::Complete(peer_id, payload, _action)) => {
-                        let known_did = self.did_by_peer_id.lock().get(&peer_id.0).cloned();
-                        if let Some(ref did) = known_did {
-                            if !matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed) {
-                                tracing::debug!(%src, "dropped inbound UDP data denied by policy");
-                                return;
-                            }
-                        }
-                        let from_did = known_did.unwrap_or_else(|| format!("peer:{}", peer_id.0));
+                        let Some(from_did) = self.authorize_session_peer(peer_id, src) else {
+                            return;
+                        };
                         let wire_version = self
                             .session_manager
                             .session_wire_version(peer_id)
@@ -1239,7 +1290,9 @@ impl AgentDaemon {
                         }
                         q.push_back(msg);
                     }
-                    Ok(InboundOutcome::FragmentBuffered(_)) => {}
+                    Ok(InboundOutcome::FragmentBuffered(peer_id)) => {
+                        self.authorize_session_peer(peer_id, src);
+                    }
                     Err(e) => {
                         tracing::debug!(error = %e, %src, "dropped inbound encrypted packet");
                     }
@@ -1253,14 +1306,6 @@ impl AgentDaemon {
                 );
             }
         }
-    }
-
-    fn find_did_by_addr(&self, src: SocketAddr) -> Option<String> {
-        self.peers_by_did
-            .lock()
-            .values()
-            .find(|e| e.addr == Some(src))
-            .map(|e| e.did.clone())
     }
 
     async fn handle_unix_connection(
@@ -2078,9 +2123,16 @@ impl AgentDaemon {
             None => None,
         };
 
-        let (existing_id, prev_mlkem768, prev_mldsa65) = {
-            let map = self.peers_by_did.lock();
-            match map.get(&peer_did) {
+        let our_secret = x25519_dalek::StaticSecret::from(*self.x25519_secret_bytes);
+        let hint_key = kdf::compute_static_shared(&our_secret, &peer_pub)
+            .ok()
+            .map(|shared| Zeroizing::new(mac::compute_hint_key(&shared)));
+
+        // Replace any previous registration in one critical section so concurrent
+        // `Connect`s for the same DID cannot leave a second live peer id behind.
+        let replaced = {
+            let mut book = self.peers_by_did.lock();
+            let (old_id, prev_mlkem768, prev_mldsa65) = match book.get(&peer_did) {
                 Some(prev) if prev.x25519_pub == peer_pub => (
                     Some(prev.peer_id),
                     prev.mlkem768_pub,
@@ -2088,65 +2140,71 @@ impl AgentDaemon {
                 ),
                 Some(prev) => (Some(prev.peer_id), None, None),
                 None => (None, None, None),
+            };
+            match old_id.map_or(Ok(()), |id| self.retire_peer(id)) {
+                Ok(()) => {
+                    let peer_id = PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
+                    book.insert(
+                        peer_did.clone(),
+                        PeerBookEntry {
+                            peer_id,
+                            did: peer_did.clone(),
+                            x25519_pub: peer_pub,
+                            mlkem768_pub: peer_mlkem768_pub.or(prev_mlkem768),
+                            mldsa65_pub: peer_mldsa65_pub.or(prev_mldsa65),
+                            addr: parsed_addr,
+                            wire_version: selected,
+                            awaiting_confirm: false,
+                            last_handshake_init_at: None,
+                        },
+                    );
+                    // Map the DID before admitting handshakes: a session must
+                    // never exist without one.
+                    self.did_by_peer_id
+                        .lock()
+                        .insert(peer_id.0, peer_did.clone());
+                    if let Some(hint_key) = hint_key {
+                        self.v2_peer_dir.register_peer(
+                            peer_id,
+                            peer_pub,
+                            Some(peer_did.clone()),
+                            parsed_addr.unwrap_or(self.listen_addr),
+                            hint_key,
+                        );
+                    }
+                    Ok((peer_id, old_id.is_some()))
+                }
+                Err(e) => Err(e),
             }
         };
-        if let Some(old_id) = existing_id {
-            self.pending_fragment_envelopes.lock().clear_peer(&peer_did);
-            let _ = self.session_manager.remove_peer(old_id);
-        }
-
-        let effective_mlkem768 = peer_mlkem768_pub.or(prev_mlkem768);
-        let effective_mldsa65 = peer_mldsa65_pub.or(prev_mldsa65);
-
-        let peer_id = PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
-
-        let our_secret = x25519_dalek::StaticSecret::from(*self.x25519_secret_bytes);
-        if let Ok(static_shared) = kdf::compute_static_shared(&our_secret, &peer_pub) {
-            let hint_key = Zeroizing::new(mac::compute_hint_key(&static_shared));
-            let reg_addr = parsed_addr.unwrap_or(self.listen_addr);
-            self.v2_peer_dir.register_peer(
-                peer_id,
-                peer_pub,
-                Some(peer_did.clone()),
-                reg_addr,
-                hint_key,
-            );
-        }
-
-        self.peers_by_did.lock().insert(
-            peer_did.clone(),
-            PeerBookEntry {
-                peer_id,
-                did: peer_did.clone(),
-                x25519_pub: peer_pub,
-                mlkem768_pub: effective_mlkem768,
-                mldsa65_pub: effective_mldsa65,
-                addr: parsed_addr,
-                wire_version: selected,
-                awaiting_confirm: false,
-                last_handshake_init_at: None,
-            },
-        );
-        self.did_by_peer_id
-            .lock()
-            .insert(peer_id.0, peer_did.clone());
+        let peer_id = match replaced {
+            Ok((peer_id, had_previous)) => {
+                if had_previous {
+                    self.pending_fragment_envelopes.lock().clear_peer(&peer_did);
+                }
+                peer_id
+            }
+            Err(e) => {
+                let _ = self.audit.record(
+                    creds.pid,
+                    creds.uid,
+                    "connect",
+                    "error",
+                    Some(&e.to_string()),
+                );
+                return AgentResponse::Error {
+                    code: "session_retire_failed".to_string(),
+                    message: format!("could not retire the previous session: {e}"),
+                };
+            }
+        };
         let _ = self.persist_peers();
 
         let mut session_ready = false;
         if selected >= WIRE_VERSION_2 {
             if let Some(addr) = parsed_addr {
-                match self.session_manager.initiate_v2_handshake(
-                    &peer_pub,
-                    peer_id,
-                    OversightMode::Autonomous,
-                    WIRE_VERSIONS_V1_V2,
-                    None,
-                ) {
+                match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
                     Ok(init_pkt) => {
-                        if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                            entry.awaiting_confirm = true;
-                            entry.last_handshake_init_at = Some(Instant::now());
-                        }
                         let _ = self.udp.send_to(&init_pkt, addr).await;
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                         while tokio::time::Instant::now() < deadline {
@@ -2187,18 +2245,8 @@ impl AgentDaemon {
                 // unnecessary simultaneous-open glare when the peer already initiated.
                 let _ = self.poll_relay_inbox(false, None).await;
                 if self.session_manager.session_wire_version(peer_id).is_none() {
-                    match self.session_manager.initiate_v2_handshake(
-                        &peer_pub,
-                        peer_id,
-                        OversightMode::Autonomous,
-                        WIRE_VERSIONS_V1_V2,
-                        None,
-                    ) {
+                    match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
                         Ok(init_pkt) => {
-                            if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                entry.awaiting_confirm = true;
-                                entry.last_handshake_init_at = Some(Instant::now());
-                            }
                             let recv_idx = self
                                 .session_manager
                                 .receiver_index_for_peer(peer_id)
@@ -2461,18 +2509,8 @@ impl AgentDaemon {
                     || last_init_at.is_none_or(|t| t.elapsed() >= HANDSHAKE_REINIT_COOLDOWN);
                 if should_reinitiate {
                     let _ = self.session_manager.remove_peer(peer_id);
-                    match self.session_manager.initiate_v2_handshake(
-                        &peer_pub,
-                        peer_id,
-                        OversightMode::Autonomous,
-                        WIRE_VERSIONS_V1_V2,
-                        None,
-                    ) {
+                    match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
                         Ok(init_pkt) => {
-                            if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                entry.awaiting_confirm = true;
-                                entry.last_handshake_init_at = Some(Instant::now());
-                            }
                             let recv_idx = self
                                 .session_manager
                                 .receiver_index_for_peer(peer_id)
@@ -5935,5 +5973,326 @@ mod tests {
         assert!(!local.is_https);
         assert_eq!(local.port, 9999);
         assert_eq!(local.fetch_url, "http://127.0.0.1:9999/alice/did.jsonl");
+    }
+
+    const ALICE: &str = "did:webvh:QmAlice:example.test:agents:alice";
+    const BOB: &str = "did:webvh:QmBob:example.test:agents:bob";
+    const DENIED: &str = "did:webvh:QmMallory:example.test:agents:mallory";
+
+    async fn test_daemon() -> (tempfile::TempDir, Arc<AgentDaemon>) {
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{ALICE}\", \"{BOB}\"]\n"),
+        )
+        .unwrap();
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        (dir, daemon)
+    }
+
+    /// Remote end of a UDP session, driven by hand against `handle_udp_packet`.
+    struct RemotePeer {
+        sm: SessionManager,
+        public: x25519_dalek::PublicKey,
+        socket: UdpSocket,
+        daemon_id: PeerId,
+    }
+
+    impl RemotePeer {
+        async fn new() -> Self {
+            let identity = layr0_core::identity::IdentityKeypair::generate();
+            Self {
+                public: *identity.public_key(),
+                sm: SessionManager::new(identity),
+                socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                daemon_id: PeerId(0),
+            }
+        }
+
+        fn addr(&self) -> SocketAddr {
+            self.socket.local_addr().unwrap()
+        }
+
+        fn init(&self, daemon: &AgentDaemon) -> Vec<u8> {
+            let _ = self.sm.remove_peer(self.daemon_id);
+            let secret = x25519_dalek::StaticSecret::from(*daemon.x25519_secret_bytes);
+            self.sm
+                .initiate_v2_handshake(
+                    &x25519_dalek::PublicKey::from(&secret),
+                    self.daemon_id,
+                    OversightMode::Autonomous,
+                    WIRE_VERSIONS_V1_V2,
+                    None,
+                )
+                .unwrap()
+        }
+
+        /// Full handshake through the daemon's UDP handler.
+        async fn handshake(&self, daemon: &AgentDaemon) {
+            daemon
+                .handle_udp_packet(&self.init(daemon), self.addr())
+                .await;
+            let mut buf = vec![0u8; 65_536];
+            let n = tokio::time::timeout(Duration::from_secs(5), self.socket.recv(&mut buf))
+                .await
+                .expect("daemon must answer the handshake")
+                .unwrap();
+            self.sm.complete_v2_handshake_resp(&buf[..n], None).unwrap();
+        }
+
+        /// Handshake admitted directly under `peer_id`, bypassing `Connect`.
+        fn handshake_as(&self, daemon: &AgentDaemon, peer_id: PeerId) {
+            let resp = daemon
+                .session_manager
+                .accept_v2_handshake_init(
+                    &self.init(daemon),
+                    &self.public,
+                    peer_id,
+                    None,
+                    OversightMode::Autonomous,
+                    None,
+                )
+                .unwrap();
+            self.sm.complete_v2_handshake_resp(&resp, None).unwrap();
+        }
+
+        fn encrypt(&self, payload: &[u8]) -> Vec<Vec<u8>> {
+            self.sm
+                .prepare_outbound_fragmented(self.daemon_id, payload, RELAY_FRAGMENT_BUDGET)
+                .unwrap()
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect()
+        }
+
+        async fn send(&self, daemon: &AgentDaemon, payload: &[u8]) {
+            for packet in self.encrypt(payload) {
+                daemon.handle_udp_packet(&packet, self.addr()).await;
+            }
+        }
+    }
+
+    async fn register(daemon: &AgentDaemon, did: &str, public: &x25519_dalek::PublicKey) -> PeerId {
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        let op = AgentOp::Connect {
+            peer_did: did.to_string(),
+            peer_x25519_pub_b64: BASE64_STANDARD.encode(public.as_bytes()),
+            peer_wire_versions: vec![2, 1],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+        };
+        match daemon.handle_op_with_creds(creds, op).await {
+            AgentResponse::Connected { peer_id, .. } => PeerId(peer_id),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+    }
+
+    fn drain(daemon: &AgentDaemon) -> Vec<(String, Vec<u8>)> {
+        daemon
+            .inbound_queue
+            .lock()
+            .drain(..)
+            .map(|m| (m.from_did, m.payload))
+            .collect()
+    }
+
+    fn has_session(daemon: &AgentDaemon, peer_id: PeerId) -> bool {
+        daemon.session_manager.peer_session_state(peer_id).is_some()
+    }
+
+    #[tokio::test]
+    async fn udp_data_without_did_mapping_is_dropped_and_session_retired() {
+        let (_dir, daemon) = test_daemon().await;
+        let peer_id = PeerId(77);
+        let fragmented = vec![0x5a; 200_000];
+        for payload in [b"hello".as_slice(), fragmented.as_slice()] {
+            let remote = RemotePeer::new().await;
+            remote.handshake_as(&daemon, peer_id);
+            assert!(has_session(&daemon, peer_id));
+
+            remote.send(&daemon, payload).await;
+
+            assert!(drain(&daemon).is_empty());
+            assert!(!has_session(&daemon, peer_id));
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_data_from_policy_denied_did_is_dropped_and_session_retired() {
+        let (_dir, daemon) = test_daemon().await;
+        let peer_id = PeerId(77);
+        daemon
+            .did_by_peer_id
+            .lock()
+            .insert(peer_id.0, DENIED.to_string());
+        let remote = RemotePeer::new().await;
+        remote.handshake_as(&daemon, peer_id);
+
+        remote.send(&daemon, b"hello").await;
+
+        assert!(drain(&daemon).is_empty());
+        assert!(!has_session(&daemon, peer_id));
+    }
+
+    #[tokio::test]
+    async fn udp_data_from_mapped_allowed_did_is_delivered() {
+        let (_dir, daemon) = test_daemon().await;
+        let remote = RemotePeer::new().await;
+        let peer_id = register(&daemon, ALICE, &remote.public).await;
+        remote.handshake(&daemon).await;
+
+        remote.send(&daemon, b"hello").await;
+
+        assert_eq!(drain(&daemon), vec![(ALICE.to_string(), b"hello".to_vec())]);
+        assert!(has_session(&daemon, peer_id));
+    }
+
+    #[tokio::test]
+    async fn reconnect_with_new_key_retires_old_session_and_key() {
+        let (_dir, daemon) = test_daemon().await;
+        let old = RemotePeer::new().await;
+        let old_id = register(&daemon, ALICE, &old.public).await;
+        old.handshake(&daemon).await;
+        let in_flight = old.encrypt(b"sent before the key changed");
+
+        let new = RemotePeer::new().await;
+        let new_id = register(&daemon, ALICE, &new.public).await;
+        assert_ne!(old_id, new_id);
+        assert!(!has_session(&daemon, old_id));
+        assert_eq!(daemon.peer_did_for_id(old_id), None);
+        for packet in in_flight {
+            daemon.handle_udp_packet(&packet, old.addr()).await;
+        }
+        assert!(drain(&daemon).is_empty());
+
+        new.handshake(&daemon).await;
+        new.send(&daemon, b"from the new key").await;
+        assert_eq!(
+            drain(&daemon),
+            vec![(ALICE.to_string(), b"from the new key".to_vec())]
+        );
+
+        // The replaced key can no longer open a session as this peer.
+        daemon
+            .handle_udp_packet(&old.init(&daemon), old.addr())
+            .await;
+        assert!(!has_session(&daemon, old_id));
+        assert_eq!(daemon.session_manager.peer_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_with_same_key_binds_handshake_to_current_id() {
+        let (_dir, daemon) = test_daemon().await;
+        let remote = RemotePeer::new().await;
+        let old_id = register(&daemon, ALICE, &remote.public).await;
+        remote.handshake(&daemon).await;
+
+        let new_id = register(&daemon, ALICE, &remote.public).await;
+        remote.handshake(&daemon).await;
+
+        assert!(!has_session(&daemon, old_id));
+        assert!(has_session(&daemon, new_id));
+        remote.send(&daemon, b"hello again").await;
+        assert_eq!(
+            drain(&daemon),
+            vec![(ALICE.to_string(), b"hello again".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_is_refused_for_a_replaced_peer_id() {
+        let (_dir, daemon) = test_daemon().await;
+        let remote = RemotePeer::new().await;
+        let old_id = register(&daemon, ALICE, &remote.public).await;
+        let new_id = register(&daemon, ALICE, &remote.public).await;
+
+        assert!(daemon
+            .initiate_peer_handshake(ALICE, &remote.public, old_id)
+            .is_err());
+        assert!(!has_session(&daemon, old_id));
+        daemon
+            .initiate_peer_handshake(ALICE, &remote.public, new_id)
+            .unwrap();
+        assert!(has_session(&daemon, new_id));
+    }
+
+    #[tokio::test]
+    async fn handshake_response_is_attributed_by_session_not_source_address() {
+        let (_dir, daemon) = test_daemon().await;
+        let alice = RemotePeer::new().await;
+        let bob = RemotePeer::new().await;
+        let alice_id = register(&daemon, ALICE, &alice.public).await;
+        let bob_id = register(&daemon, BOB, &bob.public).await;
+        // Both peers sit behind one address.
+        for entry in daemon.peers_by_did.lock().values_mut() {
+            entry.addr = Some(bob.addr());
+        }
+
+        let respond = |remote: &RemotePeer, init: &[u8]| {
+            let secret = x25519_dalek::StaticSecret::from(*daemon.x25519_secret_bytes);
+            remote
+                .sm
+                .accept_v2_handshake_init(
+                    init,
+                    &x25519_dalek::PublicKey::from(&secret),
+                    remote.daemon_id,
+                    None,
+                    OversightMode::Autonomous,
+                    None,
+                )
+                .unwrap()
+        };
+        for (did, id, remote) in [(ALICE, alice_id, &alice), (BOB, bob_id, &bob)] {
+            let init = daemon
+                .initiate_peer_handshake(did, &remote.public, id)
+                .unwrap();
+            daemon
+                .handle_udp_packet(&respond(remote, &init), bob.addr())
+                .await;
+            let book = daemon.peers_by_did.lock();
+            assert_eq!(book[ALICE].peer_id, alice_id);
+            assert_eq!(book[BOB].peer_id, bob_id);
+            assert!(!book[did].awaiting_confirm);
+        }
+
+        // With no DID mapping the completed session is retired, not kept.
+        let orphan = RemotePeer::new().await;
+        let orphan_id = PeerId(77);
+        let init = daemon
+            .session_manager
+            .initiate_v2_handshake(
+                &orphan.public,
+                orphan_id,
+                OversightMode::Autonomous,
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        daemon
+            .handle_udp_packet(&respond(&orphan, &init), orphan.addr())
+            .await;
+        assert!(!has_session(&daemon, orphan_id));
     }
 }

@@ -99,11 +99,20 @@ impl Fixture {
 
 #[tokio::test]
 async fn reject_retires_all_sessions_and_drops_relabelled_single_and_fragmented_ciphertext() {
+    assert_retires_sessions("layr0_reject", "rejected").await;
+}
+
+#[tokio::test]
+async fn bail_retires_all_sessions_and_drops_relabelled_single_and_fragmented_ciphertext() {
+    assert_retires_sessions("layr0_bail", "bailed").await;
+}
+
+async fn assert_retires_sessions(tool: &str, status: &str) {
     let f = Fixture::new(2).await;
     let current = *f.peers.last().unwrap();
     let before = f
         .remote
-        .prepare_outbound(current, b"before rejection")
+        .prepare_outbound(current, b"before removal")
         .unwrap();
     f.deliver(before.as_bytes(), &f.did).await;
     assert_eq!(f.state.agent_state.lock().await.inbox.len(), 1);
@@ -116,7 +125,7 @@ async fn reject_retires_all_sessions_and_drops_relabelled_single_and_fragmented_
     f.deliver(fragments[0].as_bytes(), &f.did).await;
     let single = f
         .remote
-        .prepare_outbound(current, b"after rejection")
+        .prepare_outbound(current, b"after removal")
         .unwrap();
     let older = f
         .remote
@@ -124,11 +133,16 @@ async fn reject_retires_all_sessions_and_drops_relabelled_single_and_fragmented_
         .unwrap();
     {
         let mut state = f.state.agent_state.lock().await;
-        let result = handle_tool_call("layr0_reject", json!({"peer_did": f.did}), &mut state)
+        state.session_tickets.insert(f.did.clone(), "ticket".into());
+        state.session_setup_responded.insert((f.did.clone(), 7));
+        let result = handle_tool_call(tool, json!({"peer_did": f.did}), &mut state)
             .await
             .unwrap();
-        assert_eq!(result["status"], "rejected");
+        assert_eq!(result["status"], status);
         assert!(state.peers.is_empty());
+        assert!(state.session_tickets.is_empty());
+        assert!(state.session_setup_responded.is_empty());
+        assert!(!state.notice_injected_peers.contains(&f.did));
         assert!(state.inbox.is_empty());
     }
     let relabelled = "did:key:zUnblockedRelayEnvelope";

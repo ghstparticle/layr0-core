@@ -736,10 +736,19 @@ impl StandaloneAgent {
     /// A new peer can be added afterward via `add_relay_peer` or `add_peer_with_did`,
     /// which allocates a fresh `PeerId` (the old one is retired). The inbound index
     /// table entry enters a cooling period before the receiver index is freed.
+    ///
+    /// A peer registered with `register_v2_responder_peer` also loses that
+    /// registration, so it cannot open a new session under the retired id.
     pub fn remove_peer(&self, peer_id: PeerId) -> Result<()> {
-        self.session_manager
-            .remove_peer(peer_id)
-            .map_err(|e| SdkError::ControlSocket(format!("remove_peer failed: {e}")))?;
+        let was_responder = self.v2_peer_directory.remove_peer(peer_id);
+        match self.session_manager.remove_peer(peer_id) {
+            Ok(()) => {}
+            // A registered responder peer has no session until it handshakes.
+            Err(ProofNetError::PeerNotFound(_)) if was_responder => {}
+            Err(e) => {
+                return Err(SdkError::ControlSocket(format!("remove_peer failed: {e}")));
+            }
+        }
 
         self.peer_endpoints.write().remove(&peer_id.0);
         self.peer_dids.write().remove(&peer_id.0);

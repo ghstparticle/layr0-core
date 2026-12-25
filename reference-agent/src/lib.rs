@@ -28,6 +28,7 @@ use thiserror::Error;
 use layr0_core::auth::capability::Capability as UcanCapability;
 use layr0_core::auth::oversight::OversightAction;
 use layr0_core::auth::ucan::{NonceTracker, SignedUcan};
+use layr0_core::crypto::session::SessionAction;
 use layr0_core::identity::keypair::{decode_did_key, ed25519_public_to_x25519, SigningIdentity};
 use layr0_core::message::envelope::{Envelope, MessageType};
 use layr0_core::protocol::wire::{
@@ -38,7 +39,7 @@ use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::session_manager::{
     decode_setup_payload, select_wire_version, InboundOutcome, SessionManager, SetupRole,
 };
-use layr0_core::types::{OversightMode, PacketType, ReceiverIndex};
+use layr0_core::types::{OversightMode, PacketType, ReceiverIndex, SessionState};
 
 use layr0_sdk::agent_card::{AgentCard, Capability};
 use layr0_sdk::directory::DirectoryClient;
@@ -65,6 +66,14 @@ pub const MAX_SERVER_PEERS: usize = 64;
 
 /// Minimum quiet period before a server peer is eligible for lazy reap.
 const SERVER_PEER_IDLE_REAP_AFTER: Duration = Duration::from_secs(30);
+
+/// How often the server loop drives session deadlines: lifetime expiry,
+/// old-key erasure and eviction of stalled partial messages.
+const SERVER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Cap on DIDs remembered as lapsed (see [`ServerPeerSlots::lapsed`]). Hitting
+/// it clears the set; the cost is that those peers must re-initiate themselves.
+const MAX_LAPSED_PEERS: usize = 1024;
 
 /// Command path of the reference agent's single advertised capability.
 /// Any Invoke/TaskCreate envelope is, by construction, an invocation of this
@@ -935,9 +944,20 @@ async fn run_server(
     // `SessionManager::add_peer`). We cap the peer map at `MAX_SERVER_PEERS`
     // and, once full, lazily reap only idle peers.
     let mut slots = ServerPeerSlots::default();
+    let mut ticker = tokio::time::interval(SERVER_TICK_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let msg = match relay.recv().await {
+        // `recv` only awaits an mpsc receiver, so losing the race to the
+        // ticker never drops a message.
+        let received = tokio::select! {
+            _ = ticker.tick() => {
+                tick_server_sessions(session, &mut slots);
+                continue;
+            }
+            received = relay.recv() => received,
+        };
+        let msg = match received {
             Ok(m) => m,
             Err(e) => {
                 // Round-2 review I2: the WS reader task stopping mid-serve is
@@ -993,6 +1013,18 @@ async fn run_server(
                     tracing::warn!(from = %msg.from, "session_setup missing receiver_index");
                     continue;
                 };
+                // The answer to a renewal we initiated completes that session
+                // and is never itself answered.
+                if complete_renewal(
+                    session,
+                    &mut slots,
+                    &msg.from,
+                    their_recv,
+                    msg.setup_mac.as_deref(),
+                    &raw_payload,
+                ) {
+                    continue;
+                }
                 // GHST-107: verify the setup MAC *before* committing any
                 // durable slot. A rejected packet must not advance
                 // `next_peer_id`, insert into `peers`, or add a SessionManager
@@ -1013,32 +1045,7 @@ async fn run_server(
                 // peer's receiver index in one core transaction.
                 // Reply with our own session_setup so the initiator can
                 // stamp outbound packets.
-                let Some(our_recv) = session.receiver_index_for_peer(peer_id) else {
-                    continue;
-                };
-                let Some(reply_mac) =
-                    session.session_setup_mac(peer_id, SetupRole::Responder, our_recv.0)
-                else {
-                    tracing::warn!(from = %msg.from, "no shared secret for session_setup MAC");
-                    continue;
-                };
-                let reply_mac_b64 = BASE64_STANDARD.encode(&reply_mac);
-                let Some(reply_payload) = session.session_setup_payload(peer_id) else {
-                    continue;
-                };
-                match relay
-                    .send_session_setup(&msg.from, our_recv.0, &reply_mac_b64, &reply_payload, None)
-                    .await
-                {
-                    Ok(resp) => {
-                        if let Some(ticket) = &resp.session_ticket {
-                            tracing::debug!(peer = %msg.from, ticket_len = ticket.len(), "received session ticket");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(from = %msg.from, error = %e, "reply session_setup");
-                    }
-                }
+                send_setup(relay, session, peer_id, &msg.from, SetupRole::Responder).await;
             }
             "message" => {
                 let ciphertext = match BASE64_STANDARD.decode(msg.payload.as_bytes()) {
@@ -1130,6 +1137,22 @@ async fn run_server(
                     }
                     Err(e) => {
                         tracing::warn!(claimed_from = %msg.from, error = %e, "decrypt");
+                        // A frame for a session we no longer hold: if this
+                        // peer's session lapsed here, offer it a fresh one.
+                        if matches!(e, layr0_core::error::ProofNetError::PeerNotFound(_)) {
+                            if let Some(peer_id) =
+                                begin_renewal(session, &mut slots, &msg.from, oversight)
+                            {
+                                send_setup(
+                                    relay,
+                                    session,
+                                    peer_id,
+                                    &msg.from,
+                                    SetupRole::Initiator,
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }
             }
@@ -1397,6 +1420,46 @@ fn evaluate_inbound_payload(
     }
 }
 
+/// Send our `session_setup` for `peer_id`'s current session, MACed as `role`.
+/// Failures are logged, never fatal to the serve loop.
+async fn send_setup(
+    relay: &WsRelayClient,
+    session: &SessionManager,
+    peer_id: PeerId,
+    to: &str,
+    role: SetupRole,
+) {
+    let Some(our_recv) = session.receiver_index_for_peer(peer_id) else {
+        return;
+    };
+    let Some(mac) = session.session_setup_mac(peer_id, role, our_recv.0) else {
+        tracing::warn!(to = %to, "no shared secret for session_setup MAC");
+        return;
+    };
+    let Some(payload) = session.session_setup_payload(peer_id) else {
+        return;
+    };
+    match relay
+        .send_session_setup(
+            to,
+            our_recv.0,
+            &BASE64_STANDARD.encode(&mac),
+            &payload,
+            None,
+        )
+        .await
+    {
+        Ok(resp) => {
+            if let Some(ticket) = &resp.session_ticket {
+                tracing::debug!(peer = %to, ticket_len = ticket.len(), "received session ticket");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(to = %to, ?role, error = %e, "send session_setup");
+        }
+    }
+}
+
 /// Re-encrypt `payload` under the peer's session and send it back — the
 /// `/echo` action. Failures are logged, never fatal to the serve loop.
 async fn echo_back(
@@ -1471,13 +1534,15 @@ fn invoke_reply_payload(payload: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Single-writer claim, walked (Sharp Directive 4):
 ///
-/// - **Writers:** exactly one — the `run_server` receive loop, which mutates
-///   this struct at two sites: the `"session_setup"` branch (via
+/// - **Writers:** exactly one — the `run_server` loop, which mutates this
+///   struct at three sites: the `"session_setup"` branch (via
 ///   [`admit_session_setup`], mutating `peers` / `peer_activity` /
-///   `nonce_trackers` / `next_peer_id`) and the `"message"` branch (a
-///   `peer_activity` insert, plus `nonce_trackers` via
-///   [`evaluate_inbound_payload`] → [`acquire_replay_window`]).
-/// - **Readers:** the same two branches of the same loop — no other reader
+///   `nonce_trackers` / `next_peer_id` / `lapsed`, and [`complete_renewal`]),
+///   the `"message"` branch (a `peer_activity` insert, `nonce_trackers` via
+///   [`evaluate_inbound_payload`] → [`acquire_replay_window`], and
+///   [`begin_renewal`]), and the ticker branch ([`tick_server_sessions`],
+///   removing expired peers). `select!` runs one branch body at a time.
+/// - **Readers:** the same branches of the same loop — no other reader
 ///   exists; nothing is exported, logged-by-reference, or polled elsewhere.
 /// - **Coordination primitive:** exclusive ownership. The value is a local
 ///   variable of the `run_server` async fn, accessed only through `&mut`
@@ -1511,6 +1576,11 @@ struct ServerPeerSlots {
     nonce_trackers: HashMap<String, NonceTracker>,
     /// Monotonic id source — ids are never reused.
     next_peer_id: u32,
+    /// Wire v1 peers whose session expired here. Such a peer may run no
+    /// session deadlines of its own and keep sending under the dead session;
+    /// its next message triggers one [`begin_renewal`]. Only DIDs that were
+    /// authenticated and admitted enter, bounded by [`MAX_LAPSED_PEERS`].
+    lapsed: HashSet<String>,
 }
 
 impl ServerPeerSlots {
@@ -1674,50 +1744,8 @@ fn admit_session_setup(
         slots.peer_activity.insert(id, Instant::now());
         return SetupAdmission::Admitted(id);
     }
-    if slots.peers.len() >= MAX_SERVER_PEERS {
-        let now = Instant::now();
-        if let Some((evict_did, evict_peer_id)) = least_recently_active_idle_peer(
-            &slots.peers,
-            &slots.peer_activity,
-            now,
-            SERVER_PEER_IDLE_REAP_AFTER,
-        ) {
-            if let Err(e) = session.remove_peer(evict_peer_id) {
-                tracing::warn!(
-                    from = %from,
-                    evict_peer_id = evict_peer_id.0,
-                    error = %e,
-                    "peer table full — idle peer removal failed"
-                );
-                return SetupAdmission::Rejected;
-            }
-            slots.peers.remove(&evict_did);
-            slots.peer_activity.remove(&evict_peer_id);
-            // Replay windows are keyed by DID and deliberately SURVIVE the
-            // reap while they hold live nonces: a reaped DID that reconnects
-            // gets a fresh PeerId but the same replay window, so a still-valid
-            // leaf cannot be replayed across the session churn. Sweep the
-            // whole map here (a bounded, reap-rate-limited event), dropping
-            // only trackers whose every nonce has expired — replaying those
-            // tokens fails the chain expiry check regardless.
-            slots
-                .nonce_trackers
-                .retain(|_, tracker| tracker.evict_expired() > 0);
-            tracing::info!(
-                from = %from,
-                evicted = %evict_did,
-                evict_peer_id = evict_peer_id.0,
-                cap = MAX_SERVER_PEERS,
-                "peer table full — reaped idle peer before admitting session_setup"
-            );
-        } else {
-            tracing::warn!(
-                from = %from,
-                cap = MAX_SERVER_PEERS,
-                "peer table full with no idle peers — dropping session_setup"
-            );
-            return SetupAdmission::Rejected;
-        }
+    if !make_room(session, slots, from) {
+        return SetupAdmission::Rejected;
     }
     let Some(next) = slots.next_peer_id.checked_add(1) else {
         tracing::error!("peer id space exhausted — refusing new peers");
@@ -1748,7 +1776,174 @@ fn admit_session_setup(
     slots.next_peer_id = next;
     slots.peers.insert(from.to_string(), id);
     slots.peer_activity.insert(id, Instant::now());
+    slots.lapsed.remove(from);
     SetupAdmission::Admitted(id)
+}
+
+/// Ensure a slot is free for `from`, reaping the least-recently-active idle
+/// peer when the table is full. Returns `false` if none can be freed.
+fn make_room(session: &SessionManager, slots: &mut ServerPeerSlots, from: &str) -> bool {
+    if slots.peers.len() < MAX_SERVER_PEERS {
+        return true;
+    }
+    let Some((evict_did, evict_peer_id)) = least_recently_active_idle_peer(
+        &slots.peers,
+        &slots.peer_activity,
+        Instant::now(),
+        SERVER_PEER_IDLE_REAP_AFTER,
+    ) else {
+        tracing::warn!(
+            from = %from,
+            cap = MAX_SERVER_PEERS,
+            "peer table full with no idle peers — dropping session_setup"
+        );
+        return false;
+    };
+    if let Err(e) = session.remove_peer(evict_peer_id) {
+        tracing::warn!(
+            from = %from,
+            evict_peer_id = evict_peer_id.0,
+            error = %e,
+            "peer table full — idle peer removal failed"
+        );
+        return false;
+    }
+    slots.peers.remove(&evict_did);
+    slots.peer_activity.remove(&evict_peer_id);
+    // Replay windows are keyed by DID and deliberately SURVIVE the reap while
+    // they hold live nonces: a reaped DID that reconnects gets a fresh PeerId
+    // but the same replay window, so a still-valid leaf cannot be replayed
+    // across the session churn. Sweep the whole map here (a bounded,
+    // reap-rate-limited event), dropping only trackers whose every nonce has
+    // expired — replaying those tokens fails the chain expiry check regardless.
+    slots
+        .nonce_trackers
+        .retain(|_, tracker| tracker.evict_expired() > 0);
+    tracing::info!(
+        from = %from,
+        evicted = %evict_did,
+        evict_peer_id = evict_peer_id.0,
+        cap = MAX_SERVER_PEERS,
+        "peer table full — reaped idle peer before admitting session_setup"
+    );
+    true
+}
+
+/// Drive session deadlines and remove every peer whose session expired, which
+/// also erases its keys. The peer's next contact runs a fresh ephemeral
+/// exchange.
+///
+/// `ForceRekey` needs no action: in-place rekeys are initiator-driven (a wire
+/// v2 initiator sends a new `0x07`, handled by [`admit_v2_session_setup`]), and
+/// a session that is never rekeyed is still bounded by its lifetime.
+fn tick_server_sessions(session: &SessionManager, slots: &mut ServerPeerSlots) {
+    for (peer_id, action) in session.tick() {
+        if matches!(
+            action,
+            SessionAction::ForceRekey | SessionAction::CleanupOldKeys { .. }
+        ) {
+            continue;
+        }
+        // The action may concern a superseded session of a peer whose current
+        // one is live, so decide on the current session's state.
+        if session.peer_session_state(peer_id) != Some(SessionState::Expired) {
+            continue;
+        }
+        let is_v1 = session.session_wire_version(peer_id) == Some(WIRE_VERSION_1);
+        if let Err(e) = session.remove_peer(peer_id) {
+            tracing::warn!(peer = peer_id.0, error = %e, "expired session removal failed");
+            continue;
+        }
+        slots.peer_activity.remove(&peer_id);
+        let did = slots.admitted_sender(peer_id).map(str::to_owned);
+        slots.peers.retain(|_, id| *id != peer_id);
+        tracing::info!(peer = peer_id.0, ?action, "session expired — peer removed");
+        // Wire v2 peers run these same deadlines and re-initiate themselves; a
+        // v1 setup to them would be a downgrade.
+        if let Some(did) = did.filter(|_| is_v1) {
+            if slots.lapsed.len() >= MAX_LAPSED_PEERS {
+                slots.lapsed.clear();
+            }
+            slots.lapsed.insert(did);
+        }
+    }
+}
+
+/// Open a fresh session towards a lapsed peer that is still sending, returning
+/// the id to send an Initiator `session_setup` for. Fires at most once per
+/// expiry; an unanswered attempt is removed at the upgrade deadline.
+///
+/// `from` is the relay's sender label and authenticates nothing. It only
+/// selects a DID this server already admitted, and the new session carries no
+/// traffic until that DID's key answers the setup.
+fn begin_renewal(
+    session: &SessionManager,
+    slots: &mut ServerPeerSlots,
+    from: &str,
+    oversight: &OversightConfig,
+) -> Option<PeerId> {
+    if !slots.lapsed.remove(from) || slots.peers.contains_key(from) {
+        return None;
+    }
+    let mode = oversight.mode_for(from);
+    if mode == OversightMode::Blocked {
+        return None;
+    }
+    let peer_pk = derive_peer_x25519(from).ok()?;
+    session.check_v1_allowed(Some(from), &peer_pk).ok()?;
+    if !make_room(session, slots, from) {
+        return None;
+    }
+    let next = slots.next_peer_id.checked_add(1)?;
+    let id = PeerId(slots.next_peer_id);
+    if let Err(e) = session.add_peer(&peer_pk, id, mode) {
+        tracing::warn!(from = %from, error = %e, "renewal add_peer");
+        return None;
+    }
+    slots.next_peer_id = next;
+    slots.peers.insert(from.to_string(), id);
+    slots.peer_activity.insert(id, Instant::now());
+    Some(id)
+}
+
+/// Complete a [`begin_renewal`] with the peer's Responder `session_setup`.
+/// Returns `false`, changing nothing, unless a renewal is pending for `from`
+/// and the MAC binds this reply to it.
+fn complete_renewal(
+    session: &SessionManager,
+    slots: &mut ServerPeerSlots,
+    from: &str,
+    their_recv: u32,
+    setup_mac_b64: Option<&str>,
+    setup_payload: &[u8],
+) -> bool {
+    let Some(&id) = slots.peers.get(from) else {
+        return false;
+    };
+    if session.peer_session_state(id) != Some(SessionState::Initial) {
+        return false;
+    }
+    let Some(Ok(mac)) = setup_mac_b64.map(|m| BASE64_STANDARD.decode(m.as_bytes())) else {
+        return false;
+    };
+    let Ok(their_eph) = decode_setup_payload(setup_payload) else {
+        return false;
+    };
+    if session
+        .accept_peer_setup(
+            id,
+            SetupRole::Responder,
+            their_eph,
+            ReceiverIndex(their_recv),
+            &mac,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    slots.peer_activity.insert(id, Instant::now());
+    tracing::info!(from = %from, peer = id.0, "session renewed");
+    true
 }
 
 fn least_recently_active_idle_peer(
@@ -1988,26 +2183,8 @@ fn admit_v2_session_setup(
         }
     }
 
-    if slots.peers.len() >= MAX_SERVER_PEERS {
-        let now = Instant::now();
-        if let Some((evict_did, evict_peer_id)) = least_recently_active_idle_peer(
-            &slots.peers,
-            &slots.peer_activity,
-            now,
-            SERVER_PEER_IDLE_REAP_AFTER,
-        ) {
-            if session.remove_peer(evict_peer_id).is_err() {
-                return None;
-            }
-            slots.peers.remove(&evict_did);
-            slots.peer_activity.remove(&evict_peer_id);
-            slots
-                .nonce_trackers
-                .retain(|_, tracker| tracker.evict_expired() > 0);
-        } else {
-            tracing::warn!(from = %from, cap = MAX_SERVER_PEERS, "v2 peer table full with no idle peers");
-            return None;
-        }
+    if !make_room(session, slots, from) {
+        return None;
     }
 
     let next = slots.next_peer_id.checked_add(1)?;
@@ -2017,6 +2194,7 @@ fn admit_v2_session_setup(
             slots.next_peer_id = next;
             slots.peers.insert(from.to_string(), id);
             slots.peer_activity.insert(id, Instant::now());
+            slots.lapsed.remove(from);
             Some((id, resp))
         }
         Err(e) => {
@@ -2190,7 +2368,7 @@ mod tests {
 
     #[test]
     fn short_fingerprint_is_prefixed() {
-        let fp = short_fingerprint("did:key:z6MkABCDEFGHIJ1234567890");
+        let fp = short_fingerprint("did:key:z6MkAAAAAAAAAAAAAAAAAAAA");
         assert!(fp.starts_with("pn:"));
         assert_eq!(fp.len(), 3 + 10);
     }
@@ -3203,7 +3381,7 @@ mod tests {
         assert_eq!(cfg.identity_b64.as_deref(), Some("c2VlZC1mcm9tLWVudg=="));
 
         // Conflicting LAYR0_IDENTITY_B64 + PROOFNET_SIGNING_KEY fails closed (Nit 1 / R20).
-        env::set_var("PROOFNET_SIGNING_KEY", "ZGlmZmVyZW50LWtleQ==");
+        env::set_var("PROOFNET_SIGNING_KEY", "b3RoZXI=");
         let conflict = Cli::try_parse_from(["reference-agent"])
             .unwrap()
             .try_into_run_config();
@@ -4209,3 +4387,6 @@ mod tests {
 
 #[cfg(test)]
 mod authenticated_sender_tests;
+
+#[cfg(test)]
+mod session_lifecycle_tests;
