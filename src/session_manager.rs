@@ -67,7 +67,8 @@ struct SessionEntry {
     policy_generation: AtomicU64,
     /// True when this entry is an unconfirmed wire v2 replacement candidate
     /// sitting alongside an already-live session for the same `peer_id`.
-    /// Cleared atomically when the initiator's first AEAD packet promotes it.
+    /// Cleared under `lifecycle` when it becomes the peer's session: on the
+    /// initiator's first AEAD packet, or when the session it replaces expires.
     is_candidate: AtomicBool,
 }
 
@@ -161,7 +162,8 @@ pub struct SessionManager {
     /// Diagnostic count of rate-limited `HandshakeCounterRegression` warnings emitted.
     counter_regression_warn_count: AtomicU64,
     /// Pending unconfirmed wire v2 replacement candidate receiver index per PeerId
-    /// (held alongside an existing live session until initiator confirmation).
+    /// (held alongside an existing live session until the initiator confirms it
+    /// or that session expires).
     pending_v2_candidates: parking_lot::RwLock<HashMap<u32, ReceiverIndex>>,
     /// Reassembles inbound multi-fragment Type 0x06 messages
     /// (fed by [`Self::process_inbound_assembled`]; byte- and count-capped).
@@ -902,6 +904,20 @@ impl SessionManager {
         self.remove_peer_locked(peer_id)
     }
 
+    /// Remove a peer only if its current session has expired, returning whether
+    /// it was removed.
+    ///
+    /// Use this to act on an expiry reported by [`Self::tick`]: a handshake
+    /// accepted since that tick may already have replaced the expired session.
+    pub fn remove_peer_if_expired(&self, peer_id: PeerId) -> Result<bool> {
+        let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
+        if self.peer_session_state(peer_id) != Some(SessionState::Expired) {
+            return Ok(false);
+        }
+        self.remove_peer_locked(peer_id)?;
+        Ok(true)
+    }
+
     /// [`Self::remove_peer`] body; caller holds `lifecycle`.
     fn remove_peer_locked(&self, peer_id: PeerId) -> Result<()> {
         // Collect every index-table mapping belonging to this peer (active, old
@@ -1557,33 +1573,59 @@ impl SessionManager {
         if confirm_responder {
             entry.session.confirm_responder_from_initiator();
             if entry.is_candidate.swap(false, Ordering::AcqRel) {
-                let old_entries: Vec<(ReceiverIndex, Arc<SessionEntry>)> = self
-                    .index_table
-                    .iter()
-                    .filter(|(_, e)| e.peer_id == entry.peer_id && !Arc::ptr_eq(e, entry))
-                    .collect();
-                let old_entry = old_entries.first().map(|(_, e)| Arc::clone(e));
-                for (old_idx, _) in old_entries {
-                    self.index_table.remove(old_idx);
-                }
-                self.pending_v2_candidates.write().remove(&entry.peer_id.0);
-                self.peers.insert(
-                    entry.peer_id.0,
-                    PeerSession {
-                        session: Arc::clone(&entry.session),
-                        their_receiver_index: entry
-                            .session
-                            .their_receiver_index()
-                            .unwrap_or(ReceiverIndex::NONE),
-                        next_msg_id: AtomicU64::new(0),
-                    },
-                );
-                self.flush_assembler_for(
-                    entry.peer_id,
-                    old_entry.as_ref().map(|e| &e.session_generation),
-                );
+                self.install_candidate_locked(entry);
             }
         }
+    }
+
+    /// Make a replacement candidate the peer's session, unrouting every index
+    /// of the session it replaces; caller holds `lifecycle`.
+    fn install_candidate_locked(&self, entry: &Arc<SessionEntry>) {
+        let old_entries: Vec<(ReceiverIndex, Arc<SessionEntry>)> = self
+            .index_table
+            .iter()
+            .filter(|(_, e)| e.peer_id == entry.peer_id && !Arc::ptr_eq(e, entry))
+            .collect();
+        let old_entry = old_entries.first().map(|(_, e)| Arc::clone(e));
+        for (old_idx, _) in old_entries {
+            self.index_table.remove(old_idx);
+        }
+        self.pending_v2_candidates.write().remove(&entry.peer_id.0);
+        self.peers.insert(
+            entry.peer_id.0,
+            PeerSession {
+                session: Arc::clone(&entry.session),
+                their_receiver_index: entry
+                    .session
+                    .their_receiver_index()
+                    .unwrap_or(ReceiverIndex::NONE),
+                next_msg_id: AtomicU64::new(0),
+            },
+        );
+        self.flush_assembler_for(
+            entry.peer_id,
+            old_entry.as_ref().map(|e| &e.session_generation),
+        );
+    }
+
+    /// If the peer's session has expired while a live replacement candidate is
+    /// pending, install the candidate in its place; caller holds `lifecycle` and
+    /// has already unrouted expired candidates.
+    ///
+    /// The candidate stays `ResponderUnconfirmed`, exactly as if its `0x07` had
+    /// arrived after the expiry: receive-only, and bounded by its own upgrade
+    /// deadline. Returns `true` if the expired session was replaced.
+    fn replace_expired_with_candidate_locked(&self, peer_id: PeerId) -> bool {
+        if self.peer_session_state(peer_id) != Some(SessionState::Expired) {
+            return false;
+        }
+        let candidate_idx = self.pending_v2_candidates.read().get(&peer_id.0).copied();
+        let Some(entry) = candidate_idx.and_then(|idx| self.index_table.lookup(idx)) else {
+            return false;
+        };
+        entry.is_candidate.store(false, Ordering::Release);
+        self.install_candidate_locked(&entry);
+        true
     }
 
     /// Linearization point for a complete fast-path receive, including Drop.
@@ -2501,6 +2543,11 @@ impl SessionManager {
     /// Returns a list of (PeerId, SessionAction) for any sessions that need attention.
     /// Call this periodically (e.g., every poll cycle in the background poller).
     ///
+    /// An expired session with a live replacement candidate pending is replaced
+    /// by that candidate and not reported. Otherwise the caller removes the
+    /// expired peer, with [`Self::remove_peer_if_expired`] if handshakes can be
+    /// accepted concurrently.
+    ///
     /// Serialized with the other peer-lifecycle mutations via `lifecycle`
     /// (deadline checks can move a session to `Expired`).
     pub fn tick(&self) -> Vec<(PeerId, SessionAction)> {
@@ -2564,6 +2611,9 @@ impl SessionManager {
                 }
             }
         }
+        // The peer is still being served when a candidate takes over, so its
+        // old session's expiry must not reach a caller that would remove it.
+        actions.retain(|(peer_id, _)| !self.replace_expired_with_candidate_locked(*peer_id));
         actions
     }
 }
@@ -2610,6 +2660,10 @@ struct BurstState {
 ///   cookie challenge on subsequent uncached packets from that IP and feed a
 ///   time-windowed burst tracker that auto-engages and auto-clears `under_load`.
 pub struct V2PeerDirectory {
+    /// Lock order: OUTERMOST, taken before `by_addr` and before any
+    /// `SessionManager` lock. [`Self::dispatch_inbound_init`] holds a read guard
+    /// until the session is installed. `SessionManager` never calls back into
+    /// the directory, so the order cannot invert.
     peers: parking_lot::RwLock<Vec<RegisteredV2Peer>>,
     by_addr: parking_lot::RwLock<HashMap<SocketAddr, Vec<usize>>>,
     /// Per-IP cooldown populated ONLY by cookie-verified fallback scan misses.
@@ -2622,6 +2676,8 @@ pub struct V2PeerDirectory {
     clock: Arc<dyn SessionClock>,
     cookie_checks: AtomicU64,
     hmac_checks: AtomicU64,
+    #[cfg(test)]
+    before_accept: InboundCommitHook,
 }
 
 impl Default for V2PeerDirectory {
@@ -2652,6 +2708,8 @@ impl V2PeerDirectory {
             clock,
             cookie_checks: AtomicU64::new(0),
             hmac_checks: AtomicU64::new(0),
+            #[cfg(test)]
+            before_accept: std::sync::Mutex::new(None),
         }
     }
 
@@ -2729,7 +2787,9 @@ impl V2PeerDirectory {
     /// Returns `true` if a registration was removed. Call this before
     /// [`SessionManager::remove_peer`] when retiring a peer: a registration
     /// left behind lets the holder of that key open a new session under the
-    /// retired id.
+    /// retired id. This waits for any in-flight [`Self::dispatch_inbound_init`],
+    /// so once it returns no further session can be installed for `peer_id`, and
+    /// the `SessionManager::remove_peer` that follows removes any that was.
     pub fn remove_peer(&self, peer_id: PeerId) -> bool {
         let mut peers = self.peers.write();
         let mut by_addr = self.by_addr.write();
@@ -2828,8 +2888,11 @@ impl V2PeerDirectory {
         let mut checked_fast = Vec::new();
         let mut matched: Option<(PeerId, PublicKey, Option<String>)> = None;
         let mut require_cookie_challenge = false;
+        // Held until the session is installed: releasing it after the match
+        // would let `remove_peer` retire the peer first, and the session would
+        // then be installed under a retired id.
+        let list = self.peers.read();
         {
-            let list = self.peers.read();
             if let Some(indices) = self.by_addr.read().get(&src) {
                 for &idx in indices {
                     if let Some(p) = list.get(idx) {
@@ -2920,6 +2983,8 @@ impl V2PeerDirectory {
         }
 
         if let Some((peer_id, peer_pk, peer_did)) = matched {
+            #[cfg(test)]
+            run_inbound_commit_hook(&self.before_accept);
             sm.accept_v2_handshake_init(
                 raw,
                 &peer_pk,
@@ -3033,6 +3098,243 @@ mod tests {
         }
         assert!(dispatch(1).is_err());
         assert!(responder.receiver_index_for_peer(PeerId(1)).is_none());
+    }
+
+    /// `remove_peer` landing between the directory match and the session install
+    /// must not leave a session behind under the retired id.
+    #[test]
+    fn v2_directory_remove_peer_waits_for_in_flight_dispatch() {
+        let responder_id = IdentityKeypair::generate();
+        let responder_pub = *responder_id.public_key();
+        let initiator_id = IdentityKeypair::generate();
+        let initiator_pub = *initiator_id.public_key();
+        let shared = kdf::compute_static_shared(responder_id.secret(), &initiator_pub).unwrap();
+        let responder = Arc::new(SessionManager::new(responder_id));
+        let directory = Arc::new(V2PeerDirectory::new());
+        let src = SocketAddr::from(([127, 0, 0, 1], 9000));
+        let peer = PeerId(1);
+        directory.register_peer(
+            peer,
+            initiator_pub,
+            None,
+            src,
+            Zeroizing::new(mac::compute_hint_key(&shared)),
+        );
+        let init = SessionManager::new(initiator_id)
+            .initiate_v2_handshake(
+                &responder_pub,
+                PeerId(0),
+                OversightMode::Autonomous,
+                crate::protocol::wire::WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+
+        let (removed_tx, removed_rx) = std::sync::mpsc::channel();
+        let (sm, dir) = (Arc::clone(&responder), Arc::clone(&directory));
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        *directory.before_accept.lock().unwrap() = Some(Box::new(move || {
+            std::thread::spawn(move || {
+                assert!(dir.remove_peer(peer));
+                let _ = sm.remove_peer(peer);
+                removed_tx.send(()).unwrap();
+            });
+            // Give the removal every chance to finish inside the gap.
+            let finished = removed_rx.recv_timeout(Duration::from_millis(300)).is_ok();
+            blocked_tx.send((!finished, removed_rx)).unwrap();
+        }));
+
+        let dispatch = || {
+            directory.dispatch_inbound_init(
+                &responder,
+                &CookieManager::new(),
+                &init,
+                src,
+                OversightMode::Autonomous,
+            )
+        };
+        dispatch().unwrap();
+        let (blocked, removed_rx) = blocked_rx.recv().unwrap();
+        if blocked {
+            removed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+
+        assert_eq!(responder.peer_session_state(peer), None);
+        assert_eq!(responder.index_table.iter().count(), 0);
+        assert!(blocked, "removal must wait for the in-flight dispatch");
+        assert!(dispatch().is_err());
+    }
+
+    struct ManualClock {
+        start: Instant,
+        offset: std::sync::Mutex<Duration>,
+    }
+
+    impl ManualClock {
+        fn advance(&self, by: Duration) {
+            *self.offset.lock().unwrap() += by;
+        }
+    }
+
+    impl SessionClock for ManualClock {
+        fn monotonic_now(&self) -> Instant {
+            self.start + *self.offset.lock().unwrap()
+        }
+
+        fn unix_micros(&self) -> u64 {
+            1 + self.offset.lock().unwrap().as_micros() as u64
+        }
+    }
+
+    const INITIATOR: PeerId = PeerId(1);
+    const RESPONDER: PeerId = PeerId(0);
+
+    /// A responder on a manual clock and an initiator that can restart its
+    /// session at will.
+    struct V2Pair {
+        clock: Arc<ManualClock>,
+        initiator: SessionManager,
+        responder: SessionManager,
+    }
+
+    impl V2Pair {
+        /// Confirmed session, then a replacement `0x07` answered 5 s before it
+        /// expires. Returns a packet sealed under the original session.
+        fn with_pending_candidate() -> (Self, Vec<u8>) {
+            let clock = Arc::new(ManualClock {
+                start: Instant::now(),
+                offset: std::sync::Mutex::new(Duration::ZERO),
+            });
+            let manager = || {
+                SessionManager::new_with_clock(
+                    IdentityKeypair::generate(),
+                    SessionConfig::default(),
+                    false,
+                    clock.clone(),
+                )
+            };
+            let pair = Self {
+                initiator: manager(),
+                responder: manager(),
+                clock: clock.clone(),
+            };
+            pair.handshake();
+            pair.deliver(&pair.seal(b"first")).unwrap();
+            let old_packet = pair.seal(b"old session");
+            clock.advance(SessionConfig::default().session_lifetime - Duration::from_secs(5));
+            pair.initiator.remove_peer(RESPONDER).unwrap();
+            pair.handshake();
+            assert_eq!(pair.responder.index_table.iter().count(), 2);
+            (pair, old_packet)
+        }
+
+        fn handshake(&self) {
+            let init = self
+                .initiator
+                .initiate_v2_handshake(
+                    self.responder.identity.public_key(),
+                    RESPONDER,
+                    OversightMode::Autonomous,
+                    crate::protocol::wire::WIRE_VERSIONS_V1_V2,
+                    None,
+                )
+                .unwrap();
+            let resp = self
+                .responder
+                .accept_v2_handshake_init(
+                    &init,
+                    self.initiator.identity.public_key(),
+                    INITIATOR,
+                    None,
+                    OversightMode::Autonomous,
+                    None,
+                )
+                .unwrap();
+            self.initiator
+                .complete_v2_handshake_resp(&resp, None)
+                .unwrap();
+        }
+
+        fn seal(&self, payload: &[u8]) -> Vec<u8> {
+            self.initiator
+                .prepare_outbound(RESPONDER, payload)
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        }
+
+        fn deliver(&self, packet: &[u8]) -> Result<Vec<u8>> {
+            self.responder.process_inbound(packet).map(|(_, p, _)| p)
+        }
+    }
+
+    #[test]
+    fn session_expiry_hands_over_to_pending_candidate() {
+        let (pair, old_packet) = V2Pair::with_pending_candidate();
+        let first_packet = pair.seal(b"new session");
+
+        pair.clock.advance(Duration::from_secs(6));
+        assert!(
+            pair.responder.tick().is_empty(),
+            "no expiry may be reported for a peer that is still served"
+        );
+        assert_eq!(
+            pair.responder.peer_session_state(INITIATOR),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+        assert_eq!(pair.responder.index_table.iter().count(), 1);
+        assert!(pair.responder.pending_v2_candidates.read().is_empty());
+        assert!(pair.deliver(&old_packet).is_err());
+
+        assert_eq!(pair.deliver(&first_packet).unwrap(), b"new session");
+        assert!(pair.responder.is_session_upgraded(INITIATOR));
+        let reply = pair.responder.prepare_outbound(INITIATOR, b"re").unwrap();
+        let (_, payload, _) = pair.initiator.process_inbound(reply.as_bytes()).unwrap();
+        assert_eq!(payload, b"re");
+    }
+
+    #[test]
+    fn unconfirmed_candidate_expires_after_taking_over() {
+        let (pair, _) = V2Pair::with_pending_candidate();
+        pair.clock.advance(Duration::from_secs(6));
+        assert!(pair.responder.tick().is_empty());
+
+        // 11 s after its handshake: past the candidate's own upgrade deadline.
+        pair.clock.advance(Duration::from_secs(5));
+        assert_eq!(
+            pair.responder.tick(),
+            vec![(INITIATOR, SessionAction::UpgradeDeadlineExpired)]
+        );
+        assert!(pair.responder.remove_peer_if_expired(INITIATOR).unwrap());
+        assert_eq!(pair.responder.peer_count(), 0);
+        assert_eq!(pair.responder.index_table.iter().count(), 0);
+    }
+
+    /// Both deadlines passing before a single tick must not revive the candidate.
+    #[test]
+    fn candidate_past_its_own_deadline_does_not_take_over() {
+        let (pair, _) = V2Pair::with_pending_candidate();
+        pair.clock.advance(Duration::from_secs(11));
+        assert_eq!(
+            pair.responder.tick(),
+            vec![(INITIATOR, SessionAction::SessionExpired)]
+        );
+        assert!(pair.responder.remove_peer_if_expired(INITIATOR).unwrap());
+        assert_eq!(pair.responder.index_table.iter().count(), 0);
+        assert!(pair.responder.pending_v2_candidates.read().is_empty());
+    }
+
+    /// A handshake accepted between `tick` and the caller's removal survives.
+    #[test]
+    fn remove_peer_if_expired_spares_a_replaced_session() {
+        let (pair, _) = V2Pair::with_pending_candidate();
+        pair.clock.advance(Duration::from_secs(11));
+        assert_eq!(pair.responder.tick().len(), 1);
+        pair.initiator.remove_peer(RESPONDER).unwrap();
+        pair.handshake();
+
+        assert!(!pair.responder.remove_peer_if_expired(INITIATOR).unwrap());
+        assert_eq!(pair.deliver(&pair.seal(b"kept")).unwrap(), b"kept");
     }
 
     /// Two SessionManagers exchange messages through byte buffers.

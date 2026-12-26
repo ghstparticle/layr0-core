@@ -362,6 +362,10 @@ pub struct RespondV2RekeyResult {
 ///
 /// All mutable fields are wrapped in `RwLock` for interior mutability, allowing
 /// the session to be shared behind `Arc<Session>` across async tasks.
+///
+/// Lock order: `state` is outermost. A method that needs `state` together with
+/// any other field takes `state` first, and never acquires it while holding
+/// another field's guard.
 pub struct Session {
     // Immutable fields set at construction
     config: SessionConfig,
@@ -614,10 +618,15 @@ impl Session {
     }
 
     /// Check all deadlines at an explicit monotonic instant `now`.
+    ///
+    /// Holds `state` throughout, so a deadline cannot be acted on after a
+    /// concurrent upgrade or rekey has already cleared it.
     pub fn check_deadlines_at(&self, now: Instant) -> SessionAction {
+        let mut state = self.state.write();
+
         // Session lifetime check
         if now.duration_since(self.created_at) >= self.config.session_lifetime {
-            *self.state.write() = SessionState::Expired;
+            *state = SessionState::Expired;
             return SessionAction::SessionExpired;
         }
 
@@ -625,7 +634,7 @@ impl Session {
         let upgrade_deadline = *self.upgrade_deadline.read();
         if let Some(deadline) = upgrade_deadline {
             if now >= deadline {
-                *self.state.write() = SessionState::Expired;
+                *state = SessionState::Expired;
                 return SessionAction::UpgradeDeadlineExpired;
             }
         }
@@ -645,7 +654,7 @@ impl Session {
                         retries_remaining: self.config.max_rekey_retries - *retries,
                     };
                 } else {
-                    *self.state.write() = SessionState::Expired;
+                    *state = SessionState::Expired;
                     return SessionAction::RekeyDeadlineExpired {
                         retries_remaining: 0,
                     };
@@ -672,14 +681,13 @@ impl Session {
 
         // Counter approaching limit — force rekey
         let current_counter = self.current.read().counter.load(Ordering::Acquire);
-        let state = *self.state.read();
-        if current_counter >= COUNTER_FORCE_REKEY_THRESHOLD && state == SessionState::Upgraded {
+        if current_counter >= COUNTER_FORCE_REKEY_THRESHOLD && *state == SessionState::Upgraded {
             return SessionAction::ForceRekey;
         }
 
         // Time-based rekey
         if let Some(rekey_time) = *self.rekey_at.read() {
-            if now >= rekey_time && state == SessionState::Upgraded {
+            if now >= rekey_time && *state == SessionState::Upgraded {
                 return SessionAction::ForceRekey;
             }
         }
@@ -690,14 +698,17 @@ impl Session {
     /// Bind a send counter to the keys it was drawn under.
     ///
     /// Callers must encrypt with `token.keys`, never with a later `keys()` read.
-    /// Returns `None` while a wire v2 session is in `AwaitingConfirm` (R4: no
+    /// Returns `None` while a wire v1 session is in `Initial` (its static-only
+    /// keys repeat across sessions, so a counter restarting at 0 would reuse
+    /// nonces), while a wire v2 session is in `AwaitingConfirm` (R4: no
     /// application data before `0x08` key confirmation), `ResponderUnconfirmed`
     /// (responder must not send until initiator confirms with its first valid
     /// AEAD packet), or after `Expired`.
     pub fn allocate_send(&self) -> Option<SendToken> {
         if matches!(
             *self.state.read(),
-            SessionState::AwaitingConfirm
+            SessionState::Initial
+                | SessionState::AwaitingConfirm
                 | SessionState::ResponderUnconfirmed
                 | SessionState::Expired
         ) {
@@ -1225,11 +1236,12 @@ impl Session {
         &self,
         cookie: [u8; COOKIE_SIZE],
     ) -> Result<HandshakeInitPQ, ProofNetError> {
+        let state = self.state.read();
         let mut guard = self.pending_v2.write();
         let pending = guard
             .as_mut()
             .ok_or_else(|| ProofNetError::InvalidStateTransition {
-                from: format!("{:?}", self.state()),
+                from: format!("{:?}", *state),
                 to: "retry_v2_init_with_cookie (no pending v2 handshake)".into(),
             })?;
         pending.init.signal.cookie_present = true;
@@ -2620,6 +2632,140 @@ mod tests {
         *session.rekey_at.write() = Some(Instant::now() - Duration::from_millis(1));
 
         assert_eq!(session.check_deadlines(), SessionAction::ForceRekey);
+    }
+
+    /// Run `op` on another thread while this thread holds `state`, and assert
+    /// `op` never holds the lock `is_free` probes while it waits for `state`.
+    /// `settle` then mutates the session before `state` is released.
+    fn assert_waits_for_state_first<T: Send + 'static>(
+        session: &Arc<Session>,
+        op: impl FnOnce(&Session) -> T + Send + 'static,
+        is_free: impl Fn(&Session) -> bool,
+        settle: impl FnOnce(&Session, &mut SessionState),
+    ) -> T {
+        let mut state = session.state.write();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(session);
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _ = done_tx.send(op(&worker));
+        });
+        started_rx.recv().unwrap();
+        for _ in 0..100 {
+            assert!(
+                is_free(session),
+                "lock-order inversion: a field lock is held while waiting for `state`"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        settle(session, &mut state);
+        drop(state);
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("session operation deadlocked")
+    }
+
+    #[test]
+    fn rekey_deadline_retries_then_expires_without_deadlock() {
+        let session = Arc::new(upgraded_session_ready_to_rekey());
+        let (eph_sk, eph_pk) = test_keypair(53);
+        session.start_rekey(eph_sk, eph_pk).unwrap();
+        let mut now = session.rekey_deadline.read().unwrap();
+
+        // Run on a worker so a self-deadlock fails the test instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&session);
+        std::thread::spawn(move || {
+            for _ in 0..=MAX_REKEY_RETRIES {
+                let before = worker.check_deadlines_at(now - Duration::from_millis(1));
+                let at = worker.check_deadlines_at(now);
+                let _ = tx.send((before, at, worker.state()));
+                now += REKEY_DEADLINE;
+            }
+        });
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("check_deadlines_at deadlocked on rekey timeout")
+        };
+
+        for retries_remaining in (0..MAX_REKEY_RETRIES).rev() {
+            assert_eq!(
+                next(),
+                (
+                    SessionAction::None,
+                    SessionAction::RekeyDeadlineExpired { retries_remaining },
+                    SessionState::Rekeying,
+                )
+            );
+        }
+        assert_eq!(
+            next(),
+            (
+                SessionAction::None,
+                SessionAction::RekeyDeadlineExpired {
+                    retries_remaining: 0
+                },
+                SessionState::Expired,
+            )
+        );
+        assert_eq!(*session.rekey_retries.read(), MAX_REKEY_RETRIES);
+    }
+
+    /// The final rekey timeout moves the session to `Expired`, so it needs
+    /// `state` as well as `rekey_retries`; rekey completion takes them in the
+    /// order `state`, `rekey_retries`.
+    #[test]
+    fn final_rekey_timeout_racing_completion_neither_deadlocks_nor_expires() {
+        let session = Arc::new(upgraded_session_ready_to_rekey());
+        let (eph_sk, eph_pk) = test_keypair(54);
+        session.start_rekey(eph_sk, eph_pk).unwrap();
+        *session.rekey_retries.write() = MAX_REKEY_RETRIES;
+        let past_deadline = session.rekey_deadline.read().unwrap();
+
+        let action = assert_waits_for_state_first(
+            &session,
+            move |s| s.check_deadlines_at(past_deadline),
+            |s| s.rekey_retries.try_write().is_some(),
+            |s, state| {
+                // The same writes a completing rekey makes under `state`.
+                *s.rekey_deadline.write() = None;
+                *s.rekey_retries.write() = 0;
+                *state = SessionState::Upgraded;
+            },
+        );
+        assert_eq!(action, SessionAction::None);
+        assert_eq!(session.state(), SessionState::Upgraded);
+    }
+
+    /// A late cookie challenge on a session with no pending handshake reads
+    /// `state` for its error; starting a rekey takes `state`, then `pending_v2`.
+    #[test]
+    fn cookie_retry_without_pending_handshake_takes_state_first() {
+        let session = Arc::new(upgraded_session_ready_to_rekey());
+        let result = assert_waits_for_state_first(
+            &session,
+            |s| s.retry_v2_init_with_cookie([0u8; COOKIE_SIZE]).map(|_| ()),
+            |s| s.pending_v2.try_write().is_some(),
+            |_, _| {},
+        );
+        assert!(matches!(
+            result,
+            Err(ProofNetError::InvalidStateTransition { ref from, .. }) if from == "Upgraded"
+        ));
+    }
+
+    /// Static-only keys repeat for every session between the same identities
+    /// while the counter restarts at 0, so `Initial` must not issue a token.
+    #[test]
+    fn allocate_send_refused_until_upgraded() {
+        let session = make_initial_session();
+        assert!(session.allocate_send().is_none());
+        assert_eq!(session.current_counter(), 0);
+
+        session.upgrade(make_upgraded_keys()).unwrap();
+        let token = session.allocate_send().unwrap();
+        assert_eq!((token.phase, token.counter), (KeyPhase(1), Counter(0)));
     }
 
     #[test]

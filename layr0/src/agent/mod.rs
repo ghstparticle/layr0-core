@@ -1193,10 +1193,13 @@ impl AgentDaemon {
                     }
                 }
                 SessionAction::UpgradeDeadlineExpired | SessionAction::SessionExpired => {
-                    if let Some(peer_did) = self.peer_did_for_id(peer_id) {
-                        self.pending_fragment_envelopes.lock().clear_peer(&peer_did);
+                    // A handshake accepted since `tick()` may have replaced the
+                    // expired session; that one must stay.
+                    if let Ok(true) = self.session_manager.remove_peer_if_expired(peer_id) {
+                        if let Some(peer_did) = self.peer_did_for_id(peer_id) {
+                            self.pending_fragment_envelopes.lock().clear_peer(&peer_did);
+                        }
                     }
-                    let _ = self.session_manager.remove_peer(peer_id);
                 }
                 _ => {}
             }
@@ -2206,26 +2209,10 @@ impl AgentDaemon {
                 match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
                     Ok(init_pkt) => {
                         let _ = self.udp.send_to(&init_pkt, addr).await;
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                        while tokio::time::Instant::now() < deadline {
-                            if self.session_manager.is_session_upgraded(peer_id) {
-                                session_ready = true;
-                                break;
-                            }
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(100),
-                                self.handshake_notify.notified(),
-                            )
-                            .await;
-                        }
-                        if session_ready {
-                            if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                entry.awaiting_confirm = false;
-                                entry.last_handshake_init_at = None;
-                            }
-                        }
-                        let _ = self.persist_peers();
                     }
+                    // The peer's own 0x07 arrived after registration and already
+                    // opened a session under this id: wait for that one instead.
+                    Err(_) if self.session_manager.session_wire_version(peer_id).is_some() => {}
                     Err(e) => {
                         let _ = self.audit.record(
                             creds.pid,
@@ -2240,6 +2227,25 @@ impl AgentDaemon {
                         };
                     }
                 }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    if self.session_manager.is_session_upgraded(peer_id) {
+                        session_ready = true;
+                        break;
+                    }
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        self.handshake_notify.notified(),
+                    )
+                    .await;
+                }
+                if session_ready {
+                    if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
+                        entry.awaiting_confirm = false;
+                        entry.last_handshake_init_at = None;
+                    }
+                }
+                let _ = self.persist_peers();
             } else if let Some(relay) = self.current_relay_client() {
                 // First drain any pending `session_setup` from this peer so we avoid
                 // unnecessary simultaneous-open glare when the peer already initiated.
@@ -6090,6 +6096,18 @@ mod tests {
     }
 
     async fn register(daemon: &AgentDaemon, did: &str, public: &x25519_dalek::PublicKey) -> PeerId {
+        match connect(daemon, did, public, None).await {
+            AgentResponse::Connected { peer_id, .. } => PeerId(peer_id),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+    }
+
+    async fn connect(
+        daemon: &AgentDaemon,
+        did: &str,
+        public: &x25519_dalek::PublicKey,
+        peer_addr: Option<SocketAddr>,
+    ) -> AgentResponse {
         let creds = PeerCredentials {
             pid: 0,
             uid: daemon.daemon_uid,
@@ -6099,14 +6117,11 @@ mod tests {
             peer_did: did.to_string(),
             peer_x25519_pub_b64: BASE64_STANDARD.encode(public.as_bytes()),
             peer_wire_versions: vec![2, 1],
-            peer_addr: None,
+            peer_addr: peer_addr.map(|a| a.to_string()),
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
         };
-        match daemon.handle_op_with_creds(creds, op).await {
-            AgentResponse::Connected { peer_id, .. } => PeerId(peer_id),
-            other => panic!("expected Connected, got {other:?}"),
-        }
+        daemon.handle_op_with_creds(creds, op).await
     }
 
     fn drain(daemon: &AgentDaemon) -> Vec<(String, Vec<u8>)> {
@@ -6294,5 +6309,108 @@ mod tests {
             .handle_udp_packet(&respond(&orphan, &init), orphan.addr())
             .await;
         assert!(!has_session(&daemon, orphan_id));
+    }
+
+    struct ManualClock {
+        start: Instant,
+        offset: Mutex<Duration>,
+    }
+
+    impl layr0_core::crypto::session::SessionClock for ManualClock {
+        fn monotonic_now(&self) -> Instant {
+            self.start + *self.offset.lock()
+        }
+
+        fn unix_micros(&self) -> u64 {
+            1
+        }
+    }
+
+    #[tokio::test]
+    async fn session_tick_keeps_replacement_pending_at_expiry() {
+        let (_dir, mut daemon) = test_daemon().await;
+        let clock = Arc::new(ManualClock {
+            start: Instant::now(),
+            offset: Mutex::new(Duration::ZERO),
+        });
+        let inner = Arc::get_mut(&mut daemon).unwrap();
+        inner.session_manager = SessionManager::new_with_clock(
+            layr0_core::identity::IdentityKeypair::from_base64(
+                &BASE64_STANDARD.encode(*inner.x25519_secret_bytes),
+            )
+            .unwrap(),
+            layr0_core::crypto::session::SessionConfig::default(),
+            false,
+            clock.clone(),
+        );
+        let remote = RemotePeer::new().await;
+        let peer_id = register(&daemon, ALICE, &remote.public).await;
+        remote.handshake(&daemon).await;
+        remote.send(&daemon, b"first").await;
+        let old_session = remote.encrypt(b"old session");
+        assert_eq!(drain(&daemon).len(), 1);
+
+        *clock.offset.lock() += Duration::from_secs(175);
+        remote.handshake(&daemon).await;
+        *clock.offset.lock() += Duration::from_secs(6);
+        daemon.run_session_tick().await;
+
+        for packet in old_session {
+            daemon.handle_udp_packet(&packet, remote.addr()).await;
+        }
+        assert!(drain(&daemon).is_empty());
+        remote.send(&daemon, b"new session").await;
+        assert_eq!(
+            drain(&daemon),
+            vec![(ALICE.to_string(), b"new session".to_vec())]
+        );
+
+        // A replacement that is never confirmed is still removed.
+        *clock.offset.lock() += Duration::from_secs(170);
+        remote.handshake(&daemon).await;
+        *clock.offset.lock() += Duration::from_secs(6);
+        daemon.run_session_tick().await;
+        assert!(has_session(&daemon, peer_id));
+        *clock.offset.lock() += Duration::from_secs(5);
+        daemon.run_session_tick().await;
+        assert!(!has_session(&daemon, peer_id));
+    }
+
+    #[tokio::test]
+    async fn udp_connect_adopts_session_opened_by_inbound_handshake() {
+        let (_dir, daemon) = test_daemon().await;
+        let remote = RemotePeer::new().await;
+        // The peer's 0x07 wins the race: its session already exists under the
+        // id `Connect` is about to use, still waiting for the first packet.
+        let peer_id = PeerId(daemon.next_peer_id.load(Ordering::Relaxed));
+        remote.handshake_as(&daemon, peer_id);
+
+        let confirm = async {
+            while daemon.peer_did_for_id(peer_id).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            remote.send(&daemon, b"hello").await;
+        };
+        let (response, ()) = tokio::join!(
+            connect(&daemon, ALICE, &remote.public, Some(remote.addr())),
+            confirm
+        );
+
+        match response {
+            AgentResponse::Connected {
+                peer_id: id,
+                session_ready,
+                ..
+            } => {
+                assert_eq!(PeerId(id), peer_id);
+                assert!(session_ready);
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        assert_eq!(drain(&daemon), vec![(ALICE.to_string(), b"hello".to_vec())]);
+        assert!(
+            remote.socket.try_recv(&mut [0u8; 2048]).is_err(),
+            "no second handshake may be sent"
+        );
     }
 }

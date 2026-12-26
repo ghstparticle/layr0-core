@@ -272,6 +272,69 @@ fn unanswered_renewal_and_blocked_peer_hold_no_slot() {
     assert_eq!(server.peer_count(), 0);
 }
 
+/// The v2 initiator re-handshakes just before the server's copy of the old
+/// session expires; the server's tick must not discard the replacement.
+#[test]
+fn tick_keeps_v2_replacement_pending_at_expiry() {
+    let server_id = SigningIdentity::generate();
+    let server_pk = *server_id.derive_dh_keypair().public_key();
+    let (server, clock) = server_with_clock(&server_id);
+    let mut slots = ServerPeerSlots::default();
+    let client_id = SigningIdentity::generate();
+    let did = client_id.to_did_key();
+    let client = SessionManager::new(client_id.derive_dh_keypair());
+
+    let handshake = |slots: &mut ServerPeerSlots| {
+        let _ = client.remove_peer(SERVER);
+        let init = client
+            .initiate_v2_handshake(
+                &server_pk,
+                SERVER,
+                OversightMode::Autonomous,
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let (id, resp) =
+            admit_v2_session_setup(&server, slots, &did, &init, &OversightConfig::default())
+                .unwrap();
+        client.complete_v2_handshake_resp(&resp, None).unwrap();
+        id
+    };
+    let seal = || {
+        let packet = client.prepare_outbound(SERVER, PLAINTEXT).unwrap();
+        packet.as_bytes().to_vec()
+    };
+    let deliver = |slots: &mut ServerPeerSlots, packet: &[u8]| {
+        process_server_message(&server, slots, packet, &DefaultOversightHandler)
+    };
+
+    let id = handshake(&mut slots);
+    deliver(&mut slots, &seal()).unwrap().unwrap();
+    let old_session = seal();
+
+    clock.advance(Duration::from_secs(175));
+    assert_eq!(handshake(&mut slots), id);
+    clock.advance(Duration::from_secs(6));
+    tick_server_sessions(&server, &mut slots);
+
+    assert!(deliver(&mut slots, &old_session).is_err());
+    let inbound = deliver(&mut slots, &seal()).unwrap().unwrap();
+    assert_eq!(inbound.sender_did, did);
+    assert_eq!(inbound.plaintext, PLAINTEXT);
+
+    // A replacement that is never confirmed holds no slot past its deadline.
+    clock.advance(Duration::from_secs(170));
+    handshake(&mut slots);
+    clock.advance(Duration::from_secs(6));
+    tick_server_sessions(&server, &mut slots);
+    assert_eq!(server.peer_count(), 1);
+    clock.advance(Duration::from_secs(5));
+    tick_server_sessions(&server, &mut slots);
+    assert_eq!(server.peer_count(), 0);
+    assert!(slots.peers.is_empty() && slots.peer_activity.is_empty());
+}
+
 // ── The real server loop against an in-process relay ─────────────────────
 
 struct MockRelay {
