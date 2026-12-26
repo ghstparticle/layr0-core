@@ -53,6 +53,9 @@ criterion = { version = "0.5", features = ["html_reports"] }
 bytes = "1"
 ciborium = "0.2"
 hex = "0.4"
+# Imports ML-KEM-768 seeds in tests/wire_v2_sealed_vectors.rs, which aws-lc-rs does not
+# expose. Must match the aws-lc-sys version that aws-lc-rs depends on.
+aws-lc-sys = { version = "0.47.0", default-features = false }
 
 [[bench]]
 name = "hotpath"

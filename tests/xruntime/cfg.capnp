@@ -17,6 +17,7 @@ const config :Workerd.Config = (
 const xruntimeWorker :Workerd.Worker = (
   modules = [
     (name = "worker.js", esModule = embed "worker.js"),
+    (name = "pq_vectors.js", esModule = embed "pq_vectors.js"),
   ],
   compatibilityDate = "2026-11-29",
   compatibilityFlags = ["webcrypto_modern_algorithms"],

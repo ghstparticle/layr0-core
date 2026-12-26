@@ -8,7 +8,9 @@
 //! - `next_update_key`: single-use pre-rotated Ed25519 `did:webvh` update key
 //! - `verified_log`: current verified `did.jsonl` log
 //!
-//! Explicitly holds **no** static ML-KEM key (v2 transport uses ephemeral ML-KEM-768 only).
+//! - `mlkem768_pub`: optional static ML-KEM-768 encapsulation key, published as `#mlkem768`
+//!   for `sealed-pq-v1` delivery. Only the public key is held; the caller keeps the
+//!   decapsulation key. Wire v2 sessions use ephemeral ML-KEM-768 keys only.
 
 use base64::prelude::*;
 use serde_json::{json, Value};
@@ -34,6 +36,7 @@ pub struct IdentityV2 {
     did: String,
     mldsa65: MlDsa65KeyPair,
     x25519: IdentityKeypair,
+    mlkem768_pub: Option<[u8; ML_KEM_768_EK_LEN]>,
     legacy_ed25519: Option<SigningIdentity>,
     next_update_key: Option<PreRotatedUpdateKey>,
     entries: Vec<WebvhLogEntry>,
@@ -92,6 +95,42 @@ impl IdentityV2 {
         next_update_key: PreRotatedUpdateKey,
         version_time: &str,
     ) -> Result<Self> {
+        Self::create_with_keys_and_mlkem(
+            host,
+            path_segments,
+            mldsa65,
+            x25519,
+            None,
+            legacy_ed25519,
+            initial_update_key,
+            next_update_key,
+            version_time,
+        )
+    }
+
+    /// Like [`Self::create_with_keys`], and when `mlkem768_pub` is `Some` also publishes that
+    /// ML-KEM-768 encapsulation key as `#mlkem768` in `keyAgreement`.
+    ///
+    /// Only the public key is taken, so the decapsulation key can stay in another runtime
+    /// (e.g. a 64-byte FIPS 203 seed held by a Cloudflare Worker). The key is validated per
+    /// FIPS 203 §7.2 and is kept in every later log entry this identity appends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_keys_and_mlkem(
+        host: &str,
+        path_segments: &[&str],
+        mldsa65: MlDsa65KeyPair,
+        x25519: IdentityKeypair,
+        mlkem768_pub: Option<&[u8; ML_KEM_768_EK_LEN]>,
+        legacy_ed25519: Option<SigningIdentity>,
+        initial_update_key: PreRotatedUpdateKey,
+        next_update_key: PreRotatedUpdateKey,
+        version_time: &str,
+    ) -> Result<Self> {
+        if let Some(ek) = mlkem768_pub {
+            validate_encapsulation_key(ek).map_err(|e| {
+                SdkError::Serialization(format!("invalid ML-KEM-768 public key: {e}"))
+            })?;
+        }
         let did_placeholder = if path_segments.is_empty() {
             format!("did:webvh:{SCID_PLACEHOLDER}:{host}")
         } else {
@@ -105,6 +144,7 @@ impl IdentityV2 {
             &did_placeholder,
             &mldsa65,
             &x25519,
+            mlkem768_pub,
             legacy_ed25519.as_ref(),
             None, // alias proof added after SCID is known, or via update — wait: let's check!
             AgentCard::DEFAULT_WIRE_VERSIONS,
@@ -146,6 +186,7 @@ impl IdentityV2 {
             did: resolved_did,
             mldsa65,
             x25519,
+            mlkem768_pub: mlkem768_pub.copied(),
             legacy_ed25519,
             next_update_key: Some(next_update_key),
             entries,
@@ -194,6 +235,7 @@ impl IdentityV2 {
             &self.did,
             &self.mldsa65,
             &self.x25519,
+            self.mlkem768_pub.as_ref(),
             Some(legacy),
             Some((&legacy.to_did_key(), &sig_b64)),
             AgentCard::DEFAULT_WIRE_VERSIONS,
@@ -223,6 +265,7 @@ impl IdentityV2 {
             &self.did,
             &new_mldsa65,
             &self.x25519,
+            self.mlkem768_pub.as_ref(),
             self.legacy_ed25519.as_ref(),
             alias_ref,
             AgentCard::DEFAULT_WIRE_VERSIONS,
@@ -450,17 +493,197 @@ fn build_v2_did_document(
     did_id: &str,
     mldsa65: &MlDsa65KeyPair,
     x25519: &IdentityKeypair,
+    mlkem768_pub: Option<&[u8; ML_KEM_768_EK_LEN]>,
     legacy_ed25519: Option<&SigningIdentity>,
     alias_proof: Option<(&str, &str)>,
     wire_versions: &[u16],
 ) -> Value {
     let legacy_did = legacy_ed25519.map(SigningIdentity::to_did_key);
-    build_v2_did_document_from_pubkeys(
+    build_v2_did_document_from_pubkeys_with_mlkem(
         did_id,
         mldsa65.public_key(),
         x25519.public_key().as_bytes(),
+        mlkem768_pub,
         legacy_did.as_deref(),
         alias_proof,
         wire_versions,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webvh::compute_jcs_entry_hash;
+    use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+
+    const T0: &str = "2026-01-01T00:00:00Z";
+    const T1: &str = "2026-01-01T00:00:01Z";
+    const T2: &str = "2026-01-01T00:00:02Z";
+
+    struct Keys {
+        mldsa65_seed: [u8; 32],
+        x25519_b64: String,
+        legacy_b64: String,
+        initial_update_b64: String,
+        next_update_b64: String,
+    }
+
+    impl Keys {
+        fn new() -> Self {
+            Self {
+                mldsa65_seed: [0x21; 32],
+                x25519_b64: BASE64_STANDARD.encode([0x22; 32]),
+                legacy_b64: BASE64_STANDARD.encode([0x23; 32]),
+                initial_update_b64: BASE64_STANDARD.encode([0x24; 32]),
+                next_update_b64: BASE64_STANDARD.encode([0x25; 32]),
+            }
+        }
+
+        fn mldsa65(&self) -> MlDsa65KeyPair {
+            MlDsa65KeyPair::from_seed(&self.mldsa65_seed).unwrap()
+        }
+
+        fn x25519(&self) -> IdentityKeypair {
+            IdentityKeypair::from_base64(&self.x25519_b64).unwrap()
+        }
+
+        fn legacy(&self) -> SigningIdentity {
+            SigningIdentity::from_base64(&self.legacy_b64).unwrap()
+        }
+
+        fn update(b64: &str) -> PreRotatedUpdateKey {
+            PreRotatedUpdateKey::from_signing_identity(SigningIdentity::from_base64(b64).unwrap())
+        }
+
+        fn create(
+            &self,
+            mlkem768_pub: Option<&[u8; ML_KEM_768_EK_LEN]>,
+            legacy: Option<SigningIdentity>,
+        ) -> Result<IdentityV2> {
+            IdentityV2::create_with_keys_and_mlkem(
+                "example.test",
+                &["agents", "alice"],
+                self.mldsa65(),
+                self.x25519(),
+                mlkem768_pub,
+                legacy,
+                Self::update(&self.initial_update_b64),
+                Self::update(&self.next_update_b64),
+                T0,
+            )
+        }
+    }
+
+    fn fresh_ek() -> [u8; ML_KEM_768_EK_LEN] {
+        MlKem768DecapsulationKey::generate().unwrap().1
+    }
+
+    #[test]
+    fn create_with_mlkem_publishes_verified_document_with_exact_scid() {
+        let keys = Keys::new();
+        let ek = fresh_ek();
+        let id = keys.create(Some(&ek), Some(keys.legacy())).unwrap();
+        let did = id.did().to_string();
+        let jsonl = id.did_jsonl().unwrap();
+
+        // Verify the serialized log from scratch, not the cached verified_log.
+        let log = verify_did_log(&did, &jsonl, None, parse_utc_iso8601(T0).unwrap()).unwrap();
+        assert_eq!(log.current_mlkem768_keys(), vec![ek]);
+        assert_eq!(
+            log.current_x25519_keys(),
+            vec![*keys.x25519().public_key().as_bytes()]
+        );
+
+        // Same document as the builder the CLI uses.
+        let legacy_did = keys.legacy().to_did_key();
+        let mldsa65 = keys.mldsa65();
+        let document = |did: &str| {
+            build_v2_did_document_from_pubkeys_with_mlkem(
+                did,
+                mldsa65.public_key(),
+                keys.x25519().public_key().as_bytes(),
+                Some(&ek),
+                Some(&legacy_did),
+                None,
+                AgentCard::DEFAULT_WIRE_VERSIONS,
+            )
+        };
+        let doc = log.latest_document();
+        assert_eq!(doc, &document(&did));
+
+        let ids: Vec<&str> = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|vm| vm["id"].as_str().unwrap().strip_prefix(&did).unwrap())
+            .collect();
+        let pq = format!("#pq-{}", mldsa65.key_id().to_base58());
+        assert_eq!(
+            ids,
+            [pq.as_str(), "#x25519", "#mlkem768", "#ed25519-legacy"]
+        );
+        assert_eq!(
+            doc["keyAgreement"],
+            json!([format!("{did}#x25519"), format!("{did}#mlkem768")])
+        );
+        assert_eq!(doc["service"][0]["type"], "Layr0AgentTransport");
+
+        // Recompute the SCID from the placeholder form of the genesis entry.
+        let scid = compute_jcs_entry_hash(&json!({
+            "versionId": SCID_PLACEHOLDER,
+            "versionTime": T0,
+            "parameters": {
+                "method": "did:webvh:1.0",
+                "scid": SCID_PLACEHOLDER,
+                "updateKeys": [Keys::update(&keys.initial_update_b64).multikey()],
+                "nextKeyHashes": [Keys::update(&keys.next_update_b64).next_key_hash()],
+                "portable": true,
+            },
+            "state": document(&format!("did:webvh:{SCID_PLACEHOLDER}:example.test:agents:alice")),
+        }))
+        .unwrap();
+        assert_eq!(log.scid(), scid);
+        assert_eq!(did, format!("did:webvh:{scid}:example.test:agents:alice"));
+    }
+
+    #[test]
+    fn create_with_keys_is_unchanged_and_publishes_no_mlkem() {
+        let keys = Keys::new();
+        let old = IdentityV2::create_with_keys(
+            "example.test",
+            &["agents", "alice"],
+            keys.mldsa65(),
+            keys.x25519(),
+            None,
+            Keys::update(&keys.initial_update_b64),
+            Keys::update(&keys.next_update_b64),
+            T0,
+        )
+        .unwrap();
+        let new = keys.create(None, None).unwrap();
+        assert_eq!(old.did_jsonl().unwrap(), new.did_jsonl().unwrap());
+        assert!(!old.did_jsonl().unwrap().contains("#mlkem768"));
+    }
+
+    #[test]
+    fn later_log_entries_keep_the_mlkem_key() {
+        let keys = Keys::new();
+        let ek = fresh_ek();
+        let mut id = keys.create(Some(&ek), Some(keys.legacy())).unwrap();
+        id.bind_legacy_alias(T1).unwrap();
+        assert_eq!(id.verified_log().current_mlkem768_keys(), vec![ek]);
+        id.rotate_mldsa65_key(MlDsa65KeyPair::generate().unwrap(), T2)
+            .unwrap();
+        assert_eq!(id.verified_log().versions().len(), 3);
+        assert_eq!(id.verified_log().current_mlkem768_keys(), vec![ek]);
+    }
+
+    #[test]
+    fn create_with_mlkem_rejects_a_non_canonical_key() {
+        // 0xfff is not a valid coefficient (q = 3329).
+        let err = Keys::new()
+            .create(Some(&[0xff; ML_KEM_768_EK_LEN]), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("ML-KEM-768"), "{err}");
+    }
 }

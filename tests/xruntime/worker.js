@@ -1,6 +1,8 @@
 // Cloudflare workerd cross-runtime ML-DSA-65 interop harness (U12 / R15).
 // Requires compatibilityFlags = ["webcrypto_modern_algorithms"].
 
+import { mintMlkem768, sealVector, verifyVectors } from "./pq_vectors.js";
+
 function b64ToBytes(b64) {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
@@ -1002,6 +1004,19 @@ export default {
           }
         }
         return Response.json({ ok: failures.length === 0, checked, failures });
+      }
+
+      if (url.pathname === "/verify-pq-vectors" && request.method === "POST") {
+        return Response.json({ ok: true, ...(await verifyVectors(await request.json())) });
+      }
+
+      if (url.pathname === "/seal-pq-vector" && request.method === "POST") {
+        return Response.json(await sealVector(await request.json()));
+      }
+
+      if (url.pathname === "/mint-mlkem768" && request.method === "POST") {
+        const { seed, pub } = await mintMlkem768();
+        return Response.json({ seed_len: seed.length, pub_b64: bytesToB64(pub) });
       }
 
       return new Response("not found", { status: 404 });
