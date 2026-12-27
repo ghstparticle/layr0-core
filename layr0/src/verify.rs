@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -32,6 +32,8 @@ use layr0_sdk::mm_proof::{
     CF_MAX_HEADER_VALUE_BYTES, CF_MAX_TOTAL_CUSTOM_HEADERS_BYTES, DEFAULT_MM_REQUIRED_CMD,
     MAX_MM_BUNDLE_RAW_BYTES, MM_PROOF_VERSION_V4,
 };
+use layr0_sdk::webvh::fetch::is_forbidden_hostname;
+pub use layr0_sdk::webvh::fetch::is_globally_routable_ip;
 use layr0_sdk::webvh::{verify_did_log, KeyValidityWindow, ParsedWebvhDid, VerifiedDidLog};
 
 /// Pinned production MultiMail v2 service DID used by default in `--live` mode.
@@ -842,106 +844,6 @@ fn build_pinned_live_did_http_client(
         .timeout(LIVE_FETCH_TIMEOUT)
         .build()
         .map_err(|e| format!("failed to build pinned TLS 1.3 HTTP client: {e}"))
-}
-
-/// Return `true` iff `ip` is a globally routable public address (rejecting loopback, RFC 1918
-/// private, link-local, CGNAT, ULA, multicast, unspecified, documentation, and reserved ranges).
-pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_globally_routable_v4(v4),
-        IpAddr::V6(v6) => is_globally_routable_v6(v6),
-    }
-}
-
-fn is_globally_routable_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _d] = ip.octets();
-    if ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_multicast()
-        || ip.is_unspecified()
-    {
-        return false;
-    }
-    // 0.0.0.0/8 ("this network")
-    if a == 0 {
-        return false;
-    }
-    // 100.64.0.0/10 (Shared Address Space / CGNAT, RFC 6598)
-    if a == 100 && (64..=127).contains(&b) {
-        return false;
-    }
-    // 192.0.0.0/24 (IETF Protocol Assignments)
-    if a == 192 && b == 0 && c == 0 {
-        return false;
-    }
-    // 192.88.99.0/24 (6to4 Relay Anycast, RFC 3068 / deprecated RFC 7526)
-    if a == 192 && b == 88 && c == 99 {
-        return false;
-    }
-    // 198.18.0.0/15 (Benchmarking)
-    if a == 198 && (b == 18 || b == 19) {
-        return false;
-    }
-    // 240.0.0.0/4 (Reserved for future use)
-    if a >= 240 {
-        return false;
-    }
-    true
-}
-
-fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
-    let segs = ip.segments();
-    // Strict 2000::/3 Global Unicast allowlist (excludes ::/128, ::1, ::ffff:0:0/96,
-    // ::ffff:0:0:0/96 IPv4-translated, 64:ff9b::/96 NAT64, 64:ff9b:1::/48 local NAT64,
-    // 100::/64 discard, 5f00::/16 SRv6 SIDs, fc00::/7 ULA, fe80::/10 link-local,
-    // fec0::/10 site-local, ff00::/8 multicast, and all unallocated ranges).
-    if (segs[0] & 0xe000) != 0x2000 {
-        return false;
-    }
-    // Teredo 2001::/32 (RFC 4380)
-    if segs[0] == 0x2001 && segs[1] == 0x0000 {
-        return false;
-    }
-    // Benchmarking 2001:2::/48 (RFC 5180)
-    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
-        return false;
-    }
-    // ORCHID 2001:10::/28 (RFC 4843) and ORCHIDv2 2001:20::/28 (RFC 7343)
-    if segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020) {
-        return false;
-    }
-    // Documentation 2001:db8::/32 (RFC 3849)
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-        return false;
-    }
-    // 6to4 2002::/16 (RFC 3056, embeds arbitrary IPv4)
-    if segs[0] == 0x2002 {
-        return false;
-    }
-    // Documentation 3fff::/20 (RFC 9637)
-    if segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000 {
-        return false;
-    }
-    true
-}
-
-fn is_forbidden_hostname(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty() || !lower.contains('.') {
-        // Reject empty and single-label hosts (e.g. `localhost`, `metadata`, `intranet`).
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "localhost" | "ip6-localhost" | "ip6-loopback" | "metadata.google.internal"
-    ) || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".home.arpa")
-        || lower.ends_with(".localdomain")
 }
 
 /// Derive and validate the live HTTPS `did.jsonl` URL for a `did:webvh` identifier,

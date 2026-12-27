@@ -6,6 +6,7 @@
 //! `keyAgreement` and optional reciprocal legacy `did:key` alias).
 
 pub mod eddsa_jcs;
+pub mod fetch;
 pub mod log;
 pub mod resolve;
 pub mod scid;
@@ -14,6 +15,7 @@ pub use eddsa_jcs::{
     sign_eddsa_jcs_2022, verify_eddsa_jcs_2022_proof, DataIntegrityProof, PreRotatedUpdateKey,
     DI_CRYPTOSUITE_EDDSA_JCS_2022,
 };
+pub use fetch::{fetch_active_did_log, DidLogFetchError};
 pub use log::{
     alias_proof_message, create_initial_entry, create_update_entry, serialize_did_jsonl,
     WebvhLogEntry, WebvhParameters, WitnessDescriptor, WitnessFileEntry, WitnessParameter,

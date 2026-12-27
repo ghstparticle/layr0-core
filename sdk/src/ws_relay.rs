@@ -49,6 +49,7 @@ use layr0_core::identity::MlDsa65KeyPair;
 use layr0_core::types::EncryptedPayload;
 
 use crate::error::{Result, SdkError, UpgradeRequired};
+use crate::peer_did::ValidatedPeerDid;
 #[cfg(test)]
 use crate::signed_request::sign_request;
 use crate::signed_request::{current_unix_ms, sign_request_overlap};
@@ -412,12 +413,9 @@ fn extract_host_header(url: &str) -> String {
 /// Client-side DID format validation. Fails fast instead of round-tripping
 /// to the server with an invalid DID.
 fn validate_did(did: &str) -> Result<()> {
-    if !did.starts_with("did:key:z") {
-        return Err(SdkError::DaemonError(format!(
-            "invalid DID format: expected did:key:z prefix, got: {did}"
-        )));
-    }
-    Ok(())
+    ValidatedPeerDid::parse(did)
+        .map(drop)
+        .map_err(|e| SdkError::DaemonError(e.to_string()))
 }
 
 // ---------- WsRelayClient ----------

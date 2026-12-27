@@ -17,7 +17,6 @@ use std::sync::Arc;
 use base64::prelude::*;
 use serde_json::json;
 
-use layr0_core::identity::SigningIdentity;
 use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::session_manager::SetupRole;
 
@@ -190,6 +189,29 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
                             count = saved_peers.len(),
                             "restored peer DIDs from disk (sessions establish on demand via WS)"
                         );
+                        // Look up all keys at once: a did:webvh peer takes a network fetch, and
+                        // one unreachable host must not delay the others.
+                        let mut lookups = tokio::task::JoinSet::new();
+                        for peer in &saved_peers {
+                            let did = peer.did.clone();
+                            let allow_local = state.allow_insecure_local_did;
+                            lookups.spawn(async move {
+                                let key = tools::resolve_peer_x25519(&did, allow_local).await;
+                                (did, key)
+                            });
+                        }
+                        let mut resolved = std::collections::HashMap::new();
+                        while let Some(joined) = lookups.join_next().await {
+                            let Ok((did, key)) = joined else { continue };
+                            match key {
+                                Ok(key) => {
+                                    resolved.insert(did, key);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(peer_did = %did, error = %e, "saved peer not restored")
+                                }
+                            }
+                        }
                         for peer in &saved_peers {
                             let peer_id = match state
                                 .peers
@@ -203,18 +225,12 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
                                     let Some(agent) = state.agent.as_ref() else {
                                         continue;
                                     };
-                                    let peer_public_key = match SigningIdentity::verifying_key_from_did(&peer.did)
-                                        .ok()
-                                        .and_then(|vk| {
-                                            layr0_core::identity::keypair::ed25519_public_to_x25519(
-                                                vk.as_bytes(),
-                                            )
-                                        }) {
-                                        Some(bytes) => x25519_dalek::PublicKey::from(bytes),
+                                    let peer_public_key = match resolved.get(&peer.did) {
+                                        Some(key) => key,
                                         None => continue,
                                     };
                                     let peer_id =
-                                        match agent.add_relay_peer(&peer_public_key, &peer.did) {
+                                        match agent.add_relay_peer(peer_public_key, &peer.did) {
                                             Ok(peer_id) => peer_id,
                                             Err(_) => continue,
                                         };

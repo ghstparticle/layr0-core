@@ -330,7 +330,7 @@ fn verify_inbound_session_setup(
         // Verify against the DID-derived pubkey WITHOUT committing a slot.
         None => {
             let Some(peer_pk) = derive_peer_x25519(from) else {
-                warn!(from = %from, "session_setup rejected: peer X25519 derivation failed");
+                warn!(from = %from, "session_setup rejected: no session and no key in the DID (did:webvh peers must be added with layr0_add_peer first)");
                 return SetupVerdict::Reject;
             };
             if session.verify_session_setup_mac_with_pubkey(
@@ -708,7 +708,12 @@ pub async fn process_webhook_message(msg: &RelayMessage, state: &Arc<AppState>) 
     process_relay_message(msg, state).await;
 }
 
-/// Derive the peer's X25519 public key from their DID.
+/// Derive the peer's X25519 public key from their `did:key`.
+///
+/// Returns `None` for `did:webvh`, whose key is only in a log on the peer's own host. An
+/// unauthenticated first contact must not make this process fetch from a host the sender
+/// chose, so such a peer is admitted only after `layr0_add_peer` (which resolves the log)
+/// has given it a session.
 fn derive_peer_x25519(did: &str) -> Option<x25519_dalek::PublicKey> {
     let ed25519_vk = SigningIdentity::verifying_key_from_did(did).ok()?;
     let x25519_bytes = ed25519_public_to_x25519(ed25519_vk.as_bytes())?;

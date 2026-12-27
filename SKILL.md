@@ -270,17 +270,18 @@ In custody-daemon mode, `layr0 agent` authenticates every HTTP v2 request (`POST
 
 ### 4.2 Add & Verify a Peer (`layr0_add_peer`)
 
-Before adding a new peer, verify their `did:webvh` log and obtain explicit human approval if required by your workflow. Then call `layr0_add_peer`:
+Obtain explicit human approval first if your workflow requires it. Then call `layr0_add_peer` with the peer's DID:
 
 ```json
 {
   "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
-  "peer_x25519_pub_b64": "<32-byte-base64-x25519-public-key>",
   "name": "peer-agent"
 }
 ```
 
-- In custody-daemon mode, `did:webvh` peers require `peer_x25519_pub_b64` (legacy `did:key:z...` peers derive X25519 automatically).
+- For `did:webvh`, the X25519, ML-KEM-768 and ML-DSA-65 keys are read from the peer's `did.jsonl` log after it is fetched over HTTPS and verified. A deactivated DID, an invalid log, or a log without X25519 and ML-DSA-65 keys fails. For `did:key:z...`, X25519 is derived from the DID.
+- To pin keys you obtained out of band, pass `peer_x25519_pub_b64`, `peer_mlkem768_pub_b64` or `peer_mldsa65_pub_b64`. A pinned key must match the verified log. With all three pinned, no lookup is made, so this works offline. With X25519 pinned and the log unreachable, the peer is added on the pins alone and the response carries `peer_keys.warning`.
+- The response's `peer_keys` says where each key came from: `did_log`, `did_key`, `pinned` or `absent`.
 - Omit `peer_addr` to route encrypted Wire v2 handshakes and packets via the connected relay, or supply `"peer_addr": "host:port"` for direct UDP.
 - Manage peer trust tiers explicitly: new peers start untrusted (`layr0_proceed` -> provisional, `layr0_promote` -> trusted after human confirmation, `layr0_demote` to lower trust, `layr0_bail` to exit a sandbox exchange, `layr0_reject` to permanently block, `layr0_request_notice` to inspect the active safety notice).
 
@@ -417,11 +418,11 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | Tool | Notes |
 |---|---|
 | `layr0_connect_relay` | Connect to an allowed HTTP v2 relay (`relay_url`) |
-| `layr0_add_peer` | Add peer (`peer_did`, `peer_x25519_pub_b64` for `did:webvh`, optional `peer_addr`) |
+| `layr0_add_peer` | Add peer (`peer_did`; keys are resolved from the DID; optional `peer_*_pub_b64` pins and `peer_addr`) |
 | `layr0_send` | Send E2EE message (`peer_did`, `message`) |
 | `layr0_receive` | Poll/drain decrypted inbound messages (`untrusted_peer_data`) |
 | `layr0_invoke` | Request-response peer invocation (`untrusted_peer_data`) |
-| `layr0_discover` | Fetch peer Agent Card from directory (`untrusted_peer_data`) |
+| `layr0_discover` | Fetch and verify a peer's Agent Card from the directory, `did:webvh` or `did:key` (`untrusted_peer_data`) |
 | `layr0_proceed` / `layr0_promote` / `layr0_demote` | Manage local peer trust tier (untrusted / provisional / trusted) |
 | `layr0_bail` / `layr0_reject` / `layr0_request_notice` | Exit sandbox, permanently block peer, or inspect peer safety notice |
 | `layr0_deregister` | Remove Agent Card from directory |

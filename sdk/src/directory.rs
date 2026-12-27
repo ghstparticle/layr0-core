@@ -17,13 +17,17 @@ use std::sync::Arc;
 
 use layr0_core::attestation::SignedAttestation;
 use layr0_core::identity::keypair::SigningIdentity;
-use layr0_core::identity::MlDsa65KeyPair;
+use layr0_core::identity::{MlDsa65KeyPair, VerifyingKeyAny};
 
 use crate::agent_card::AgentCard;
+use crate::cose::IssuerKeySet;
 use crate::error::{Result, SdkError};
+use crate::jcs::parse_json_no_duplicate_keys;
+use crate::peer_did::ValidatedPeerDid;
 #[cfg(test)]
 use crate::signed_request::hex_sha256;
 use crate::signed_request::sign_request_overlap;
+use crate::webvh::fetch_active_did_log;
 
 #[cfg(test)]
 #[path = "directory_response_tests.rs"]
@@ -41,6 +45,40 @@ pub struct DirectoryClient {
     http: std::result::Result<reqwest::Client, String>,
     mldsa65: Option<Arc<MlDsa65KeyPair>>,
     signature_agent_url: Option<String>,
+    allow_insecure_local_did: bool,
+}
+
+/// Parse a card response, rejecting duplicate keys at every depth and any shape in which two
+/// readers could disagree about which object is the card.
+fn parse_card_response(raw: &str, did: &str) -> Result<Value> {
+    let value = parse_json_no_duplicate_keys(raw)?;
+    let ambiguous = |m: &str| {
+        Err(SdkError::InvalidAgentCard(format!(
+            "directory response {m}"
+        )))
+    };
+    if value.get("card").is_some() {
+        for field in ["identity", "signature", "signatures"] {
+            if value.get(field).is_some() {
+                return ambiguous("mixes a wrapped card with card fields");
+            }
+        }
+        if value.get("did").is_some_and(|d| d.as_str() != Some(did)) {
+            return ambiguous("is for a different DID");
+        }
+    }
+    let identity = value.get("card").unwrap_or(&value).get("identity");
+    if identity.and_then(Value::as_str) != Some(did) {
+        return ambiguous(&format!("card identity is not the requested DID {did}"));
+    }
+    Ok(value)
+}
+
+/// The card's own JSON text, with every received member kept, so that signature checks see
+/// unsigned extra fields. Lossless because [`parse_card_response`] rejected duplicate keys.
+fn raw_card(value: &Value) -> Result<String> {
+    serde_json::to_string(value.get("card").unwrap_or(value))
+        .map_err(|e| SdkError::Serialization(e.to_string()))
 }
 
 impl DirectoryClient {
@@ -63,7 +101,16 @@ impl DirectoryClient {
             http: crate::transport::http_client().map_err(|e| e.to_string()),
             mldsa65: None,
             signature_agent_url: None,
+            allow_insecure_local_did: false,
         }
+    }
+
+    /// Permit `did:webvh` logs to be fetched over plain HTTP from a loopback IP address.
+    ///
+    /// Off by default and meant for local tests. No environment variable enables it.
+    pub fn with_insecure_local_did(mut self, allow: bool) -> Self {
+        self.allow_insecure_local_did = allow;
+        self
     }
 
     /// Attach an ML-DSA-65 signing keypair (and optional `Signature-Agent` JWKS URL)
@@ -226,15 +273,32 @@ impl DirectoryClient {
 
     /// Get an Agent Card with trust badges from the directory.
     ///
-    /// The returned value is guaranteed to hold a card whose `identity` is
-    /// `did` and whose self-signature verifies against that DID's key — a
-    /// directory that serves a forged, unsigned, or substituted card gets an
-    /// error here, never a value the caller might trust.
+    /// The returned value holds a card whose `identity` is `did` and whose signature verifies
+    /// against that DID's current keys. A directory that serves a forged, unsigned, or
+    /// substituted card gets an error here, never a value the caller might trust. Fields next
+    /// to the card (badges, domain, reachability) are the directory's own claims and are not
+    /// covered by any signature.
+    ///
+    /// - `did:webvh`: the log is fetched from the DID's own host and verified, then the card
+    ///   must pass [`AgentCard::verify_v2_json_with_did_log`]. A legacy v1 signature never
+    ///   suffices.
+    /// - `did:key` (ML-DSA-65): the card must carry an ML-DSA-65 JWS by that key.
+    /// - `did:key` (Ed25519): the v1 signature is checked, or the JWS set when the card has no
+    ///   v1 signature.
     pub async fn get_card(&self, did: &str) -> Result<Value> {
-        let url = format!("{}/cards/{}", self.base_url, did);
+        Ok(self.fetch_verified_card(did).await?.0)
+    }
 
-        let resp = self
-            .http()?
+    async fn fetch_verified_card(&self, did: &str) -> Result<(Value, AgentCard)> {
+        let http = self.http()?;
+        let peer =
+            ValidatedPeerDid::parse(did).map_err(|e| SdkError::InvalidAgentCard(e.to_string()))?;
+        // The directory percent-decodes the path parameter, so a DID's own escapes (such as the
+        // port separator `%3A`) must be escaped once more. Every other character a validated
+        // DID can contain, `:` included, is legal in a path segment as is.
+        let url = format!("{}/cards/{}", self.base_url, did.replace('%', "%25"));
+
+        let resp = http
             .get(&url)
             .send()
             .await
@@ -250,9 +314,18 @@ impl DirectoryClient {
             ));
         }
 
-        let value: Value = bounded_json(resp, MAX_DIRECTORY_CARD_BYTES, "directory card").await?;
-        Self::verify_agent_card(&value, did)?;
-        Ok(value)
+        let body = bounded_body(resp, MAX_DIRECTORY_CARD_BYTES, "directory card").await?;
+        let raw = std::str::from_utf8(&body)
+            .map_err(|_| SdkError::Deserialization("directory card is not UTF-8".into()))?;
+
+        let value = parse_card_response(raw, did)?;
+        let card = if peer.is_webvh() {
+            let log = fetch_active_did_log(&peer, self.allow_insecure_local_did).await?;
+            AgentCard::verify_v2_json_with_did_log(&raw_card(&value)?, &log)?
+        } else {
+            Self::verify_agent_card(&value, did)?
+        };
+        Ok((value, card))
     }
 
     /// Search agents by capability, domain, trust level, or name.
@@ -323,6 +396,10 @@ impl DirectoryClient {
 
     /// Keep only search results whose card self-verifies against its own
     /// `identity` DID. Returns the kept values and how many were dropped.
+    ///
+    /// Cards for `did:webvh` identities are dropped: verifying one takes a log fetch from a
+    /// host named by the result, and a search must not trigger up to 1,000 of those. Look the
+    /// agent up with [`Self::get_card`] instead.
     fn retain_verified_cards(results: Vec<Value>) -> (Vec<Value>, usize) {
         let total = results.len();
         let verified: Vec<Value> = results
@@ -496,28 +573,19 @@ impl DirectoryClient {
         Ok(attestation)
     }
 
-    /// Verify an agent's identity against the directory.
+    /// Fetch and verify an agent's card, returning the typed card.
     ///
-    /// 1. Fetches the agent card via `get_card(did)`
-    /// 2. Extracts the `"card"` subobject if present (handles both wrapped and bare formats)
-    /// 3. Deserializes to `AgentCard`
-    /// 4. Checks that `card.identity` matches the requested DID
-    /// 5. Calls `card.verify()` to validate the self-signature
-    /// 6. Returns the verified `AgentCard`
+    /// Applies exactly the checks described on [`Self::get_card`].
     pub async fn verify_agent(&self, did: &str) -> Result<AgentCard> {
-        let value = self.get_card(did).await?;
-        Self::verify_agent_card(&value, did)
+        Ok(self.fetch_verified_card(did).await?.1)
     }
 
-    /// Verify an agent card value fetched from the directory.
+    /// Verify a `did:key` card, wrapped or bare, using only the key inside the DID.
     ///
-    /// Separated from `verify_agent` to enable unit testing without HTTP mocks.
-    /// `verify_agent` calls `get_card` then delegates to this function.
+    /// A `did:webvh` card always fails here: its keys live in a log this function does not have.
     fn verify_agent_card(value: &Value, expected_did: &str) -> Result<AgentCard> {
-        // Extract card: try "card" subobject first, fall back to bare object
-        let card_value = value.get("card").unwrap_or(value).clone();
-
-        let card: AgentCard = serde_json::from_value(card_value)
+        let card_value = value.get("card").unwrap_or(value);
+        let card: AgentCard = serde_json::from_value(card_value.clone())
             .map_err(|e| SdkError::Deserialization(format!("failed to parse AgentCard: {e}")))?;
 
         // Check DID matches — prevents directory from returning wrong card
@@ -528,10 +596,23 @@ impl DirectoryClient {
             )));
         }
 
-        // Validate self-signature
-        card.verify()?;
-
-        Ok(card)
+        let key = VerifyingKeyAny::from_did_key(expected_did)
+            .map_err(|e| SdkError::InvalidAgentCard(format!("invalid identity did:key: {e}")))?;
+        let issuer_keys = match key {
+            VerifyingKeyAny::Ed25519(_) if card.signature.is_some() => {
+                card.verify()?;
+                return Ok(card);
+            }
+            VerifyingKeyAny::Ed25519(ed25519) => IssuerKeySet {
+                mldsa65: None,
+                ed25519: Some(ed25519),
+            },
+            VerifyingKeyAny::MlDsa65(mldsa65) => IssuerKeySet {
+                mldsa65: Some(*mldsa65),
+                ed25519: None,
+            },
+        };
+        AgentCard::verify_v2_json(&raw_card(value)?, &issuer_keys)
     }
 
     /// Get pending sandbox requests for this agent.

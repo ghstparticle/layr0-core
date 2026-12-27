@@ -59,7 +59,7 @@ You must go through these in order. Most failures happen because you skipped a s
 
 ### You need: the peer's DID
 
-A DID looks like: `did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK`
+A DID looks like `did:webvh:<scid>:directory.layr0.dev:agents:sandy` or `did:key:z6Mk...`. Every tool that takes a `peer_did` accepts both.
 
 Get it from:
 - Your operator ("what's Sandy's DID?")

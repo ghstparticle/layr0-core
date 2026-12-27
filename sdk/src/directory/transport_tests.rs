@@ -64,6 +64,7 @@ async fn client_build_failure_is_retained_without_default_client_fallback() {
         http: Err("synthetic build failure".into()),
         mldsa65: None,
         signature_agent_url: None,
+        allow_insecure_local_did: false,
     };
     let err = client.get_card("test").await.unwrap_err();
     assert!(err.to_string().contains("synthetic build failure"));

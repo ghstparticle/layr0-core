@@ -42,6 +42,7 @@ pub mod identity_v2;
 pub mod jcs;
 pub mod jws;
 pub mod mm_proof;
+pub mod peer_did;
 pub mod relay;
 pub mod signed_request;
 pub mod signer;
@@ -60,6 +61,7 @@ pub use env_migration::{
 pub use error::{SdkError, UpgradeRequired};
 #[allow(deprecated)]
 pub use http_relay::HttpRelayClient;
+pub use peer_did::{InvalidPeerDid, ValidatedPeerDid};
 pub use relay::RelayClient;
 pub use signer::MlDsa65Signer;
 pub use standalone::StandaloneAgent;

@@ -13,8 +13,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
+use layr0_core::crypto::pq::ML_KEM_768_EK_LEN;
 use layr0_core::identity::fingerprint::Fingerprint;
 use layr0_core::identity::keypair::SigningIdentity;
+use layr0_core::identity::mldsa::ML_DSA_65_PK_LEN;
 use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::session_manager::SetupRole;
 use layr0_sdk::agent_card::{AgentCard, Capability};
@@ -25,7 +27,9 @@ use layr0_sdk::delegation_v1::{
 use layr0_sdk::directory::DirectoryClient;
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
 use layr0_sdk::standalone::{StandaloneAgent, RELAY_FRAGMENT_BUDGET};
+use layr0_sdk::webvh::{fetch_active_did_log, DidLogFetchError};
 use layr0_sdk::ws_relay::WsRelayClient;
+use layr0_sdk::ValidatedPeerDid;
 
 /// Wrap peer-originated data in the explicit untrusted-data provenance envelope
 /// (R19 / U14). Because `serde_json` serializes the envelope structure, any fake
@@ -340,6 +344,9 @@ pub struct AgentState {
     pub daemon_bridge: Option<Arc<dyn DaemonBridge>>,
     /// Migrated webhook URL (`LAYR0_WEBHOOK_URL` / legacy `PROOFNET_WEBHOOK_URL`).
     pub webhook_url: Option<String>,
+    /// Permit `did:webvh` logs over plain HTTP from a loopback IP address. For tests only:
+    /// always false after construction, and no environment variable or CLI flag sets it.
+    pub allow_insecure_local_did: bool,
 }
 
 struct PendingInvokeReply {
@@ -1030,7 +1037,15 @@ fn load_allowlist() -> Vec<AllowlistEntry> {
     };
     match fs::read_to_string(&path) {
         Ok(json) => match serde_json::from_str::<Vec<AllowlistEntry>>(&json) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                // Dropping a malformed entry only removes trust, so startup can continue.
+                entries.retain(|entry| match ValidatedPeerDid::parse(&entry.did) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "ignoring allowlist entry");
+                        false
+                    }
+                });
                 tracing::info!(
                     path = %path.display(),
                     count = entries.len(),
@@ -1108,8 +1123,18 @@ fn load_blocklist_at(path: &std::path::Path) -> Result<Vec<BlocklistEntry>, Stri
         )
     })?;
     for entry in &entries {
-        if !entry.did.starts_with("did:key:z") || entry.did.len() < 20 {
-            return Err(format!("invalid DID in blocklist {}", path.display()));
+        // Dropping an entry would silently unblock someone, so a malformed one stops startup.
+        // The exception is a did:key that passes the prefix and length rule earlier releases
+        // applied: such entries can already be on disk, so they are kept.
+        if let Err(e) = ValidatedPeerDid::parse(&entry.did) {
+            if entry.did.starts_with("did:key:z") && entry.did.len() >= 20 {
+                tracing::warn!(path = %path.display(), error = %e, "keeping malformed legacy blocklist entry");
+                continue;
+            }
+            return Err(format!(
+                "invalid DID in blocklist {}: {e}; repair it offline and restart",
+                path.display()
+            ));
         }
     }
     // Re-establish the namespace barrier after any interrupted publication.
@@ -1137,16 +1162,196 @@ fn save_blocklist_at(path: &std::path::Path, entries: &[BlocklistEntry]) -> Resu
     }
 }
 
-/// Validate that a string looks like a plausible DID (did:key:z...).
-/// Prevents allowlist pollution from confused or manipulated LLM tool calls.
-fn validate_did(did: &str) -> Result<(), String> {
-    if !did.starts_with("did:key:z") || did.len() < 20 {
-        return Err(format!(
-            "invalid DID format: expected 'did:key:z...' (at least 20 chars), got '{}'",
-            if did.len() > 50 { &did[..50] } else { did }
-        ));
+/// Read and validate the required `peer_did` argument. Every tool that takes a peer goes
+/// through here, so malformed or injected DIDs never reach state, disk, or the network.
+fn peer_did_arg(args: &Value) -> Result<ValidatedPeerDid, String> {
+    let did = args
+        .get("peer_did")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required parameter: peer_did")?;
+    ValidatedPeerDid::parse(did).map_err(|e| e.to_string())
+}
+
+/// Whether two DIDs name the same peer for the purpose of denying it.
+///
+/// A portable `did:webvh` can move to another domain and keep its SCID, so an exact string
+/// match would let a blocked peer return under a new address. Grants of trust stay exact.
+fn same_peer(a: &str, b: &str) -> bool {
+    fn scid(did: &str) -> Option<&str> {
+        did.strip_prefix("did:webvh:")?.split(':').next()
     }
-    Ok(())
+    a == b || scid(a).is_some_and(|a| scid(b) == Some(a))
+}
+
+/// Public keys for opening a session with a peer, base64-encoded for the custody daemon.
+struct PeerKeys {
+    x25519: [u8; 32],
+    mlkem768_b64: Option<String>,
+    mldsa65_b64: Option<String>,
+    /// Where each key came from, plus any warning. Returned to the caller as `peer_keys`.
+    report: Value,
+}
+
+/// Decode an optional pinned-key argument. A present but malformed pin is an error, never
+/// treated as absent: ignoring it would replace a key the caller meant to insist on.
+fn pinned_key_arg(args: &Value, field: &str, len: usize) -> Result<Option<Vec<u8>>, String> {
+    let b64 = match args.get(field) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s,
+        Some(_) => return Err(format!("{field} must be a base64 string")),
+    };
+    match BASE64_STANDARD.decode(b64.trim()) {
+        Ok(raw) if raw.len() == len => Ok(Some(raw)),
+        _ => Err(format!("{field} must be base64 of exactly {len} bytes")),
+    }
+}
+
+/// Resolve the keys for `layr0_add_peer`.
+///
+/// For `did:webvh`:
+/// 1. All three keys pinned: they are used as given, without network access.
+/// 2. Any key omitted: the peer's log is fetched and verified, and omitted keys are filled from
+///    it (the first active key of each type). A pinned key must be active in the log if the log
+///    publishes keys of that type.
+/// 3. The log is rejected (deactivated, tampered, missing, wrong DID): fails, pins or not.
+/// 4. The log cannot be reached: fails, unless X25519 is pinned. Then the pins are used alone
+///    and the response carries a warning.
+///
+/// X25519 and ML-DSA-65 must be found for case 2 to succeed. ML-KEM-768 is optional in a DID
+/// document; without it sealed offline messages to the peer are unavailable.
+///
+/// For `did:key`, X25519 is derived from the DID's Ed25519 key unless pinned.
+async fn resolve_peer_keys(
+    peer: &ValidatedPeerDid,
+    args: &Value,
+    allow_insecure_local_did: bool,
+) -> Result<PeerKeys, String> {
+    let mut x25519 = pinned_key_arg(args, "peer_x25519_pub_b64", 32)?;
+    let mut mlkem768 = pinned_key_arg(args, "peer_mlkem768_pub_b64", ML_KEM_768_EK_LEN)?;
+    let mut mldsa65 = pinned_key_arg(args, "peer_mldsa65_pub_b64", ML_DSA_65_PK_LEN)?;
+    let source = |pin: &Option<Vec<u8>>| if pin.is_some() { "pinned" } else { "absent" };
+    let mut report = json!({
+        "x25519": source(&x25519),
+        "mlkem768": source(&mlkem768),
+        "mldsa65": source(&mldsa65),
+    });
+    let all_pinned = x25519.is_some() && mlkem768.is_some() && mldsa65.is_some();
+
+    if !peer.is_webvh() {
+        if x25519.is_none() {
+            x25519 = Some(did_key_x25519(peer.as_str())?.to_vec());
+            report["x25519"] = json!("did_key");
+        }
+    } else if !all_pinned {
+        match fetch_active_did_log(peer, allow_insecure_local_did).await {
+            Ok(log) => {
+                let mut fill = |field: &str, key: &mut Option<Vec<u8>>, active: Vec<&[u8]>| {
+                    match key {
+                        Some(pin) if !active.is_empty() && !active.contains(&pin.as_slice()) => {
+                            return Err(format!(
+                                "pinned {field} key is not an active key in the verified log of {peer}"
+                            ));
+                        }
+                        None if !active.is_empty() => {
+                            *key = Some(active[0].to_vec());
+                            report[field] = json!("did_log");
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                };
+                let keys = log.current_x25519_keys();
+                fill("x25519", &mut x25519, keys.iter().map(|k| &k[..]).collect())?;
+                let keys = log.current_mlkem768_keys();
+                fill(
+                    "mlkem768",
+                    &mut mlkem768,
+                    keys.iter().map(|k| &k[..]).collect(),
+                )?;
+                let keys = log.current_mldsa65_keys();
+                fill(
+                    "mldsa65",
+                    &mut mldsa65,
+                    keys.iter().map(|k| &k.as_bytes()[..]).collect(),
+                )?;
+                if mldsa65.is_none() {
+                    return Err(format!(
+                        "verified log of {peer} has no active ML-DSA-65 key"
+                    ));
+                }
+            }
+            Err(e @ DidLogFetchError::Invalid(_)) => return Err(e.to_string()),
+            Err(e) if x25519.is_none() => {
+                return Err(format!(
+                    "cannot resolve keys for {peer}: {e}. Retry, or pin peer_x25519_pub_b64, \
+                     peer_mlkem768_pub_b64 and peer_mldsa65_pub_b64"
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(peer_did = %peer, error = %e, "using pinned keys without checking the peer's log");
+                report["warning"] = json!(format!(
+                    "pinned keys were not checked against the peer's log: {e}"
+                ));
+            }
+        }
+    }
+
+    let x25519 = x25519
+        .and_then(|k| <[u8; 32]>::try_from(k).ok())
+        .ok_or_else(|| format!("verified log of {peer} has no active X25519 key"))?;
+    Ok(PeerKeys {
+        x25519,
+        mlkem768_b64: mlkem768.map(|k| BASE64_STANDARD.encode(k)),
+        mldsa65_b64: mldsa65.map(|k| BASE64_STANDARD.encode(k)),
+        report,
+    })
+}
+
+/// Convert the Ed25519 key inside a `did:key` to X25519.
+fn did_key_x25519(did: &str) -> Result<[u8; 32], String> {
+    let vk = SigningIdentity::verifying_key_from_did(did)
+        .map_err(|e| format!("cannot derive an X25519 key from {did}: {e}"))?;
+    layr0_core::identity::keypair::ed25519_public_to_x25519(vk.as_bytes())
+        .ok_or_else(|| format!("cannot derive an X25519 key from {did}"))
+}
+
+/// Resolve a peer's X25519 key from its DID alone: the verified log for `did:webvh`, the
+/// embedded key for `did:key`.
+pub(crate) async fn resolve_peer_x25519(
+    did: &str,
+    allow_insecure_local_did: bool,
+) -> Result<x25519_dalek::PublicKey, String> {
+    let peer = ValidatedPeerDid::parse(did).map_err(|e| e.to_string())?;
+    let keys = resolve_peer_keys(&peer, &Value::Null, allow_insecure_local_did).await?;
+    Ok(x25519_dalek::PublicKey::from(keys.x25519))
+}
+
+/// Resolve the peer's keys and register it with the custody daemon.
+async fn connect_daemon_peer(
+    bridge: &dyn DaemonBridge,
+    peer: &ValidatedPeerDid,
+    args: &Value,
+    allow_insecure_local_did: bool,
+) -> Result<Value, String> {
+    let keys = resolve_peer_keys(peer, args, allow_insecure_local_did).await?;
+    let peer_addr = args
+        .get("peer_addr")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut res = bridge
+        .connect_peer_with_pq_keys(
+            peer.to_string(),
+            BASE64_STANDARD.encode(keys.x25519),
+            keys.mlkem768_b64,
+            keys.mldsa65_b64,
+            AgentCard::DEFAULT_WIRE_VERSIONS.to_vec(),
+            peer_addr,
+        )
+        .await?;
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("peer_keys".to_string(), keys.report);
+    }
+    Ok(res)
 }
 
 /// SHA-256 hex digest (mirrors layr0-sdk signed_request::hex_sha256).
@@ -1301,6 +1506,7 @@ impl AgentState {
             wrap_untrusted_peer_data: false,
             daemon_bridge: None,
             webhook_url: None,
+            allow_insecure_local_did: false,
         }
     }
 
@@ -1308,7 +1514,7 @@ impl AgentState {
     /// drop messages before they reach the inbox, and by layr0_receive as
     /// a safety net.
     pub fn is_blocked(&self, did: &str) -> bool {
-        self.blocklist.iter().any(|e| e.did == did)
+        self.blocklist.iter().any(|e| same_peer(&e.did, did))
     }
 
     /// Install a newly connected agent and relay.
@@ -1618,6 +1824,7 @@ impl AgentState {
             self.directory_url.as_deref(),
             env_url.as_deref(),
         ))
+        .with_insecure_local_did(self.allow_insecure_local_did)
     }
 
     pub fn new(relay_url: Option<String>, agent_name: Option<String>) -> Result<Self, String> {
@@ -1676,6 +1883,7 @@ impl AgentState {
             wrap_untrusted_peer_data,
             daemon_bridge,
             webhook_url,
+            allow_insecure_local_did: false,
         })
     }
 }
@@ -1770,15 +1978,15 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_add_peer",
-            "description": "Add a peer by DID. Fetches their public key from the directory (or uses peer_x25519_pub_b64 in custody-daemon mode) and establishes an AEAD crypto session for encrypted messaging.",
+            "description": "Add a peer by DID and establish an AEAD crypto session for encrypted messaging. peer_did alone is enough: for did:webvh, omitted keys are read from the peer's verified did.jsonl log, and a deactivated DID or invalid log fails. Pinned keys must match that log; supply all three to skip the lookup and work offline. For did:key, the X25519 key is derived from the DID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" },
                     "name": { "type": "string", "description": "Optional human-readable name" },
-                    "peer_x25519_pub_b64": { "type": "string", "description": "Optional base64-encoded 32-byte X25519 public key (for did:webvh peers in daemon mode)" },
-                    "peer_mlkem768_pub_b64": { "type": "string", "description": "Optional base64-encoded 1,184-byte ML-KEM-768 encapsulation key for sealed-pq-v1 offline messaging" },
-                    "peer_mldsa65_pub_b64": { "type": "string", "description": "Optional base64-encoded 1,952-byte ML-DSA-65 public key for verifying inbound sealed-pq-v1 envelopes" },
+                    "peer_x25519_pub_b64": { "type": "string", "description": "Optional base64-encoded 32-byte X25519 public key to pin; resolved from the DID when omitted" },
+                    "peer_mlkem768_pub_b64": { "type": "string", "description": "Optional base64-encoded 1,184-byte ML-KEM-768 encapsulation key to pin (used for sealed-pq-v1 offline messaging); resolved from a did:webvh log when omitted" },
+                    "peer_mldsa65_pub_b64": { "type": "string", "description": "Optional base64-encoded 1,952-byte ML-DSA-65 public key to pin (verifies inbound sealed-pq-v1 envelopes); resolved from a did:webvh log when omitted" },
                     "peer_addr": { "type": "string", "description": "Optional direct UDP socket address (host:port); omit to route via connected relay" }
                 },
                 "required": ["peer_did"]
@@ -1786,10 +1994,10 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_discover",
-            "description": "Discover a peer's Agent Card from the directory by their DID.",
+            "description": "Fetch a peer's Agent Card from the directory by DID and verify it. For did:webvh the card must be signed by the keys in the peer's verified did.jsonl log. Only the card is verified; fields next to it (badges, domain, reachable) are the directory's claims.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "peer_did": { "type": "string", "description": "DID to discover (did:key:z...)" } },
+                "properties": { "peer_did": { "type": "string", "description": "DID to discover (did:webvh:... or did:key:z...)" } },
                 "required": ["peer_did"]
             }
         },
@@ -1799,7 +2007,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "Recipient DID" },
+                    "peer_did": { "type": "string", "description": "Recipient DID (did:webvh:... or did:key:z...)" },
                     "message": { "type": "string", "description": "Message content" },
                     "sealed": { "type": "boolean", "description": "Optional: force asynchronous post-quantum sealed-pq-v1 envelope delivery for offline peers" },
                     "owner_delegation": { "description": "Optional owner-issued layr0-delegation-v1 JSON record or {leaf, parents} chain bundle (pure ML-DSA-65) attached inside the encrypted message" },
@@ -1825,7 +2033,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "Target agent DID" },
+                    "peer_did": { "type": "string", "description": "Target agent DID (did:webvh:... or did:key:z...)" },
                     "command": { "type": "string", "description": "Command/capability to invoke" },
                     "payload": { "type": "string", "description": "Input payload" }
                 },
@@ -1838,7 +2046,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID to graduate (did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID to graduate (did:webvh:... or did:key:z...)" },
                     "name": { "type": "string", "description": "Optional human-readable name for the peer" }
                 },
                 "required": ["peer_did"]
@@ -1850,7 +2058,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" },
                     "name": { "type": "string", "description": "Optional human-readable name" }
                 },
                 "required": ["peer_did"]
@@ -1862,7 +2070,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" },
                     "reason": { "type": "string", "description": "Why you're demoting (logged locally, not sent to peer)" }
                 },
                 "required": ["peer_did"]
@@ -1874,7 +2082,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID to bail on (did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID to bail on (did:webvh:... or did:key:z...)" },
                     "reason": { "type": "string", "description": "Why you're declining (logged locally, not sent to peer)" }
                 },
                 "required": ["peer_did"]
@@ -1886,7 +2094,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID to block (did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID to block (did:webvh:... or did:key:z...)" },
                     "reason": { "type": "string", "description": "Why you're rejecting this peer (logged locally + reported to directory)" }
                 },
                 "required": ["peer_did"]
@@ -1898,7 +2106,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:key:z...)" }
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" }
                 },
                 "required": ["peer_did"]
             }
@@ -2012,11 +2220,7 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
     // This does not hold `agent_state`, so the bridge can deliver during waits.
     let _invoke_guard = app.invoke_lock.lock().await;
 
-    let peer_did = args
-        .get("peer_did")
-        .and_then(|v| v.as_str())
-        .ok_or("missing required parameter: peer_did")?
-        .to_string();
+    let peer_did = peer_did_arg(&args)?.to_string();
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -2033,6 +2237,16 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
     // --- Send phase: hold the lock only for the synchronous prepare + send ---
     {
         let mut state = app.agent_state.lock().await;
+        if state.is_blocked(&peer_did) {
+            return Err("cannot invoke a permanently blocked peer".to_string());
+        }
+        if state.daemon_bridge.is_some() {
+            return Err(
+                "layr0_invoke is not available in custody-daemon mode; use layr0_send and \
+                 layr0_receive"
+                    .to_string(),
+            );
+        }
         let peer_entry = state
             .peers
             .iter()
@@ -2041,7 +2255,7 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
         let pid = peer_entry
             .peer_id
             .map(PeerId)
-            .ok_or("peer has no crypto session")?;
+            .ok_or("peer has no crypto session; call layr0_add_peer first")?;
 
         let envelope = json!({
             "type": "invoke",
@@ -2430,54 +2644,27 @@ pub async fn handle_tool_call(
         }
 
         "layr0_add_peer" => {
-            let did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
+            let peer = peer_did_arg(&args)?;
+            let did = peer.as_str();
 
             if state.is_blocked(did) {
                 return Err("cannot add a permanently blocked peer".to_string());
             }
 
             if let Some(bridge) = state.daemon_bridge.as_ref().cloned() {
-                let x25519_b64 = if let Some(b64) =
-                    args.get("peer_x25519_pub_b64").and_then(|v| v.as_str())
-                {
-                    b64.to_string()
-                } else {
-                    let vk = SigningIdentity::verifying_key_from_did(did)
-                        .map_err(|e| format!("cannot derive x25519 key from peer_did (supply peer_x25519_pub_b64 for did:webvh): {e}"))?;
-                    let x25519_bytes =
-                        layr0_core::identity::keypair::ed25519_public_to_x25519(vk.as_bytes())
-                            .ok_or("invalid peer Ed25519 public key")?;
-                    BASE64_STANDARD.encode(x25519_bytes)
-                };
-                let peer_addr = args
-                    .get("peer_addr")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let peer_mlkem768_pub_b64 = args
-                    .get("peer_mlkem768_pub_b64")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let peer_mldsa65_pub_b64 = args
-                    .get("peer_mldsa65_pub_b64")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let res = bridge
-                    .connect_peer_with_pq_keys(
-                        did.to_string(),
-                        x25519_b64,
-                        peer_mlkem768_pub_b64,
-                        peer_mldsa65_pub_b64,
-                        AgentCard::DEFAULT_WIRE_VERSIONS.to_vec(),
-                        peer_addr,
-                    )
-                    .await?;
-                if !state.peers.iter().any(|p| p.did == did) {
-                    state
+                let res = connect_daemon_peer(
+                    bridge.as_ref(),
+                    &peer,
+                    &args,
+                    state.allow_insecure_local_did,
+                )
+                .await?;
+                let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
+                match state.peers.iter_mut().find(|p| p.did == did) {
+                    Some(entry) => entry.name = name.or_else(|| entry.name.take()),
+                    None => state
                         .peers
-                        .push(PeerEntry::new(did.to_string(), None, None));
+                        .push(PeerEntry::new(did.to_string(), name, None)),
                 }
                 return Ok(res);
             }
@@ -2502,26 +2689,19 @@ pub async fn handle_tool_call(
                     return drive_session_setup(state, did, PeerId(pid), true).await;
                 }
                 name = name.or_else(|| existing.name.clone());
-                state.peers.retain(|p| p.did != did);
-                state.session_tickets.remove(did);
-                state.session_setup_responded.retain(|(d, _)| d != did);
             }
 
-            // Verify peer has registered by fetching their Agent Card
-            let dir_client = state.directory_client();
-            let _ = dir_client.get_card(did).await.map_err(|e| {
-                format!(
-                    "failed to fetch peer from directory: {e}. Has the peer published their Agent Card?"
-                )
-            })?;
-
-            // Derive X25519 public key from DID
-            let ed25519_vk = SigningIdentity::verifying_key_from_did(did)
-                .map_err(|e| format!("invalid DID: {e}"))?;
-            let x25519_bytes =
-                layr0_core::identity::keypair::ed25519_public_to_x25519(ed25519_vk.as_bytes())
-                    .ok_or("failed to derive X25519 key from DID")?;
-            let peer_public_key = x25519_dalek::PublicKey::from(x25519_bytes);
+            // A did:key peer must have published a card. A did:webvh peer need not: its verified
+            // log already proves the DID exists and holds these keys.
+            if !peer.is_webvh() {
+                state.directory_client().get_card(did).await.map_err(|e| {
+                    format!(
+                        "failed to fetch peer from directory: {e}. Has the peer published their Agent Card?"
+                    )
+                })?;
+            }
+            let keys = resolve_peer_keys(&peer, &args, state.allow_insecure_local_did).await?;
+            let peer_public_key = x25519_dalek::PublicKey::from(keys.x25519);
 
             // Establish AEAD crypto session via SessionManager
             let peer_id = {
@@ -2534,17 +2714,24 @@ pub async fn handle_tool_call(
                     .map_err(|e| format!("failed to establish crypto session: {e}"))?
             };
 
+            // Replace any session-less entry (from discovery or a reconnect) only now that the
+            // new session exists, so a failed attempt leaves the known peer in place.
+            state.peers.retain(|p| p.did != did);
+            state.session_tickets.remove(did);
+            state.session_setup_responded.retain(|(d, _)| d != did);
             state
                 .peers
                 .push(PeerEntry::new(did.to_string(), name, Some(peer_id.0)));
-            return drive_session_setup(state, did, peer_id, false).await;
+            let mut res = drive_session_setup(state, did, peer_id, false).await?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("peer_keys".to_string(), keys.report);
+            }
+            Ok(res)
         }
 
         "layr0_discover" => {
-            let did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
+            let peer = peer_did_arg(&args)?;
+            let did = peer.as_str();
 
             let dir_client = state.directory_client();
             let card = dir_client
@@ -2552,8 +2739,9 @@ pub async fn handle_tool_call(
                 .await
                 .map_err(|e| format!("discover failed: {e}"))?;
 
-            // Auto-add as peer if not already known
-            if !state.peers.iter().any(|p| p.did == did) {
+            // Remember the peer by DID. It has no session yet: layr0_add_peer opens one, and in
+            // custody-daemon mode the first layr0_send does so on demand.
+            if !state.is_blocked(did) && !state.peers.iter().any(|p| p.did == did) {
                 state
                     .peers
                     .push(PeerEntry::new(did.to_string(), None, None));
@@ -2568,10 +2756,11 @@ pub async fn handle_tool_call(
         }
 
         "layr0_send" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
+            if state.is_blocked(peer_did) {
+                return Err("cannot send to a permanently blocked peer".to_string());
+            }
             let message = args
                 .get("message")
                 .and_then(|v| v.as_str())
@@ -2640,30 +2829,48 @@ pub async fn handle_tool_call(
             }
 
             if let Some(bridge) = state.daemon_bridge.as_ref().cloned() {
-                if has_owner_auth {
-                    return bridge
-                        .send_authorized_message(DaemonSendAuthorizedRequest {
-                            peer_did: peer_did.to_string(),
-                            payload: message.as_bytes().to_vec(),
-                            sealed,
-                            owner_delegation_json,
-                            owner_approval_json,
-                            attach_owner_delegation,
-                            action_kind,
-                            action_payload_json,
-                            action_resource,
-                            action_amount_minor,
-                            action_currency,
-                        })
-                        .await;
+                let request = DaemonSendAuthorizedRequest {
+                    peer_did: peer_did.to_string(),
+                    payload: message.as_bytes().to_vec(),
+                    sealed,
+                    owner_delegation_json,
+                    owner_approval_json,
+                    attach_owner_delegation,
+                    action_kind,
+                    action_payload_json,
+                    action_resource,
+                    action_amount_minor,
+                    action_currency,
+                };
+                let send = || {
+                    let request = request.clone();
+                    if has_owner_auth {
+                        bridge.send_authorized_message(request)
+                    } else {
+                        bridge.send_message_with_mode(
+                            request.peer_did,
+                            request.payload,
+                            request.sealed,
+                        )
+                    }
+                };
+                let sent = send().await;
+                // A peer that was discovered but never added is unknown to the daemon. Open the
+                // session from the peer's DID and send once more. The daemon rejected the first
+                // attempt before queueing anything, so this cannot deliver twice.
+                let connect = matches!(&sent, Err(e) if e.starts_with("unknown_peer:"))
+                    && state.peers.iter().any(|p| p.did == peer_did);
+                if !connect {
+                    return sent;
                 }
-                return bridge
-                    .send_message_with_mode(
-                        peer_did.to_string(),
-                        message.as_bytes().to_vec(),
-                        sealed,
-                    )
-                    .await;
+                connect_daemon_peer(
+                    bridge.as_ref(),
+                    &peer,
+                    &Value::Null,
+                    state.allow_insecure_local_did,
+                )
+                .await?;
+                return send().await;
             }
 
             if has_owner_auth {
@@ -2696,7 +2903,7 @@ pub async fn handle_tool_call(
                 let pid = peer_entry
                     .peer_id
                     .map(PeerId)
-                    .ok_or("peer has no crypto session — session_setup may not have completed")?;
+                    .ok_or("peer has no crypto session; call layr0_add_peer first")?;
 
                 let agent = state.agent.as_ref().ok_or("not connected to relay")?;
 
@@ -2863,11 +3070,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_proceed" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
-            validate_did(peer_did)?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
 
             if state.is_blocked(peer_did) {
                 return Err(format!(
@@ -2951,11 +3155,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_promote" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
-            validate_did(peer_did)?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
 
             let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
 
@@ -2995,11 +3196,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_demote" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
-            validate_did(peer_did)?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
@@ -3047,11 +3245,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_bail" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
-            validate_did(peer_did)?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
@@ -3111,19 +3306,27 @@ pub async fn handle_tool_call(
         }
 
         "layr0_reject" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
-            validate_did(peer_did)?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .map(String::from);
 
+            // Sessions are keyed by exact DID, so cover every address this identity is known by.
+            let mut known_dids: Vec<String> = state
+                .peers
+                .iter()
+                .map(|p| p.did.clone())
+                .filter(|did| did != peer_did && same_peer(did, peer_did))
+                .collect();
+            known_dids.push(peer_did.to_string());
+
             // Idempotent: if already blocked, return early
             if state.is_blocked(peer_did) && !state.blocklist_dirty {
-                state.retire_peer_sessions(peer_did)?;
+                for did in &known_dids {
+                    state.retire_peer_sessions(did)?;
+                }
                 return Ok(json!({
                     "status": "already_blocked",
                     "peer_did": peer_did,
@@ -3153,25 +3356,31 @@ pub async fn handle_tool_call(
             let persistence_result = state.persist_blocklist_with(save_blocklist);
 
             // Remove from allowlist if present (block supersedes all trust)
-            let was_allowlisted = state.allowlist.iter().any(|e| e.did == peer_did);
-            state.allowlist.retain(|e| e.did != peer_did);
+            let was_allowlisted = state.allowlist.iter().any(|e| same_peer(&e.did, peer_did));
+            state.allowlist.retain(|e| !same_peer(&e.did, peer_did));
             if was_allowlisted {
                 save_allowlist(&state.allowlist)?;
             }
 
             // Keep the PeerEntry identity if retirement fails, so a retained
             // crypto session can never lose its blocklist attribution.
-            state.retire_peer_sessions(peer_did)?;
+            for did in &known_dids {
+                state.retire_peer_sessions(did)?;
+            }
 
             // Remove from all peer state
-            state.peers.retain(|p| p.did != peer_did);
-            state.session_tickets.remove(peer_did);
-            state.session_setup_responded.retain(|(d, _)| d != peer_did);
-            state.notice_injected_peers.remove(peer_did);
-            state.graduated_peers.remove(peer_did);
+            state.peers.retain(|p| !same_peer(&p.did, peer_did));
+            state.session_tickets.retain(|d, _| !same_peer(d, peer_did));
+            state
+                .session_setup_responded
+                .retain(|(d, _)| !same_peer(d, peer_did));
+            state
+                .notice_injected_peers
+                .retain(|d| !same_peer(d, peer_did));
+            state.graduated_peers.retain(|d| !same_peer(d, peer_did));
 
             // Drop any remaining inbox messages from this peer
-            state.inbox.retain(|m| m.from != peer_did);
+            state.inbox.retain(|m| !same_peer(&m.from, peer_did));
 
             // Persist updated peer list
             crate::persistence::save_peers(
@@ -3221,10 +3430,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_request_notice" => {
-            let peer_did = args
-                .get("peer_did")
-                .and_then(|v| v.as_str())
-                .ok_or("missing required parameter: peer_did")?;
+            let peer = peer_did_arg(&args)?;
+            let peer_did = peer.as_str();
 
             // Verify this is a known peer
             if !state.peers.iter().any(|p| p.did == peer_did) {
@@ -5169,6 +5376,7 @@ mod tests {
             wrap_untrusted_peer_data: false,
             daemon_bridge: None,
             webhook_url: None,
+            allow_insecure_local_did: false,
         };
         let result = handle_tool_call(
             "layr0_connect_relay",
@@ -5188,7 +5396,7 @@ mod tests {
             .unwrap();
         let result = handle_tool_call(
             "layr0_send",
-            json!({"peer_did": "did:key:z...", "message": "hi"}),
+            json!({"peer_did": "did:key:zUnknownPeerFixture", "message": "hi"}),
             &mut state,
         )
         .await;
@@ -5209,7 +5417,7 @@ mod tests {
             .unwrap();
         let err = handle_tool_call(
             "layr0_send",
-            json!({"peer_did": "did:key:z...", "message": "offline", "sealed": true}),
+            json!({"peer_did": "did:key:zUnknownPeerFixture", "message": "offline", "sealed": true}),
             &mut state,
         )
         .await
@@ -5241,7 +5449,7 @@ mod tests {
         let mut state = AgentState::new(None, None).unwrap();
         let result = handle_tool_call(
             "layr0_add_peer",
-            json!({"peer_did": "did:key:zTest"}),
+            json!({"peer_did": "did:key:zUnknownPeerFixture"}),
             &mut state,
         )
         .await;
@@ -5469,7 +5677,7 @@ mod tests {
     #[tokio::test]
     async fn bail_removes_peer_and_clears_warning() {
         let mut state = test_state();
-        let peer_did = "did:key:zBailTestPeerWithLongDID";
+        let peer_did = "did:key:zBaiLTestPeerWithLongDiD";
 
         state
             .peers
@@ -5542,7 +5750,7 @@ mod tests {
     #[tokio::test]
     async fn receive_no_warning_on_second_call_same_provisional_peer() {
         let mut state = test_state();
-        let peer_did = "did:key:zProvisionalRepeat";
+        let peer_did = "did:key:zProvisionaLRepeat";
 
         state.allowlist.push(AllowlistEntry {
             did: peer_did.to_string(),
@@ -5615,7 +5823,7 @@ mod tests {
     #[tokio::test]
     async fn promote_provisional_peer_to_trusted() {
         let mut state = test_state();
-        let peer_did = "did:key:zPromoteProvisional";
+        let peer_did = "did:key:zPromoteProvisionaL";
 
         state.allowlist.push(AllowlistEntry {
             did: peer_did.to_string(),
@@ -5659,7 +5867,7 @@ mod tests {
     #[tokio::test]
     async fn promote_already_trusted_peer_returns_already_trusted() {
         let mut state = test_state();
-        let peer_did = "did:key:zAlreadyTrustedPeer";
+        let peer_did = "did:key:zALreadyTrustedPeer";
 
         state.allowlist.push(AllowlistEntry {
             did: peer_did.to_string(),
@@ -5713,7 +5921,7 @@ mod tests {
     #[tokio::test]
     async fn demote_provisional_peer_removes_from_allowlist() {
         let mut state = test_state();
-        let peer_did = "did:key:zDemoteProvisionalPeer";
+        let peer_did = "did:key:zDemoteProvisionaLPeer";
 
         state.allowlist.push(AllowlistEntry {
             did: peer_did.to_string(),
@@ -5790,7 +5998,7 @@ mod tests {
     #[tokio::test]
     async fn reject_adds_to_blocklist() {
         let mut state = test_state();
-        let peer_did = "did:key:zRejectBlocklistTest";
+        let peer_did = "did:key:zRejectBLockListTest";
 
         state.peers.push(PeerEntry::new(
             peer_did.to_string(),
@@ -5817,7 +6025,7 @@ mod tests {
     #[tokio::test]
     async fn reject_removes_from_allowlist() {
         let mut state = test_state();
-        let peer_did = "did:key:zRejectRemoveAllowlist";
+        let peer_did = "did:key:zRejectRemoveALLowList";
 
         state.allowlist.push(AllowlistEntry {
             did: peer_did.to_string(),
@@ -5845,7 +6053,7 @@ mod tests {
     #[tokio::test]
     async fn reject_already_blocked_is_idempotent() {
         let mut state = test_state();
-        let peer_did = "did:key:zAlreadyBlockedPeer";
+        let peer_did = "did:key:zALreadyBLockedPeer";
 
         state.blocklist.push(BlocklistEntry {
             did: peer_did.to_string(),
@@ -5872,7 +6080,7 @@ mod tests {
     #[tokio::test]
     async fn proceed_on_blocked_peer_returns_error() {
         let mut state = test_state();
-        let peer_did = "did:key:zProceedBlockedPeer";
+        let peer_did = "did:key:zProceedBLockedPeer";
 
         state.blocklist.push(BlocklistEntry {
             did: peer_did.to_string(),
@@ -5895,8 +6103,8 @@ mod tests {
     #[tokio::test]
     async fn receive_filters_blocked_did_messages() {
         let mut state = test_state();
-        let blocked_did = "did:key:zBlockedReceiveFilter";
-        let normal_did = "did:key:zNormalReceivePeer";
+        let blocked_did = "did:key:zBLockedReceiveFiLter";
+        let normal_did = "did:key:zNormaLReceivePeer";
 
         state.blocklist.push(BlocklistEntry {
             did: blocked_did.to_string(),
@@ -5935,7 +6143,7 @@ mod tests {
     #[tokio::test]
     async fn reject_clears_all_peer_state() {
         let mut state = test_state();
-        let peer_did = "did:key:zRejectClearsState";
+        let peer_did = "did:key:zRejectCLearsState";
 
         state.peers.push(PeerEntry::new(
             peer_did.to_string(),
@@ -5979,7 +6187,7 @@ mod tests {
     #[tokio::test]
     async fn reject_unknown_did_succeeds_defensively() {
         let mut state = test_state();
-        let unknown_did = "did:key:zNeverSeenBeforeBlockIt";
+        let unknown_did = "did:key:zNeverSeenBeforeBLockit";
 
         // Reject a DID we've never communicated with — defensive blocking
         let result = handle_tool_call(

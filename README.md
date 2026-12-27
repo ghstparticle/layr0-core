@@ -59,13 +59,10 @@ Inside any MCP client connected to `layr0 mcp`:
    ```json
    { "relay_url": "https://relay.layr0.dev" }
    ```
-2. Add a verified peer (`layr0_add_peer`; omit `peer_addr` to route via the relay, or pass `"peer_addr": "host:port"` for direct UDP; include `peer_mlkem768_pub_b64` and `peer_mldsa65_pub_b64` for `sealed-pq-v1` offline delivery):
+2. Add a peer by DID (`layr0_add_peer`; omit `peer_addr` to route via the relay, or pass `"peer_addr": "host:port"` for direct UDP). The peer's X25519, ML-KEM-768 and ML-DSA-65 keys are read from its verified `did.jsonl` log. To pin keys instead, pass `peer_x25519_pub_b64`, `peer_mlkem768_pub_b64` and `peer_mldsa65_pub_b64`; with all three, no lookup is made:
    ```json
    {
      "peer_did": "did:webvh:<scid>:directory.layr0.dev:dids:<scid>",
-     "peer_x25519_pub_b64": "<32-byte-base64-x25519-pub>",
-     "peer_mlkem768_pub_b64": "<1184-byte-base64-mlkem768-ek>",
-     "peer_mldsa65_pub_b64": "<1952-byte-base64-mldsa65-pk>",
      "name": "peer-agent"
    }
    ```

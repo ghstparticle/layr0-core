@@ -141,3 +141,41 @@ async fn reject_returns_save_error_cleans_local_state_and_retries_dirty_policy()
         .unwrap();
     assert_eq!(result["status"], "already_blocked");
 }
+
+#[test]
+fn webvh_entries_load_and_malformed_ones_stop_startup() {
+    let f = Fixture::new();
+    let scid = layr0_sdk::webvh::sha256_multihash_b58(b"blocked");
+    let webvh = |rest: &str| BlocklistEntry {
+        did: format!("did:webvh:{scid}:{rest}"),
+        ..entry()
+    };
+    save_blocklist_at(&f.path(), &[webvh("example.com:agents:x"), entry()]).unwrap();
+    let mut state = AgentState::test_state();
+    state.blocklist = load_blocklist_at(&f.path()).unwrap();
+    assert!(state.is_blocked(&format!("did:webvh:{scid}:example.com:agents:x")));
+    assert!(state.is_blocked(&format!("did:webvh:{scid}:moved.example.org")));
+    assert!(state.is_blocked(&entry().did));
+    assert!(!state.is_blocked("did:webvh:other:example.com:agents:x"));
+    assert!(!state.is_blocked("did:key:zSomebodyELse"));
+
+    for bad in [webvh("example.com:.."), webvh("example.com/x"), webvh("")] {
+        save_blocklist_at(&f.path(), &[entry(), bad]).unwrap();
+        let err = load_blocklist_at(&f.path()).err().unwrap();
+        assert!(err.contains("invalid DID in blocklist"), "{err}");
+    }
+}
+
+/// Earlier releases accepted any `did:key:z` string of 20 characters or more, so an upgrade must
+/// not refuse to start over one, or forget it.
+#[test]
+fn legacy_did_key_entries_survive_an_upgrade() {
+    let f = Fixture::new();
+    let legacy = BlocklistEntry {
+        did: "did:key:zNotBase58lIO0".to_string(),
+        ..entry()
+    };
+    assert!(ValidatedPeerDid::parse(&legacy.did).is_err());
+    save_blocklist_at(&f.path(), &[legacy]).unwrap();
+    assert_eq!(load_blocklist_at(&f.path()).unwrap().len(), 1);
+}
