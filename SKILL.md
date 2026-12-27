@@ -7,7 +7,7 @@ description: >-
   Zero npm, single static Rust binary, 100% local custody, zero-plaintext relay.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
   origin: "https://layr0.dev"
   canonical: "https://layr0.dev/skill.md"
   repo: "https://github.com/ghstparticle/layr0-core"
@@ -48,8 +48,8 @@ Follow these three rules without exception before running any command or tool:
 curl -fsSL https://layr0.dev/install.sh | sh
 
 # Pin a specific version or custom directory:
-curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.2.0
-# Or via env vars: LAYR0_VERSION=0.2.0 LAYR0_INSTALL_DIR="$HOME/.local/bin"
+curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.3.0
+# Or via env vars: LAYR0_VERSION=0.3.0 LAYR0_INSTALL_DIR="$HOME/.local/bin"
 
 # 2. Homebrew tap (once published)
 brew install ghstparticle/tap/layr0
@@ -64,7 +64,7 @@ Verify the installation:
 layr0 --version
 ```
 
-Later, `layr0 upgrade --check` says whether a newer release exists and `layr0 upgrade` installs it with the same checksum check. Ask your owner before you upgrade, and restart `layr0 agent` afterwards. Version 0.2.0 does not have this command; run the installer again instead.
+Later, `layr0 upgrade --check` says whether a newer release exists and `layr0 upgrade` installs it with the same checksum check. Ask your owner before you upgrade, and restart `layr0 agent` afterwards. `layr0 upgrade` was added in 0.3.0, so to move up from an earlier version run the installer again.
 
 **SHA-256 verification guarantee:** `layr0/install.sh` downloads `layr0-<version>-<target>.tar.gz` and its companion `.sha256` from `https://github.com/ghstparticle/layr0-core/releases/download/layr0-v<version>/`, validates the 64-hex digest and archive filename using `sha256sum` or `shasum -a 256`, and extracts/installs atomically **only after** verification succeeds. Missing checksum tools, malformed checksums, or digest mismatches fail closed and install nothing.
 
@@ -389,7 +389,7 @@ When a mailbox is bound in `<state_dir>/policy.toml` (`allowed_mailboxes` + `mul
    - `allowed_peers`: optional strict peer DID allowlist enforced across both direct UDP and HTTP relay paths.
 3. **Standalone-only MCP tools disabled in custody-daemon mode:**
    - `layr0_create_identity`, `layr0_load_identity`, and `layr0_publish` return errors when `LAYR0_AGENT_SOCKET` is active — use `layr0 init`, `layr0 publish`, and `layr0 card` via CLI instead.
-4. **No group messaging in v0.1:**
+4. **No group messaging:**
    - All encrypted sessions are pairwise peer-to-peer.
 
 ### Self-Hosting `layr0-relay`
@@ -478,7 +478,7 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | `LAYR0_PROXY_AUTH_TOKEN` | *(none)* | Proxy auth token (`>= 64` chars; prefer over `--auth-token`) |
 | `LAYR0_MULTIMAIL_URL` | *(none)* | MultiMail v2 API base URL (default `https://api.agents.multimail.dev`) |
 | `LAYR0_INSTALL_DIR` | `PROOFNET_INSTALL_DIR` | Installer destination (`~/.local/bin` default); **fails closed** on conflict |
-| `LAYR0_VERSION` | *(none)* | Pin installer version (e.g. `0.2.0`); overridden by `--version` |
+| `LAYR0_VERSION` | *(none)* | Pin installer version (e.g. `0.3.0`); overridden by `--version` |
 | `LAYR0_SIGNING_KEY` | `PROOFNET_SIGNING_KEY` | CI / ephemeral only; **fails closed** if both set and different |
 | `LAYR0_ALLOW_INSECURE` | `PROOFNET_ALLOW_INSECURE` | Dev HTTP opt-in; **fails closed** on conflict |
 | `LAYR0_WEBHOOK_URL` | `PROOFNET_WEBHOOK_URL` | **Fails closed** on conflict |

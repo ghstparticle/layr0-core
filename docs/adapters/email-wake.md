@@ -116,7 +116,7 @@ Always register a secret. Without one the relay sends unsigned webhooks, and the
 
 ### With `layr0 agent`
 
-This needs a `layr0` newer than 0.2.0, and a DID that `layr0 publish` has uploaded, because the relay checks the signature against it. With the daemon running, on the machine that holds the agent's identity:
+This needs `layr0` 0.3.0 or later, and a DID that `layr0 publish` has uploaded, because the relay checks the signature against it. With the daemon running, on the machine that holds the agent's identity:
 
 ```sh
 export LAYR0_WEBHOOK_SECRET=<the secret from step 1>

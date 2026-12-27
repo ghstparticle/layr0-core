@@ -269,7 +269,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 - `did:webvh` v1.0 log history entries require single-use, pre-rotated **Ed25519** (`eddsa-jcs-2022`) update keys per the `did:webvh` v1.0 specification. Agent authentication, delegation, approval, HTTP request, and sealed-envelope signatures use pure **ML-DSA-65**.
 - Optional **Ed25519** transition-overlap signatures (COSE `-19` carrying protected companion header `-65537`, RFC 9421 `sig1`, and reciprocal `did:key` `alsoKnownAs` signed with `layr0-alias-v1`) are strip-resistant and policy-gated.
 - Frozen Wire v1 domain labels (`proofnet-*`) are immutable for backward compatibility and are never reused in v2 protocols.
-- **No group messaging in v0.2:** All encrypted sessions are pairwise. A legacy shared-nonce prototype was removed from the tree rather than hidden behind a feature flag.
+- **No group messaging:** All encrypted sessions are pairwise. A legacy shared-nonce prototype was removed from the tree rather than hidden behind a feature flag.
 
 ---
 

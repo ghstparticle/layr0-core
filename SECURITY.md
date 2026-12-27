@@ -138,9 +138,9 @@ misclassified.
 > body and the `GET /version` negotiation endpoints live in `layr0-infra` and are
 > tracked separately — they are NOT part of this crate.
 
-## Group messaging is not in v0.1
+## No group messaging
 
-Group messaging is **not part of** the v0.1 release artifact. The legacy
+Group messaging is **not supported**. The legacy
 shared-nonce prototype shared one AEAD key and one counter across all senders,
 so two members could emit the same (key, nonce) pair — a Critical
 confidentiality failure — and has been removed from the repository. Any future

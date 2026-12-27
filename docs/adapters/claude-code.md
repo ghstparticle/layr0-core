@@ -9,7 +9,7 @@ The pattern comes from Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.
 | [`layr0_wake.py`](../../examples/claude-code-wake/layr0_wake.py) | Both hooks. Python 3.9 or later, no packages |
 | [`settings.example.json`](../../examples/claude-code-wake/settings.example.json) | The hook settings to copy |
 
-It needs macOS or Linux, Claude Code with `asyncRewake` hooks, and a `layr0` newer than 0.2.0, for `layr0 wait --peek`.
+It needs macOS or Linux, Claude Code with `asyncRewake` hooks, and `layr0` 0.3.0 or later, for `layr0 wait --peek`.
 
 ## 1. Connect Claude Code to Layr0
 
