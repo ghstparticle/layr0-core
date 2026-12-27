@@ -1,0 +1,65 @@
+name: Weekly fuzz
+
+# A longer run than the 60 s pull request gate, over every target. That includes the
+# d_ucan and d_envelope_cbor canaries, which stress/fuzz/gate-targets.txt keeps out
+# of the gate.
+on:
+  schedule:
+    - cron: '0 9 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-weekly
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz all targets (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust nightly
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Cache cargo + fuzz build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            ~/.cargo/bin/cargo-fuzz
+            stress/fuzz/target/
+          key: ${{ runner.os }}-fuzz-${{ hashFiles('stress/fuzz/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
+      - name: Install cargo-fuzz (skip if cached)
+        run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
+      - name: Fuzz every target
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+          FUZZ_SECS: "300"
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: |
+          fails=0 ran=0
+          targets="$(cargo fuzz list --fuzz-dir stress/fuzz | awk -v s="$SHARD" -v n="$SHARDS" 'NR % n == s % n')"
+          while read -r t; do
+            [ -n "$t" ] || continue
+            ran=$((ran + 1))
+            echo "::group::fuzz $t (${FUZZ_SECS}s)"
+            if cargo fuzz run --fuzz-dir stress/fuzz "$t" -- -max_total_time="$FUZZ_SECS"; then
+              echo "ok $t"
+            else
+              echo "::error::fuzz target $t crashed or failed to build"; fails=$((fails + 1))
+            fi
+            echo "::endgroup::"
+          done <<< "$targets"
+          [ "$ran" -gt 0 ] || { echo "::error::shard $SHARD has no fuzz targets"; exit 1; }
+          [ "$fails" -eq 0 ] || { echo "$fails fuzz target(s) failed"; exit 1; }

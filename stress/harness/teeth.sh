@@ -2,7 +2,7 @@
 # teeth.sh — prove the fuzz gate retains TEETH under the conditions it ships in
 # (ORCHESTRATOR-OWNED). A green fuzz run only means "found nothing"; it does NOT
 # prove the gate *could* find something. This instrument injects a representative
-# bug into layr0-core src for each target, runs that target at the EXACT CI
+# bug into the layr0-core, sdk or layr0 source for each target, runs that target at the EXACT CI
 # budget ($TEETH_SECS, default 60) seeded from ONLY the git-committed corpus (a
 # cold CI checkout — NOT the fat local corpus), and asserts the outcome matches
 # the row's declared EXPECT. Teeth proven where they ship — the lesson the
@@ -27,7 +27,7 @@ export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=nightly
 SECS="${TEETH_SECS:-60}"
 ONLY="${1:-}"
 TMP="$(mktemp -d)"
-cleanup() { git checkout -- src/ 2>/dev/null || true; rm -rf "$TMP"; }
+cleanup() { git checkout -- src/ sdk/src/ layr0/src/ 2>/dev/null || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 # target | src-file | injected-bug (sed) | EXPECT | catch-signal-regex
@@ -52,6 +52,18 @@ r_signed_ucan|src/auth/ucan.rs|s/let payload_end = data.len() - SIGNATURE_LEN;/i
 r_envelope_cbor|src/message/envelope.rs|s/ciborium::from_reader(data)/{ if data.len() >= 9 { panic!() }; ciborium::from_reader(data) }/|CATCH|panicked|deadly signal
 r_process_inbound|src/session_manager.rs|s/let ptype = PacketType::try_from(raw\[0\])?;/let ptype = PacketType::try_from(raw[0])?; if raw[0] == 0x02 { panic!() }/|CATCH|panicked|deadly signal
 r_inbound_sealed|src/session_manager.rs|s/let ptype = PacketType::try_from(raw\[0\])?;/let ptype = PacketType::try_from(raw[0])?; if raw[0] == 0x06 { panic!() }/|CATCH|panicked|deadly signal
+r_wire_init_pq|src/protocol/wire.rs|s/if buf.len() != expected_len {/if buf.len() < 2 {/|CATCH|panicked|deadly signal
+r_wire_resp_pq|src/protocol/wire.rs|s/if buf.len() != HANDSHAKE_RESP_PQ_SIZE {/if buf.len() < 1 {/|CATCH|panicked|deadly signal
+d_wire_init_pq|src/protocol/wire.rs|s/let offered_versions = u16::from_be_bytes/let offered_versions = u16::from_le_bytes/|CATCH|DIFFERENTIAL|panicked
+d_wire_resp_pq|src/protocol/wire.rs|s/let selected_version = u16::from_be_bytes/let selected_version = u16::from_le_bytes/|CATCH|DIFFERENTIAL|panicked
+r_sealed_envelope|src/crypto/sealed.rs|s/^        env.validate_structure()?;$/        env.validate_structure()?; let env = Self { iat: env.iat ^ 1, ..env };/|CATCH|DIFFERENTIAL|panicked
+r_httpsig_input|sdk/src/httpsig.rs|s/raw_params: Some(rest.to_string()),/raw_params: Some(inner_comps.to_string()),/|CATCH|DIFFERENTIAL|panicked
+r_httpsig_signature|sdk/src/httpsig.rs|s/reject_crlf(header_value, "Signature")?;//|CATCH|DIFFERENTIAL|panicked
+r_webvh_log|sdk/src/webvh/resolve.rs|s/if ts <= prev.version_time_unix {/if false {/|CATCH|DIFFERENTIAL|panicked
+d_strict_json|sdk/src/jcs.rs|s/if map.contains_key(&key) {/if false {/|CATCH|DIFFERENTIAL|panicked
+r_cose|sdk/src/cose.rs|s/if protected_labels.contains(&label) {/if false {/|CATCH|DIFFERENTIAL|panicked
+r_eml|layr0/src/verify.rs|s/^        b <= 0x20$/        b < 0x20/|CATCH|DIFFERENTIAL|panicked
+r_authorized_message|layr0/src/agent/owner_auth.rs|s/!ALLOWED_AUTHORIZED_ENVELOPE_KEYS.contains(&k.as_str())/false/|CATCH|DIFFERENTIAL|panicked
 d_ucan|src/auth/ucan.rs|s/Ok(buf)/{ buf.push(0x99); Ok(buf) }/|MISS|DIFFERENTIAL|panicked
 d_envelope_cbor|src/message/envelope.rs|s/Ok(buf)/{ buf.push(0x99); Ok(buf) }/|MISS|DIFFERENTIAL|panicked
 EOF

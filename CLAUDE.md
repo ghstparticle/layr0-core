@@ -1,21 +1,31 @@
 # layr0-core
 
-Cryptographic identity and messaging primitives for agent-to-agent (A2A) communication.
-A library, not a VPN — no daemon, no TUN, no root. Every agent is an Ed25519 identity
-(`did:key`); messages are end-to-end encrypted with ChaCha20-Poly1305; authorization is carried
-by UCAN capability tokens.
+Post-quantum identity, key custody and encrypted messaging for autonomous agents.
+The main product path is the `layr0` binary. Its `layr0 agent` daemon holds the private keys, and
+the CLI and `layr0 mcp` reach it over a local socket. By default an agent is a `did:webvh` identity
+that signs with ML-DSA-65. Sessions use a hybrid X25519 + ML-KEM-768 handshake (Wire v2) and
+ChaCha20-Poly1305. Owner authority is carried by `layr0-delegation-v1` and `layr0-approval-v1`
+records. `did:webvh` log entries are signed with Ed25519 update keys, as that method requires.
+
+Wire v1 (Ed25519 `did:key`, X25519 sessions, UCAN tokens) is still supported. The
+`reference-agent` and the standalone `layr0-mcp` server use it.
 
 > **Naming.** The root Rust crate is `layr0-core`, the SDK crate is `layr0-sdk`, the CLI/daemon
 > crate is `layr0`, the MCP server crate is `layr0-mcp`, and the Python package is `layr0`.
 
 ## Workspace
 
+Seven members, listed in `Cargo.toml`:
+
 | Path | Crate | What it is |
 |------|-------|-----------|
-| `.` (root) | `layr0-core` | Crypto engine: AEAD, KDF, sessions, replay protection, Ed25519 identity, `did:key`, UCAN authorization, CBOR messaging, fragment assembly. |
-| `sdk/` | `layr0-sdk` | Standalone agent + relay/directory clients (see below). |
-| `python/` | `layr0` | PyO3 bindings, built with maturin; published to PyPI as `layr0`. |
-| `reference-agent/` | `reference-agent` | The canonical end-to-end A2A agent (binary + lib). |
+| `.` (root) | `layr0-core` | Crypto engine: ML-DSA-65, ML-KEM-768, X25519, AEAD, KDF, Wire v1/v2 packets and sessions, `sealed-pq-v1`, replay protection, UCAN, CBOR messaging, fragment assembly. No async runtime, HTTP or SQLite. |
+| `sdk/` | `layr0-sdk` | Protocol and verification SDK: `did:webvh`, COSE, RFC 9421 signatures, JCS, delegation and approval records, `X-MM-Proof` v4, relay and directory clients (see below). |
+| `layr0/` | `layr0` | The product binary: custody daemon (`agent`), CLI, `mcp`, and the RFC 9421 `proxy`. |
+| `mcp/` | `layr0-mcp` | MCP server library and standalone binary, 22 tools. `layr0 mcp` uses it. |
+| `relay/` | `layr0-relay` | Self-hostable HTTP v2 relay (axum, SQLite) and its client. |
+| `python/` | `layr0-py` | PyO3 bindings, built with maturin; published to PyPI as `layr0`. |
+| `reference-agent/` | `reference-agent` | End-to-end A2A test agent (binary + lib). Unpublished. |
 
 ## `src/` modules (`layr0-core`)
 
@@ -44,8 +54,9 @@ by UCAN capability tokens.
 ## reference-agent
 
 The canonical A2A agent — one binary, one flow — used three ways: (1) the quickstart rendered on
-the layr0 site, (2) the live CI end-to-end integration test (nightly or explicit manual dispatch), and (3) the
-time-to-first-message baseline. Flow: `register → discover → session → send → recv`, seven exit codes.
+the layr0 site, (2) the live end-to-end integration test (`reference-agent-e2e.yml`; the workflow is
+currently disabled, so nothing runs it on a schedule), and (3) the time-to-first-message baseline.
+Flow: `register → discover → session → send → recv`, seven exit codes.
 
 ```bash
 cargo run --bin reference-agent -- \
@@ -72,7 +83,7 @@ See [SECURITY.md](SECURITY.md) for the threat model and disclosure policy.
 
 ```bash
 cargo build --workspace
-cargo test --workspace          # core + SDK + reference-agent tests (unit + integration)
+cargo test --workspace          # every crate's tests (unit + integration)
 cargo bench --bench hotpath     # crypto hot-path microbenchmarks
 cd python && maturin develop    # build + install the `layr0` Python bindings locally
 ```

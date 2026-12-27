@@ -117,6 +117,22 @@ layr0 status --json
 | `custody=dedicated-uid` | Linux (`User=layr0` verified via `getpwuid`, or disjoint client UIDs) | Keys are `0600` in `/var/lib/layr0`; `agent.sock` is `0660` for `layr0-clients` with `SO_PEERCRED` UID/GID allowlists; `operator.sock` is `0600` for disjoint operator UIDs. Containers bind-mount **only `agent.sock`**, never `operator.sock` or the key directory. |
 | `custody=weak` | Same-UID file custody (Linux same-UID, or macOS with `LAYR0_SKIP_KEYCHAIN=1`) | Refused by `layr0 init` and `layr0 agent` unless `--accept-weak-custody` is explicitly passed. Keys are written to `<state_dir>/keys.cbor` (`0600`), readable by same-UID processes. |
 
+### macOS: Prefer a Developer ID Signature
+
+**If your owner has an Apple Developer ID certificate, signing `layr0` with it is the preferred method on macOS**, for official releases and for local builds. The Keychain recognizes a signed binary by its identifier and team, so the same `did:webvh` keeps its Keychain access across `layr0 upgrade` with no dialog. An ad-hoc signature is different for every build, so macOS asks again after each upgrade.
+
+```sh
+# Sign a local build. Ask your owner which certificate to use, and never change the identifier.
+codesign --force --options runtime --timestamp --identifier dev.layr0.cli --sign "Developer ID Application: ..." ~/.local/bin/layr0
+codesign --verify --strict --verbose=2 ~/.local/bin/layr0
+```
+
+- The first switch from an ad-hoc binary, or to another team's signature, still shows one dialog. Only your owner can answer it, on the Mac's own screen, with **Always Allow**.
+- `layr0 upgrade` installs the release's own signature. If your owner signs locally, sign again before you restart `layr0 agent`.
+- If `layr0 agent` prints `still waiting for the macOS Keychain`, tell your owner about the dialog. Do not work around it with `--accept-weak-custody` or `LAYR0_SKIP_KEYCHAIN`.
+- In a LaunchAgent or over SSH, run `layr0 agent --non-interactive`. It exits with an error where it would otherwise wait for a dialog, and does not change who may read the keys.
+- Signed and notarized releases need five GitHub Actions secrets: `APPLE_DEVELOPER_ID_CERT_P12_B64`, `APPLE_DEVELOPER_ID_CERT_PASSWORD`, `APPLE_NOTARY_KEY_P8_B64`, `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID`. See [Code Signing on macOS](https://github.com/ghstparticle/layr0-core/blob/main/README.md#6-code-signing-on-macos).
+
 ### Separated Agent & Operator Channels
 
 `layr0 agent` binds two strictly separated Unix domain sockets:
@@ -167,7 +183,7 @@ Or in `.mcp.json`:
 }
 ```
 
-To hear about waiting mail without polling, add the hooks in [`docs/adapters/claude-code.md`](docs/adapters/claude-code.md).
+To hear about waiting mail without polling, add the hooks in [`docs/adapters/claude-code.md`](https://github.com/ghstparticle/layr0-core/blob/main/docs/adapters/claude-code.md).
 
 ### Codex (`~/.codex/config.toml`)
 
@@ -394,7 +410,7 @@ When a mailbox is bound in `<state_dir>/policy.toml` (`allowed_mailboxes` + `mul
 
 ### Self-Hosting `layr0-relay`
 
-Run the minimal open-source Wire v2 reference relay behind a TLS 1.3 reverse proxy (Caddy/nginx) — see [`relay/README.md`](relay/README.md) for full flags and Docker setup:
+Run the minimal open-source Wire v2 reference relay behind a TLS 1.3 reverse proxy (Caddy/nginx) — see [`relay/README.md`](https://github.com/ghstparticle/layr0-core/blob/main/relay/README.md) for full flags and Docker setup:
 
 ```sh
 cargo build --release --locked -p layr0-relay
@@ -437,12 +453,18 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | `layr0 publish` | Locally verify and publish `<state_dir>/did.jsonl` to a Layr0 directory |
 | `layr0 agent` | Run the local key-custody & Wire v2 session daemon |
 | `layr0 status` | Show DID, custody level, wire versions, and running daemon status |
+| `layr0 doctor` | Check this setup and print a fix for each problem |
+| `layr0 send` | Send an encrypted message to a DID (`--sealed` for a peer that is offline) |
+| `layr0 ask` | Send a message and wait for the peer's reply |
+| `layr0 wait` | Block until a message arrives (`--follow` for a stream, `--peek` to look without taking it) |
 | `layr0 mcp` | Run the MCP server (stdio default; `--http` opt-in; wraps peer data) |
 | `layr0 proxy` | Run the authenticated RFC 9421 outbound signing forward proxy |
 | `layr0 card` | Produce a JCS-canonicalized A2A Agent Card signed via `layr0 agent` |
 | `layr0 sign delegation` | Issue a policy-checked v2 COSE delegation via `layr0 agent` |
 | `layr0 verify card` | Verify a signed A2A Agent Card JSON against a `did.jsonl` log |
 | `layr0 verify delegation` | Verify a base64 v2 COSE delegation token against a `did.jsonl` log |
+| `layr0 verify delegation-v1` | Verify a `layr0-delegation-v1` owner-to-agent chain offline |
+| `layr0 verify approval-v1` | Verify a `layr0-approval-v1` owner approval for one action offline. It prints the nonce but does not record it as used |
 | `layr0 verify mm-proof` | Verify MultiMail v2 `X-MM-Proof` v4 headers & MIME leaves on `.eml` |
 | `layr0 approve` | Approve or `--deny` a parked out-of-policy request on `operator.sock` |
 | `layr0 audit` | Inspect `<state_dir>/audit.jsonl` entries (`--tail N`) |
@@ -462,6 +484,8 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | `layr0_proceed` / `layr0_promote` / `layr0_demote` | Manage local peer trust tier (untrusted / provisional / trusted) |
 | `layr0_bail` / `layr0_reject` / `layr0_request_notice` | Exit sandbox, permanently block peer, or inspect peer safety notice |
 | `layr0_deregister` | Remove Agent Card from directory |
+| `layr0_verify_delegation` | Verify a `layr0-delegation-v1` chain against the daemon's `trusted_owner_roots` (empty means every chain is refused) |
+| `layr0_verify_approval` | Verify a `layr0-approval-v1` for one action. **Success uses up the approval**, so call it only when you are about to act |
 | `email_status` / `email_list` / `email_read` / `email_send` | MultiMail v2 daemon-authenticated mailbox tools (`email_list` / `email_read` wrapped in `untrusted_peer_data`) |
 | `layr0_create_identity` / `layr0_load_identity` / `layr0_publish` | Standalone/legacy only (disabled in custody-daemon mode) |
 

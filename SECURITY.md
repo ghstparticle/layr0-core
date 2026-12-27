@@ -46,7 +46,7 @@ Use in production at your own risk. We welcome external review and will credit r
 | Authorization | UCAN tokens with Ed25519 delegation chains | `src/auth/` |
 | Secret zeroization | `zeroize` derive on all key material | Throughout |
 | Constant-time comparison | `subtle::ConstantTimeEq` for all secret-dependent branches | Throughout |
-| No `unsafe` code | Zero `unsafe` blocks in the entire codebase | Verified |
+| No `unsafe` code | Zero `unsafe` blocks in `layr0-core`, `layr0-sdk`, and `layr0-relay`. The `layr0` and `layr0-mcp` crates use it for operating system calls | `src/`, `sdk/src/`, `relay/src/` |
 
 ## Transport Status
 

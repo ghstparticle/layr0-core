@@ -1,0 +1,32 @@
+From: "Alice, Agent" <alice@agents.multimail.dev>
+To: bob@partner.example, carol@partner.example
+Cc: audit@partner.example, sec@partner.example
+Subject: =?UTF-8?B?UXVhcnRlcmx5IHNlY3VyaXR5IHJlcG9ydA==?=
+ =?UTF-8?Q?_(=C2=A74)?=
+X-MM-Msg-Id: 01JFWX9K2M4N6P8Q0R2S4T6V8W@agents.multimail.dev
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+preamble
+--outer
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Hello =C3=A9 soft=
+ break  
+--inner
+Content-Type: text/html
+Content-Transfer-Encoding: base64
+
+PHA+aGk8L3A+DQo=
+--inner--
+--outer
+Content-Type: application/octet-stream; name="a.bin"
+Content-Transfer-Encoding: base64
+
+Ynl0ZXM=
+--outer--
+epilogue

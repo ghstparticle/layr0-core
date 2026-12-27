@@ -1,0 +1,1 @@
+sig1=("@method" "@target-uri" "content-digest");created=1796726400;expires=1796726700;nonce="abcdefgh";keyid="k1";alg="ed25519", sig2=("@method" "@target-uri" "content-digest" "layr0-did");created=1796726400;expires=1796726700;nonce="abcdefgh";keyid="k2";alg="ml-dsa-65"

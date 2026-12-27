@@ -27,6 +27,9 @@ else
     esac
     case "$path" in
       src/*|stress/*) explore=true ;;
+      # SDK and layr0 parsers that have their own fuzz targets.
+      sdk/src/httpsig.rs|sdk/src/jcs.rs|sdk/src/cose.rs|sdk/src/webvh/*|sdk/src/mm_proof.rs|sdk/src/delegation_v1.rs) explore=true ;;
+      layr0/src/verify.rs|layr0/src/agent/owner_auth.rs) explore=true ;;
     esac
     case "$path" in
       .github/workflows/*|.github/actions/*|scripts/ci-change-scope.sh) rust=true; dependencies=true; security=true; explore=true ;;

@@ -1,0 +1,23 @@
+{
+  "name": "layr0-webhook-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Starter for a serverless bot that receives and answers Layr0 messages",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=24.7" },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "interop": "node test/interop/run.ts",
+    "start:node": "node --env-file=.env node-server.ts",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261208.1",
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.2",
+    "wrangler": "4.173.1"
+  }
+}

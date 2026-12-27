@@ -4,6 +4,15 @@ name: Release layr0 Binary
 # binary (with the Secure Enclave Swift shim statically linked) plus SHA-256
 # checksums consumed by `layr0/install.sh` (plain HTTPS, zero npm, zero `gh`).
 # A `workflow_dispatch` run validates version and builds artifacts as a dry run.
+#
+# The macOS binary is signed with a Developer ID certificate and notarized when
+# these five repository secrets are set. With none of them it is ad-hoc signed
+# and the run warns; with only some of them the run fails.
+#   APPLE_DEVELOPER_ID_CERT_P12_B64   base64 of the "Developer ID Application" .p12
+#   APPLE_DEVELOPER_ID_CERT_PASSWORD  password of that .p12
+#   APPLE_NOTARY_KEY_P8_B64           base64 of the App Store Connect API key .p8
+#   APPLE_NOTARY_KEY_ID               key ID of that API key
+#   APPLE_NOTARY_ISSUER_ID            issuer ID of that API key
 
 on:
   push:
@@ -155,9 +164,7 @@ jobs:
           set -euo pipefail
           cargo build -p layr0 --release --locked --target aarch64-apple-darwin
           cargo build -p layr0 --release --locked --target x86_64-apple-darwin
-      - name: Create universal binary with lipo and checksum
-        env:
-          VERSION: ${{ needs.validate-release.outputs.version }}
+      - name: Create universal binary with lipo
         run: |
           set -euo pipefail
           mkdir -p dist/universal
@@ -166,6 +173,114 @@ jobs:
             target/x86_64-apple-darwin/release/layr0 \
             -output dist/universal/layr0
           chmod 0755 dist/universal/layr0
+      # The signing identifier must never change: together with the team it is
+      # what the macOS Keychain remembers when a user approves the binary.
+      - name: Sign and notarize macOS binary
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_B64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          cd dist/universal
+
+          present=0
+          missing=""
+          for name in APPLE_DEVELOPER_ID_CERT_P12_B64 APPLE_DEVELOPER_ID_CERT_PASSWORD \
+            APPLE_NOTARY_KEY_P8_B64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+            if [ -n "${!name:-}" ]; then
+              present=$((present + 1))
+            else
+              missing="$missing $name"
+            fi
+          done
+          if [ "$present" -eq 0 ]; then
+            codesign --force --identifier dev.layr0.cli --sign - layr0
+            codesign --verify --deep --strict --verbose=2 layr0
+            echo "::warning title=macOS binary has no Developer ID signature::ad-hoc signed; macOS Keychain ACL prompts may occur across upgrades"
+            exit 0
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Apple signing secrets are only partly configured; missing:${missing}"
+            exit 1
+          fi
+
+          umask 077
+          work="$RUNNER_TEMP/layr0-signing"
+          keychain="$work/signing.keychain-db"
+          mkdir "$work"
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12_B64" | base64 --decode > "$work/cert.p12"
+          printf '%s' "$APPLE_NOTARY_KEY_P8_B64" | base64 --decode > "$work/notary.p8"
+
+          keychain_password="$(openssl rand -hex 32)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$work/cert.p12" -k "$keychain" -f pkcs12 \
+            -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$work/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          # codesign only searches listed keychains. Deleting this one unlists it.
+          listed=("$keychain")
+          while IFS= read -r existing; do
+            listed+=("$existing")
+          done < <(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//')
+          security list-keychains -d user -s "${listed[@]}"
+
+          # Selected by fingerprint, so the certificate holder's name stays out of the log.
+          APPLE_SIGNING_IDENTITY="$(security find-identity -v -p codesigning "$keychain" |
+            awk '/"Developer ID Application: / { print $2 }')"
+          if ! [[ "$APPLE_SIGNING_IDENTITY" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::the .p12 must hold exactly one valid Developer ID Application identity"
+            exit 1
+          fi
+
+          codesign --force --options runtime --timestamp --identifier dev.layr0.cli --sign "$APPLE_SIGNING_IDENTITY" layr0
+          codesign --verify --deep --strict --verbose=2 layr0
+          # 1.2.840.113635.100.6.1.13 marks a Developer ID Application certificate.
+          codesign --verify --strict \
+            -R='identifier "dev.layr0.cli" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]' layr0
+
+          ditto -c -k layr0 "$work/layr0.zip"
+          notary_auth=(--key "$work/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
+          # The verdict is read from the answer: a rejected upload can still exit 0.
+          xcrun notarytool submit "$work/layr0.zip" --wait --timeout 30m \
+            --output-format json "${notary_auth[@]}" > "$work/notary.json" || true
+          status="$(jq -r '.status // empty' "$work/notary.json" || true)"
+          if [ "$status" != "Accepted" ]; then
+            echo "::error::notarization did not succeed (status: ${status:-none})"
+            submission="$(jq -r '.id // empty' "$work/notary.json" || true)"
+            [ -z "$submission" ] || xcrun notarytool log "$submission" "${notary_auth[@]}" || true
+            exit 1
+          fi
+
+          # A bare binary cannot carry a stapled ticket, so this asks Apple's servers,
+          # which can lag a little behind the verdict.
+          notarized=false
+          for attempt in 1 2 3 4 5; do
+            if codesign --verify --strict --check-notarization -R='notarized' layr0; then
+              notarized=true
+              break
+            fi
+            sleep $((attempt * 10))
+          done
+          "$notarized" || { echo "::error::Apple's notarization ticket was not found"; exit 1; }
+          # Informational, since Gatekeeper can be off on a runner. The type is `install`
+          # because `execute` rejects anything that is not an app bundle.
+          spctl --assess --type install --verbose layr0 || echo "::warning::spctl did not accept the notarized binary"
+      - name: Destroy signing keychain and keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/layr0-signing/signing.keychain-db" 2> /dev/null || true
+          rm -rf "$RUNNER_TEMP/layr0-signing"
+      - name: Archive and checksum
+        env:
+          VERSION: ${{ needs.validate-release.outputs.version }}
+        run: |
+          set -euo pipefail
           cp LICENSE-MIT LICENSE-APACHE NOTICE dist/universal/
           archive="layr0-${VERSION}-universal-apple-darwin.tar.gz"
           tar -C dist/universal -czf "dist/${archive}" layr0 LICENSE-MIT LICENSE-APACHE NOTICE

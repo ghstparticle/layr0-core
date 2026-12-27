@@ -146,13 +146,13 @@ export function webhookDispatcher({ url, token, from }) {
 }
 
 /** Sends through Layr9: `email_send` on a `layr0 mcp` whose daemon has a bound mailbox. */
-export function layr9Dispatcher({ bin = "layr0", socket }) {
+export function layr9Dispatcher({ bin = "layr0", socket, timeoutMs = DISPATCH_TIMEOUT_MS }) {
   if (!socket) throw new Error("LAYR0_AGENT_SOCKET is required to send through Layr9");
   return (to) =>
     new Promise((resolve, reject) => {
       const child = spawn(bin, ["mcp", "--socket", socket], {
         stdio: ["pipe", "pipe", "ignore"],
-        timeout: DISPATCH_TIMEOUT_MS,
+        timeout: timeoutMs,
       });
       let output = "";
       child.on("error", reject);

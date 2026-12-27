@@ -14,9 +14,11 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test + Clippy
-    timeout-minutes: 30
+  # Its own job so the conditional jobs below do not wait for the test suite. Those
+  # jobs also run when this one fails: a broken classifier must not skip a gate.
+  scope:
+    name: Classify changed paths
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       security: ${{ steps.scope.outputs.security }}
@@ -33,10 +35,21 @@ jobs:
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash scripts/ci-change-scope.sh
+
+  test:
+    name: Test + Clippy
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
       - name: Check CI scope classification
         run: python3 -m unittest discover -s scripts/tests -p 'test_ci_change_scope.py'
       - name: Check reserved-pair release gate policy
         run: python3 scripts/tests/test_release_acceptance_workflow.py
+      - name: Check macOS release signing policy
+        run: python3 scripts/tests/test_release_signing_workflow.py
+      - name: Check SKILL.md against the CLI, MCP tools and installer
+        run: python3 scripts/tests/test_skill_md_sync.py
       - name: No ignored normative MCP cases
         run: |
           if grep -rn '#\[ignore' mcp/tests mcp/src; then
@@ -56,6 +69,8 @@ jobs:
             ~/.cargo/git/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
       - name: Fetch locked dependencies for offline artifact checks
         run: cargo fetch --locked
       - run: cargo test --workspace
@@ -75,14 +90,13 @@ jobs:
       - run: python3 -m unittest discover -s examples/tincan-bridge
       - run: python3 -m unittest discover -s examples/hark-cron
       - run: python3 -m unittest discover -s examples/claude-code-wake
+      - run: python3 -m unittest discover -s examples/exec-wake
       - run: node --test examples/email-wake-bridge/wake-bridge.test.mjs
 
   # Cross-runtime ML-DSA-65 differential interop (U12 / R15):
   # Proves Rust <-> Cloudflare workerd (webcrypto_modern_algorithms) in both directions
   # for raw ML-DSA-65 (empty ctx passes, non-empty ctx fails), COSE_Sign1, and RFC 9421 sig2.
   cross-runtime-mldsa:
-    needs: test
-    if: ${{ !cancelled() }}
     name: Cross-runtime ML-DSA-65 (Rust <-> workerd)
     timeout-minutes: 15
     runs-on: ubuntu-latest
@@ -97,14 +111,17 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          # Own key: this job builds single packages, and the workspace cache does not fit them.
+          key: ${{ runner.os }}-xruntime-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-xruntime-
       - name: Run Rust <-> workerd bidirectional ML-DSA-65 harness
         run: bash tests/xruntime/run.sh
 
   # A Rust/MSRV promise matters when Rust code, manifests or CI checks change.
   msrv:
-    needs: test
-    if: ${{ !cancelled() && needs.test.outputs.rust == 'true' }}
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust == 'true') }}
     name: MSRV ${{ matrix.toolchain }} (${{ matrix.expectation }})
     runs-on: ubuntu-latest
     strategy:
@@ -134,7 +151,10 @@ jobs:
             ~/.cargo/registry/
             ~/.cargo/git/
             target/
-          key: ${{ runner.os }}-cargo-msrv-${{ matrix.toolchain }}-${{ hashFiles('**/Cargo.lock') }}
+          # Not "-cargo-": the test job's restore key would match this cache.
+          key: ${{ runner.os }}-msrv-${{ matrix.toolchain }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-msrv-${{ matrix.toolchain }}-
       - name: Check locked workspace at the MSRV boundary
         env:
           EXPECTATION: ${{ matrix.expectation }}
@@ -158,12 +178,18 @@ jobs:
 
   # Replay corpus on SDK/agent changes. Core/parser, dependency, harness or CI
   # changes keep pre-merge exploration; relevant main/manual runs do so too.
+  # Targets are dealt out to the shards in turn, so each one runs exactly once.
   fuzz-gate:
-    needs: test
-    if: ${{ !cancelled() && needs.test.outputs.security == 'true' }}
-    name: Fuzz regression gate
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.security == 'true') }}
+    name: Fuzz regression gate (${{ matrix.shard }}/4)
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     continue-on-error: false
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v5
       - name: Install Rust nightly
@@ -177,23 +203,29 @@ jobs:
             ~/.cargo/bin/cargo-fuzz
             stress/fuzz/target/
           key: ${{ runner.os }}-fuzz-${{ hashFiles('stress/fuzz/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-
       - name: Install cargo-fuzz (skip if cached)
         run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
       # Teeth proven where they ship: teeth.sh shows every gate target CATCHes a
       # representative injected bug at the full budget/corpus (GHST-657).
       # Core/parser/dependency/harness/CI PRs retain that budget; other agent PRs
       # replay corpus seeds. Main/manual runs explore. Vacuous CBOR diffs are excluded
-      # via gate-targets.txt (nightly canaries instead).
+      # via gate-targets.txt (weekly canaries in fuzz-weekly.yml instead).
       - name: Fuzz gate — committed corpus replay + bounded fuzz per target
         env:
           RUSTUP_TOOLCHAIN: nightly
           FUZZ_SECS: "60"
           CI_EVENT: ${{ github.event_name }}
-          FUZZ_EXPLORE: ${{ needs.test.outputs.explore }}
+          FUZZ_EXPLORE: ${{ needs.scope.result != 'success' || needs.scope.outputs.explore == 'true' }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
-          fails=0
+          fails=0 ran=0
+          targets="$(grep -vE '^(#|$)' stress/fuzz/gate-targets.txt | awk -v s="$SHARD" -v n="$SHARDS" 'NR % n == s % n')"
           while read -r t; do
-            case "$t" in ''|\#*) continue ;; esac
+            [ -n "$t" ] || continue
+            ran=$((ran + 1))
             if [ "$CI_EVENT" = "pull_request" ] && [ "$FUZZ_EXPLORE" != "true" ]; then
               budget=(-runs=0)
               label="committed corpus replay"
@@ -208,5 +240,6 @@ jobs:
               echo "::error::fuzz target $t crashed or failed to build"; fails=$((fails + 1))
             fi
             echo "::endgroup::"
-          done < stress/fuzz/gate-targets.txt
+          done <<< "$targets"
+          [ "$ran" -gt 0 ] || { echo "::error::shard $SHARD has no fuzz targets"; exit 1; }
           [ "$fails" -eq 0 ] || { echo "$fails fuzz target(s) failed"; exit 1; }

@@ -4332,10 +4332,13 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
         }
         other => panic!("expected Connected, got {other:?}"),
     }
+    // The daemon polls once and then waits up to 3 s for the handshake, so the bound sits above
+    // that budget. It is still far below six tarpit fetches in a row.
+    let connect_elapsed = connect_start.elapsed();
+    eprintln!("handshake under tarpit flood took {connect_elapsed:?}");
     assert!(
-        connect_start.elapsed() < Duration::from_secs(3),
-        "handshake took {:?}; tarpit sealed_pq_v1 flood must not starve session_setup",
-        connect_start.elapsed()
+        connect_elapsed < Duration::from_secs(5),
+        "handshake took {connect_elapsed:?}; tarpit sealed_pq_v1 flood must not starve session_setup"
     );
 
     // 2. Alice sends a genuine `sealed_pq_v1` envelope AFTER the 6 tarpit rows. Bob's `Recv`

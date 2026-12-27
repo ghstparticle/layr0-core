@@ -62,6 +62,9 @@ pub enum Command {
             value_delimiter = ','
         )]
         trusted_owner_roots: Vec<String>,
+        /// Exit with an error if the macOS Keychain would need a dialog, instead of waiting for it (for LaunchAgents and SSH; no effect on other systems)
+        #[arg(long, default_value_t = false)]
+        non_interactive: bool,
     },
 
     /// Initialize a persistent PQC v2 identity, did:webvh log, and default policy.toml

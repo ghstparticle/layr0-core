@@ -1,0 +1,60 @@
+# Copy to wrangler.toml and edit. Guide: docs/adapters/webhook-bot.md
+name = "my-layr0-bot"
+main = "src/index.ts"
+compatibility_date = "2026-11-29"
+# Native ML-DSA-65 and ML-KEM-768. The bot cannot load its keys without it.
+compatibility_flags = ["webcrypto_modern_algorithms"]
+
+# Keep both off, so your own route is the only way in.
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "bot.example.com"
+custom_domain = true
+
+# Starts the bot's polling alarm, and restarts it if it ever stops.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[durable_objects.bindings]]
+name = "BOT"
+class_name = "BotObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BotObject"]
+
+[vars]
+# "1" turns the bot on. Anything else means no polling, no model calls, and 404 for /wake.
+BOT_ENABLED = "0"
+BOT_DID = ""
+# Your route plus /wake. The bot registers it with the relay. Leave empty to only poll.
+WAKE_URL = "https://bot.example.com/wake"
+RELAY_URL = "https://relay.layr0.dev"
+
+# DIDs that may talk to the bot, separated by commas or spaces. Empty means nobody.
+# "*" means anyone with a Layr0 identity. Set spend limits before you use it.
+ALLOWED_PEERS = ""
+PEER_HOURLY_LIMIT = "20"    # messages from one peer
+DAILY_LIMIT = "200"         # handler calls, over all peers, per UTC day
+MAX_MESSAGE_BYTES = "4000"
+
+# echo, grok or workers-ai. See src/handler.ts.
+HANDLER = "echo"
+# LLM_MODEL = "grok-4.7"
+# LLM_BASE_URL = "https://api.x.ai/v1"
+
+# For HANDLER = "workers-ai". Set LLM_MODEL too.
+# [ai]
+# binding = "AI"
+
+[observability]
+enabled = true
+
+# Secrets. Set each with `wrangler secret put NAME`. Never write them in this file.
+#   BOT_MLDSA65_SEED     base64, 32 bytes
+#   BOT_X25519_KEY       base64, 32 bytes
+#   BOT_MLKEM768_SEED    base64, 64 bytes
+#   WEBHOOK_SECRET       32 random bytes or more, for example `openssl rand -hex 32`
+#   XAI_API_KEY          only for HANDLER = "grok"

@@ -955,7 +955,6 @@ async fn r2_p1_b_page_byte_cap_concurrent_poll_limit_and_stalled_reader_eviction
     let mut cfg = relay_config(clock.clone(), true);
     cfg.max_messages_page_bytes = 900; // small page byte cap to verify byte-splitting
     cfg.max_concurrent_polls_per_did = 4;
-    cfg.http_io_timeout = Duration::from_millis(250);
     let server = RelayServer::start(cfg).await.unwrap();
     let base = server.base_url();
 
@@ -1001,8 +1000,14 @@ async fn r2_p1_b_page_byte_cap_concurrent_poll_limit_and_stalled_reader_eviction
     let ok_page = bob_client.poll_messages(None).await.unwrap();
     assert_eq!(ok_page.count, 0);
 
-    // Stalled/idle connection evicted promptly by http_io_timeout (250ms).
-    let mut stalled = TcpStream::connect(server.local_addr()).await.unwrap();
+    server.shutdown().await.unwrap();
+
+    // Stalled/idle connection evicted promptly by http_io_timeout (250ms). This needs its own
+    // server: the same timeout would also close the pooled connections the clients above reuse.
+    let mut stall_cfg = relay_config(clock.clone(), true);
+    stall_cfg.http_io_timeout = Duration::from_millis(250);
+    let stall_server = RelayServer::start(stall_cfg).await.unwrap();
+    let mut stalled = TcpStream::connect(stall_server.local_addr()).await.unwrap();
     stalled
         .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .await
@@ -1019,7 +1024,7 @@ async fn r2_p1_b_page_byte_cap_concurrent_poll_limit_and_stalled_reader_eviction
     assert_eq!(eof, 0, "expected EOF from TimeoutIo eviction");
     assert!(closed_start.elapsed() < Duration::from_secs(2));
 
-    server.shutdown().await.unwrap();
+    stall_server.shutdown().await.unwrap();
 }
 
 #[tokio::test]

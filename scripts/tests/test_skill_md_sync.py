@@ -131,6 +131,14 @@ class SkillMdSyncTests(unittest.TestCase):
         for required in ("layr0_connect_relay", "layr0_add_peer", "layr0_send", "layr0_receive"):
             self.assertIn(required, referenced, f"SKILL.md must document {required}")
 
+    def test_links_resolve_when_served_from_layr0_dev(self) -> None:
+        blob = "https://github.com/ghstparticle/layr0-core/blob/main/"
+        for target in re.findall(r"\]\(([^)\s]+)\)", self.skill_text):
+            self.assertRegex(target, r"^(https://|#)", f"relative link in SKILL.md: {target}")
+            if target.startswith(blob):
+                path = target[len(blob):].split("#")[0]
+                self.assertTrue((REPO_ROOT / path).is_file(), f"SKILL.md links to missing {path}")
+
     def test_zero_stale_urls_in_skill_and_installer(self) -> None:
         stale_regexes = [
             (r"multimail-dev", "stale multimail-dev org reference"),

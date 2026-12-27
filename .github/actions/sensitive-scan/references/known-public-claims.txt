@@ -11,3 +11,4 @@
 # Blank lines and lines starting with # are ignored.
 
 \bCloudflare Workers\b | layr0 runs on Cloudflare Workers — publicly documented deployment stack
+\bwrangler\b | public name of the Cloudflare Workers CLI, used by examples/webhook-bot

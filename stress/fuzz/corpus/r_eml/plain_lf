@@ -1,0 +1,9 @@
+From: "Alice, Agent" <alice@agents.multimail.dev>
+To: bob@partner.example, carol@partner.example
+Cc: audit@partner.example, sec@partner.example
+Subject: =?UTF-8?B?UXVhcnRlcmx5IHNlY3VyaXR5IHJlcG9ydA==?=
+ =?UTF-8?Q?_(=C2=A74)?=
+X-MM-Msg-Id: 01JFWX9K2M4N6P8Q0R2S4T6V8W@agents.multimail.dev
+
+line one
+line two

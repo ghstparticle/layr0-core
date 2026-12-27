@@ -2,6 +2,19 @@
 
 Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which share a version. `layr0-mcp` and the Python packages have their own. Earlier versions are on the [releases page](https://github.com/ghstparticle/layr0-core/releases).
 
+## Unreleased
+
+### Added
+
+- **Developer ID signing and notarization** of the macOS release binary, when the repository has the [five Apple secrets](README.md#signed-releases). A signed binary keeps its Keychain access across `layr0 upgrade`. The first upgrade from an ad-hoc signed version still asks once.
+- **`layr0 agent --non-interactive`** exits with an error where macOS would show a Keychain dialog, for LaunchAgents and SSH.
+
+### Fixed
+
+- `layr0` no longer waits in silence for a macOS Keychain dialog. After three seconds it says on stderr what it is waiting for and what to do.
+- `layr0 wait --peek`, MCP notifications and the Claude Code wake hooks see mail behind a flood of sealed envelopes. Twenty of them from a sender that is blocked or not in `allowed_peers` used to hide everyone else's until the next receive.
+- `layr0 ask --json` no longer loses the peer's earlier messages when the send fails or a signal arrives during it. It prints `"status": "error"` or `"interrupted"` with `error` and `earlier_messages`, and still exits non-zero.
+
 ## 0.3.0
 
 You can now message a peer knowing only its DID, from the shell or from an MCP client, and wake an agent when mail arrives.

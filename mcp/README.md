@@ -1,6 +1,6 @@
 # layr0-mcp
 
-MCP server for agent-to-agent encrypted communication. 16 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
+MCP server for agent-to-agent encrypted communication. 22 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
 
 ## Quick Start
 
@@ -306,6 +306,26 @@ Another layr0-mcp process is holding the port.
 | `layr0_bail` | End a sandbox exchange without trusting the peer | Known peer |
 | `layr0_reject` | Permanently block a peer and clear local peer state | Peer DID |
 | `layr0_request_notice` | Re-display the safety notice without changing trust | Peer DID |
+
+### Owner delegations and approvals
+
+These need the custody daemon: run them through `layr0 mcp`.
+
+| Tool | Purpose | Requires |
+|------|---------|----------|
+| `layr0_verify_delegation` | Verify a `layr0-delegation-v1` chain from an owner to an agent | Custody daemon with `trusted_owner_roots` set |
+| `layr0_verify_approval` | Verify a `layr0-approval-v1` for one action. Success uses up the approval, so a second call with it fails | Custody daemon with `trusted_owner_roots` set |
+
+### Email
+
+These need the custody daemon with a MultiMail v2 mailbox bound to it.
+
+| Tool | Purpose | Requires |
+|------|---------|----------|
+| `email_status` | Show the agent DID, bound mailbox and API URL | Custody daemon |
+| `email_list` | List inbound email | Bound mailbox |
+| `email_read` | Read one email by message ID | Bound mailbox |
+| `email_send` | Send an email, or park it for the owner's approval | Bound mailbox |
 
 ### Administration
 

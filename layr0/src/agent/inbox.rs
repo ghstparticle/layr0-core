@@ -7,7 +7,7 @@
 //! The blocking-wait design follows `tincan wait` in Matt Van Horn's
 //! [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
@@ -15,19 +15,28 @@ use tokio::time::Instant as TokioInstant;
 
 use layr0_core::crypto::sealed::SEALED_PQ_V1_RELAY_TYPE;
 use layr0_core::protocol::wire::WIRE_VERSION_2;
+use layr0_sdk::peer_did::ValidatedPeerDid;
 
 use super::{AgentDaemon, PeerBookEntry};
 use crate::agent::ops::{AgentResponse, PendingSender};
 use crate::agent::policy::PolicyDecision;
-use crate::agent::relay_http::RelayInboxEnvelope;
+use crate::agent::relay_http::{RelayMessagesPage, MAX_RELAY_POLL_BATCH};
 use crate::agent::socket::PeerCredentials;
 
 /// Longest single `WaitInbox` call; clients loop for longer waits.
 pub const MAX_WAIT_INBOX: Duration = Duration::from_secs(30);
 /// How long a peek at the relay's sealed envelopes is reused.
 const SEALED_PEEK_TTL: Duration = Duration::from_secs(3);
-/// Sealed envelopes listed per peek. Payloads can be large, so this stays small.
-const SEALED_PEEK_LIMIT: usize = 20;
+/// Relay pages read per peek. The next peek goes on from there, so mail behind more pages than
+/// this is reported late, not never.
+const SEALED_PEEK_MAX_PAGES: usize = 10;
+/// No further page is requested once a peek has taken this long, because receives wait for it.
+const SEALED_PEEK_BUDGET: Duration = Duration::from_secs(5);
+/// How often a finished listing starts over, to drop expired envelopes and to recover from a
+/// relay that lost its database and numbers messages from the start again.
+const SEALED_RELIST_INTERVAL: Duration = Duration::from_secs(300);
+/// Bound on sealed envelopes remembered, four times the relay's default inbox depth.
+const MAX_TRACKED_ENVELOPES: usize = 4096;
 /// Bound on senders tracked for arrival ordering.
 const MAX_TRACKED_SENDERS: usize = 4096;
 /// A session that carried inbound traffic this recently is reused as is. Past it, `EnsurePeer`
@@ -40,15 +49,49 @@ struct Arrival {
     session_confirmed: Option<Instant>,
 }
 
-/// Arrival order of inbound messages, plus the last peek at undelivered sealed envelopes.
+/// Arrival order of inbound messages, plus the undelivered sealed envelopes on the relay.
 #[derive(Default)]
 pub(super) struct InboxTracker {
     seq: u64,
     senders: HashMap<String, Arrival>,
-    /// Senders of sealed envelopes still on the relay, one entry per envelope.
-    sealed_waiting: Vec<String>,
-    sealed_seen_ids: HashSet<String>,
-    sealed_peeked_at: Option<Instant>,
+    sealed: SealedListing,
+}
+
+/// A listing of the relay's sealed envelopes, built up page by page over several peeks.
+///
+/// Envelopes of senders the policy denies are paged past and not remembered. The local blocklist
+/// belongs to the clients, which apply it to the answer. So that a blocked sender cannot crowd
+/// others out of that answer, there is no limit on it below `MAX_TRACKED_ENVELOPES`.
+#[derive(Default)]
+struct SealedListing {
+    relay_url: String,
+    /// Envelopes by relay message id.
+    envelopes: HashMap<String, SealedEnvelope>,
+    /// Last envelope id read. The next page starts after it.
+    after_id: Option<String>,
+    /// Number of the current pass over the relay's inbox.
+    pass: u64,
+    pass_started_at: Option<Instant>,
+    /// The current pass has reached the end of the inbox.
+    complete: bool,
+    peeked_at: Option<Instant>,
+}
+
+struct SealedEnvelope {
+    from: String,
+    /// Last pass that listed this envelope.
+    pass: u64,
+    /// Cleared by a receive, which may have consumed it, until it is listed again.
+    waiting: bool,
+}
+
+impl SealedListing {
+    fn restart(&mut self) {
+        self.after_id = None;
+        self.pass += 1;
+        self.pass_started_at = None;
+        self.complete = false;
+    }
 }
 
 impl InboxTracker {
@@ -94,28 +137,72 @@ impl InboxTracker {
             .is_some_and(|t| t.elapsed() < SESSION_REUSE_WINDOW)
     }
 
-    /// Replace the peek with a fresh relay listing. Returns `true` if it held a new envelope.
-    fn record_sealed_peek(&mut self, envelopes: Vec<RelayInboxEnvelope>) -> bool {
+    /// Where the next page of the relay's sealed envelopes starts.
+    fn next_sealed_page(&mut self, relay_url: &str) -> Option<String> {
+        let sealed = &mut self.sealed;
+        if sealed.relay_url != relay_url {
+            *sealed = SealedListing {
+                relay_url: relay_url.to_string(),
+                ..SealedListing::default()
+            };
+        } else if sealed.complete
+            && sealed
+                .pass_started_at
+                .is_some_and(|t| t.elapsed() >= SEALED_RELIST_INTERVAL)
+        {
+            sealed.restart();
+        }
+        sealed.pass_started_at.get_or_insert_with(Instant::now);
+        sealed.after_id.clone()
+    }
+
+    /// Add one relay page. Returns `true` if it held a new envelope from an allowed sender.
+    fn record_sealed_page(
+        &mut self,
+        page: RelayMessagesPage,
+        is_allowed: impl Fn(&str) -> bool,
+    ) -> bool {
+        let last_id = page.messages.last().map(|e| e.id.clone());
         let mut any_new = false;
-        let mut ids = HashSet::with_capacity(envelopes.len());
-        self.sealed_waiting.clear();
-        for env in envelopes {
-            if !self.sealed_seen_ids.contains(&env.id) {
+        for env in page.messages {
+            if env.msg_type != SEALED_PQ_V1_RELAY_TYPE || !is_allowed(&env.from) {
+                continue;
+            }
+            let pass = self.sealed.pass;
+            if let Some(known) = self.sealed.envelopes.get_mut(&env.id) {
+                known.pass = pass;
+                known.waiting = true;
+            } else if self.sealed.envelopes.len() < MAX_TRACKED_ENVELOPES {
                 self.bump(&env.from);
                 any_new = true;
+                let envelope = SealedEnvelope {
+                    from: env.from,
+                    pass,
+                    waiting: true,
+                };
+                self.sealed.envelopes.insert(env.id, envelope);
             }
-            ids.insert(env.id);
-            self.sealed_waiting.push(env.from);
         }
-        self.sealed_seen_ids = ids;
-        self.sealed_peeked_at = Some(Instant::now());
+        let sealed = &mut self.sealed;
+        // A relay that repeats the cursor would otherwise be asked for the same page again.
+        sealed.complete = !page.has_more || last_id.is_none() || last_id == sealed.after_id;
+        if last_id.is_some() {
+            sealed.after_id = last_id;
+        }
+        if sealed.complete {
+            let pass = sealed.pass;
+            sealed.envelopes.retain(|_, e| e.pass == pass);
+        }
         any_new
     }
 
     /// A receive may have consumed peeked envelopes: list again before reporting any.
     fn invalidate_sealed_peek(&mut self) {
-        self.sealed_waiting.clear();
-        self.sealed_peeked_at = None;
+        for envelope in self.sealed.envelopes.values_mut() {
+            envelope.waiting = false;
+        }
+        self.sealed.restart();
+        self.sealed.peeked_at = None;
     }
 }
 
@@ -260,8 +347,8 @@ impl AgentDaemon {
             *counts.entry(msg.from_did.clone()).or_default() += 1;
         }
         let mut tracker = self.inbox_tracker.lock();
-        for from in &tracker.sealed_waiting {
-            *counts.entry(from.clone()).or_default() += 1;
+        for envelope in tracker.sealed.envelopes.values().filter(|e| e.waiting) {
+            *counts.entry(envelope.from.clone()).or_default() += 1;
         }
         counts.retain(|did, _| {
             from_did.is_none_or(|want| want == did)
@@ -287,10 +374,14 @@ impl AgentDaemon {
     }
 
     /// List sealed envelopes waiting on the relay without decrypting or acknowledging them.
+    ///
+    /// Goes on from the end of the last peek unless the listing restarted, and reads at most
+    /// `SEALED_PEEK_MAX_PAGES` pages.
     async fn peek_sealed_inbox(&self) {
         let is_fresh = |tracker: &InboxTracker| {
             tracker
-                .sealed_peeked_at
+                .sealed
+                .peeked_at
                 .is_some_and(|t| t.elapsed() < SEALED_PEEK_TTL)
         };
         if is_fresh(&self.inbox_tracker.lock()) {
@@ -304,29 +395,41 @@ impl AgentDaemon {
         let Some(relay) = self.current_relay_client() else {
             return;
         };
-        let page = relay
-            .poll_messages_page(
-                &self.identity,
-                SEALED_PEEK_LIMIT,
-                None,
-                Some(SEALED_PQ_V1_RELAY_TYPE),
-            )
-            .await;
-        let any_new = {
-            let mut tracker = self.inbox_tracker.lock();
+        // The clients drop senders whose name is not a DID, so such names need no tracking.
+        let is_allowed = |did: &str| {
+            matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed)
+                && ValidatedPeerDid::parse(did).is_ok()
+        };
+        let started = Instant::now();
+        let mut any_new = false;
+        for _ in 0..SEALED_PEEK_MAX_PAGES {
+            let after_id = self.inbox_tracker.lock().next_sealed_page(relay.base_url());
+            let page = relay
+                .poll_messages_page(
+                    &self.identity,
+                    MAX_RELAY_POLL_BATCH,
+                    after_id.as_deref(),
+                    Some(SEALED_PQ_V1_RELAY_TYPE),
+                )
+                .await;
             match page {
                 Ok(page) => {
-                    let mut envelopes = page.messages;
-                    envelopes.retain(|e| e.msg_type == SEALED_PQ_V1_RELAY_TYPE);
-                    tracker.record_sealed_peek(envelopes)
+                    let mut tracker = self.inbox_tracker.lock();
+                    any_new |= tracker.record_sealed_page(page, is_allowed);
+                    if tracker.sealed.complete {
+                        break;
+                    }
                 }
                 Err(e) => {
                     tracing::debug!(error = %e, "sealed inbox peek failed");
-                    tracker.sealed_peeked_at = Some(Instant::now());
-                    false
+                    break;
                 }
             }
-        };
+            if started.elapsed() >= SEALED_PEEK_BUDGET {
+                break;
+            }
+        }
+        self.inbox_tracker.lock().sealed.peeked_at = Some(Instant::now());
         if any_new {
             self.inbox_notify.notify_waiters();
         }
@@ -349,4 +452,186 @@ fn has_pins(
         && mlkem768_b64.is_none_or(|b| holds(b, entry.mlkem768_pub.as_ref().map(|k| k.as_slice())))
         && mldsa65_b64
             .is_none_or(|b| holds(b, entry.mldsa65_pub.as_ref().map(|k| k.as_bytes().as_ref())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Query, State};
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use parking_lot::Mutex;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::agent::ops::AgentOp;
+    use crate::agent::AgentDaemonConfig;
+    use crate::custody::{CustodyIdentity, InitIdentityOptions, StateDirLock};
+
+    const ALLOWED: &str = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    const OTHER: &str = "did:key:z6MkBBBBBBBBBBBBBBBB";
+    const DENIED: &str = "did:key:z6MkCCCCCCCCCCCCCCCC";
+
+    /// A relay inbox of sealed envelopes that returns at most `page_size` of them at a time.
+    #[derive(Clone)]
+    struct MockRelay {
+        page_size: usize,
+        inbox: Arc<Mutex<Vec<(u64, String)>>>,
+        /// The `after_id` of every listing.
+        listings: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl MockRelay {
+        fn deposit(&self, from: &str, count: usize) {
+            let mut inbox = self.inbox.lock();
+            for _ in 0..count {
+                let id = inbox.last().map_or(1, |(id, _)| id + 1);
+                inbox.push((id, from.to_string()));
+            }
+        }
+
+        fn take_listings(&self) -> Vec<u64> {
+            std::mem::take(&mut *self.listings.lock())
+        }
+    }
+
+    async fn list(
+        State(relay): State<MockRelay>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        if query.get("type").map(String::as_str) != Some(SEALED_PQ_V1_RELAY_TYPE) {
+            return Json(json!({ "messages": [] }));
+        }
+        let after = query.get("after_id").map_or(0, |id| id.parse().unwrap());
+        relay.listings.lock().push(after);
+        let inbox = relay.inbox.lock();
+        let rest: Vec<_> = inbox.iter().filter(|(id, _)| *id > after).collect();
+        let messages: Vec<Value> = rest
+            .iter()
+            .take(relay.page_size)
+            .map(|(id, from)| json!({ "id": id, "from": from, "payload": "", "type": SEALED_PQ_V1_RELAY_TYPE }))
+            .collect();
+        Json(json!({ "messages": messages, "has_more": rest.len() > relay.page_size }))
+    }
+
+    /// A daemon that only peeks: nothing here starts its background relay poller.
+    async fn daemon(page_size: usize) -> (tempfile::TempDir, Arc<AgentDaemon>, MockRelay) {
+        let relay = MockRelay {
+            page_size,
+            inbox: Arc::default(),
+            listings: Arc::default(),
+        };
+        let app = Router::new()
+            .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+            .route("/v2/messages", get(list))
+            .with_state(relay.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        let options = InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "daemon".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        };
+        CustodyIdentity::create_and_persist(&lock, &options).unwrap();
+        drop(lock);
+        let policy = format!("allowed_peers = [\"{ALLOWED}\", \"{OTHER}\"]\n");
+        std::fs::write(dir.path().join("policy.toml"), policy).unwrap();
+        let mut config = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        config.accept_weak_custody = true;
+        config.allow_insecure_local_relay = true;
+        config.relay_url = Some(relay_url);
+        let daemon = AgentDaemon::start(config).await.unwrap();
+        (dir, daemon, relay)
+    }
+
+    /// Peek now, whatever the age of the last one. Returns `seq` and each sender's count.
+    async fn peek(daemon: &AgentDaemon) -> (u64, Vec<(String, usize)>) {
+        daemon.inbox_tracker.lock().sealed.peeked_at = None;
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        let op = AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: None,
+            timeout_ms: 0,
+        };
+        match daemon.handle_op_with_creds(creds, op).await {
+            AgentResponse::Inbox { seq, pending } => {
+                let counts = pending.into_iter().map(|p| (p.from_did, p.count));
+                (seq, counts.collect())
+            }
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn peek_pages_past_denied_senders() {
+        let (_dir, daemon, relay) = daemon(20).await;
+        relay.deposit(DENIED, 25);
+        relay.deposit(ALLOWED, 1);
+
+        assert_eq!(peek(&daemon).await, (1, vec![(ALLOWED.to_string(), 1)]));
+        assert_eq!(relay.take_listings(), [0, 20]);
+    }
+
+    /// The daemon does not know the blocklist, so no sender may crowd another out of its answer.
+    #[tokio::test]
+    async fn peek_reports_every_allowed_sender() {
+        let (_dir, daemon, relay) = daemon(20).await;
+        relay.deposit(OTHER, 25);
+        relay.deposit(ALLOWED, 1);
+
+        let expected = vec![(OTHER.to_string(), 25), (ALLOWED.to_string(), 1)];
+        assert_eq!(peek(&daemon).await, (26, expected));
+    }
+
+    #[tokio::test]
+    async fn peek_stops_at_the_page_cap_and_goes_on_next_time() {
+        let page_size = 2;
+        let (_dir, daemon, relay) = daemon(page_size).await;
+        let per_peek = SEALED_PEEK_MAX_PAGES * page_size;
+        relay.deposit(DENIED, per_peek + 5);
+        relay.deposit(ALLOWED, 1);
+
+        assert_eq!(peek(&daemon).await, (0, vec![]));
+        assert_eq!(relay.take_listings().len(), SEALED_PEEK_MAX_PAGES);
+
+        assert_eq!(peek(&daemon).await, (1, vec![(ALLOWED.to_string(), 1)]));
+        assert_eq!(relay.take_listings()[0], per_peek as u64);
+
+        // Once caught up, a peek costs one request and lists nothing twice.
+        assert_eq!(peek(&daemon).await, (1, vec![(ALLOWED.to_string(), 1)]));
+        assert_eq!(relay.take_listings(), [per_peek as u64 + 6]);
+    }
+
+    #[tokio::test]
+    async fn relisting_drops_consumed_mail_and_announces_nothing_twice() {
+        let (_dir, daemon, relay) = daemon(2).await;
+        relay.deposit(ALLOWED, 3);
+        assert_eq!(peek(&daemon).await, (3, vec![(ALLOWED.to_string(), 3)]));
+
+        // A receive took the first envelope.
+        relay.inbox.lock().remove(0);
+        daemon.invalidate_sealed_peek();
+        assert!(daemon.pending_senders(None).1.is_empty());
+        assert_eq!(peek(&daemon).await, (3, vec![(ALLOWED.to_string(), 2)]));
+
+        // The rest expired on the relay, and its message ids started over.
+        *relay.inbox.lock() = vec![(1, OTHER.to_string())];
+        assert_eq!(peek(&daemon).await, (3, vec![(ALLOWED.to_string(), 2)]));
+        let long_ago = Instant::now().checked_sub(SEALED_RELIST_INTERVAL);
+        daemon.inbox_tracker.lock().sealed.pass_started_at = Some(long_ago.unwrap());
+        assert_eq!(peek(&daemon).await, (4, vec![(OTHER.to_string(), 1)]));
+    }
 }

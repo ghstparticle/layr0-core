@@ -1,0 +1,10 @@
+From: a@example.com
+X-MM-Msg-Id: 1@example.com
+Content-Type: multipart/digest; boundary=d
+
+--d
+
+Subject: inner
+
+hi
+--d--

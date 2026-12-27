@@ -101,7 +101,16 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             relay_url,
             allow_insecure_local_relay,
             trusted_owner_roots,
+            non_interactive,
         } => {
+            // Before anything can touch the Keychain. Only macOS has one.
+            #[cfg(target_os = "macos")]
+            if non_interactive {
+                layr0::custody::macos::disable_keychain_prompts()?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = non_interactive;
+
             let dir = match state_dir {
                 Some(d) => d,
                 None => CustodyIdentity::default_state_dir()?,

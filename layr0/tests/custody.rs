@@ -383,6 +383,63 @@ impl Drop for KeychainCleanupGuard {
     }
 }
 
+/// The item is created by this test binary and read by the `layr0` binary. Their signatures
+/// differ, as they do before and after an upgrade of an ad-hoc signed binary.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_non_interactive_agent_fails_fast_when_the_signature_changed() {
+    let dir = TempDir::new().unwrap();
+    let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("LAYR0_FORCE_NO_SE", "1");
+    std::env::remove_var("LAYR0_SKIP_KEYCHAIN");
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    let created = CustodyIdentity::create_and_persist(
+        &lock,
+        &InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "prompt-test".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: false,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        },
+    );
+    std::env::remove_var("LAYR0_FORCE_NO_SE");
+    let Ok(id) = created else {
+        eprintln!("skipped: no writable login Keychain");
+        return;
+    };
+    let _cleanup = KeychainCleanupGuard(id.keychain_account().map(str::to_string));
+    drop(lock);
+
+    let mut child = Command::new(LAYR0_BIN)
+        .env_remove("LAYR0_SKIP_KEYCHAIN")
+        .args(["agent", "--non-interactive", "--state-dir"])
+        .arg(dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn layr0 agent");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("--non-interactive agent must exit instead of waiting for the Keychain");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("Always Allow"), "{stderr}");
+    assert!(stderr.contains("--identifier dev.layr0.cli"), "{stderr}");
+
+    // The refusal left the item and its access list alone: its creator still reads it.
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    let reloaded = CustodyIdentity::load(&lock, false, &[]).expect("creator still has access");
+    assert_eq!(reloaded.did(), id.did());
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_secure_enclave_and_keychain_storage_and_honest_weak_fallback() {

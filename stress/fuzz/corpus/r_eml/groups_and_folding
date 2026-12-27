@@ -1,0 +1,6 @@
+From: (comment) "A \"B\" C"
+ <a@example.com>
+To: Team: x@example.com, "Y" <y@example.com>;, z@example.com
+X-MM-Msg-Id: 1@example.com
+
+body

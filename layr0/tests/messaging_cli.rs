@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use common::{daemon, relay, Host};
-use layr0::agent::ops::{AgentOp, AgentResponse};
-use layr0::agent::socket::AgentClient;
+use layr0::agent::ops::{AgentOp, AgentResponse, DaemonInboxMessage};
+use layr0::agent::socket::{read_cbor_frame, write_cbor_frame, AgentClient};
 use layr0::agent::DaemonHandle;
 use layr0_core::identity::keypair::{IdentityKeypair, SigningIdentity};
 use layr0_core::identity::MlDsa65KeyPair;
@@ -55,6 +55,24 @@ impl Agent {
 
     async fn send(&self, to: &str, message: &str) {
         self.json(&["send", to, message, "--json", LOCAL_DID]).await;
+    }
+
+    /// Leave `count` sealed envelopes for `to` on the relay.
+    async fn send_sealed(&self, to: &str, message: &str, count: usize) {
+        // The command registers the peer's keys with the daemon, which is then called directly.
+        self.json(&["send", to, message, "--sealed", "--json", LOCAL_DID])
+            .await;
+        for _ in 1..count {
+            let op = AgentOp::Send {
+                peer_did: to.to_string(),
+                payload: message.into(),
+                sealed: Some(true),
+            };
+            match self.call(op).await {
+                AgentResponse::Sent { sealed: true, .. } => {}
+                other => panic!("expected a sealed Sent, got {other:?}"),
+            }
+        }
     }
 }
 
@@ -303,6 +321,168 @@ async fn peek_reports_mail_without_taking_or_showing_it() {
 
     let got = alice.json(&["wait", "--json", "--timeout", "10"]).await;
     assert_eq!(got["message"]["data"]["text"], "secret text");
+}
+
+/// More sealed envelopes than one peek used to list, all from a sender Alice does not want.
+#[tokio::test(flavor = "multi_thread")]
+async fn peek_finds_mail_behind_a_flood_from_an_unwanted_sender() {
+    let net = Net::start().await;
+    let (bob, mallory) = (net.agent("bob").await, net.agent("mallory").await);
+    let peek = ["wait", "--peek", "--json", "--timeout", "10"];
+
+    let blocking = net.agent("blocking").await;
+    block(blocking.dir.path(), &mallory.did);
+
+    let dir = TempDir::new().unwrap();
+    let did = net.host.create_agent(dir.path(), "allowing");
+    let policy = format!("allowed_peers = [\"{}\"]\n", bob.did);
+    std::fs::write(dir.path().join("policy.toml"), policy).unwrap();
+    let daemon = daemon(dir.path(), &net.relay.base_url()).await;
+    let allowing = Agent { dir, did, daemon };
+
+    for alice in [blocking, allowing] {
+        mallory.send_sealed(&alice.did, "flood", 25).await;
+        bob.send_sealed(&alice.did, "hello", 1).await;
+        let seen = alice.json(&peek).await;
+        assert_eq!(seen["pending"], json!([{ "from": bob.did, "count": 1 }]));
+    }
+}
+
+/// A stand-in for the custody daemon that holds one earlier message from `peer`. It answers
+/// `Send` with `on_send`, or never when that is `None`.
+struct FakeDaemon {
+    dir: TempDir,
+    send_seen: tokio::sync::mpsc::Receiver<()>,
+}
+
+impl FakeDaemon {
+    fn start(peer: &str, on_send: Option<AgentResponse>) -> Self {
+        let dir = TempDir::new().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("agent.sock")).unwrap();
+        let (send_tx, send_seen) = tokio::sync::mpsc::channel(1);
+        let mut earlier = vec![DaemonInboxMessage {
+            from_did: peer.to_string(),
+            payload: b"said before".to_vec(),
+            received_at: "2026-01-01T00:00:00Z".into(),
+            wire_version: 2,
+            sealed: false,
+            owner_auth_json: None,
+        }];
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let frame = read_cbor_frame(&mut stream).await.unwrap();
+                let answer = match ciborium::from_reader(frame.as_slice()).unwrap() {
+                    AgentOp::Status => status(),
+                    AgentOp::EnsurePeer { peer_did, .. } => AgentResponse::Connected {
+                        peer_did,
+                        peer_id: 1,
+                        wire_version: 2,
+                        session_ready: true,
+                    },
+                    AgentOp::RecvFrom { .. } => AgentResponse::Received {
+                        messages: std::mem::take(&mut earlier),
+                    },
+                    AgentOp::Send { .. } => {
+                        send_tx.send(()).await.unwrap();
+                        match &on_send {
+                            Some(answer) => answer.clone(),
+                            None => std::future::pending().await,
+                        }
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let mut frame = Vec::new();
+                ciborium::into_writer(&answer, &mut frame).unwrap();
+                write_cbor_frame(&mut stream, &frame).await.unwrap();
+            }
+        });
+        Self { dir, send_seen }
+    }
+
+    fn ask(&self, peer: &str, extra: &[&str]) -> Command {
+        let mut args = vec!["ask", peer, "hello?", LOCAL_DID];
+        args.extend(extra);
+        layr0(self.dir.path(), &args)
+    }
+}
+
+fn status() -> AgentResponse {
+    serde_json::from_value(json!({
+        "type": "status",
+        "did": "did:key:z6MkAAAAAAAAAAAAAAAA",
+        "kid": "",
+        "legacy_did": null,
+        "mldsa65_pub_b64": "",
+        "x25519_pub_b64": "",
+        "legacy_ed25519_pub_b64": null,
+        "custody_level": "weak",
+        "wire_versions": [2],
+        "require_pq": false,
+        "listen_addr": "",
+        "peer_count": 0,
+        "pinned_v2_peers": 0,
+        "pending_approvals": [],
+        "protocol_version": 1,
+        "relay_url": "https://relay.example",
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_json_reports_earlier_messages_when_the_send_fails() {
+    let host = Host::start().await;
+    let peer_dir = TempDir::new().unwrap();
+    let peer = host.create_agent(peer_dir.path(), "bob");
+    let daemon = FakeDaemon::start(
+        &peer,
+        Some(AgentResponse::Error {
+            code: "relay_send_failed".into(),
+            message: "relay is down".into(),
+        }),
+    );
+
+    let out = daemon.ask(&peer, &["--json"]).output().await.unwrap();
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["error"], "relay_send_failed: relay is down");
+    assert_eq!(report["sent"], Value::Null);
+    let earlier = report["earlier_messages"].as_array().unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0]["message"]["data"]["text"], "said before");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_reports_earlier_messages_when_interrupted_during_the_send() {
+    let host = Host::start().await;
+    let peer_dir = TempDir::new().unwrap();
+    let peer = host.create_agent(peer_dir.path(), "bob");
+    for extra in [&["--json"][..], &[]] {
+        let mut daemon = FakeDaemon::start(&peer, None);
+        let ask = daemon.ask(&peer, extra).spawn().unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(20), daemon.send_seen.recv()).await;
+        seen.expect("ask never sent").unwrap();
+        let pid = ask.id().unwrap() as libc::pid_t;
+        // SAFETY: plain signal to a child process this test owns and has not reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let out = tokio::time::timeout(Duration::from_secs(10), ask.wait_with_output()).await;
+        let out = out.expect("ask ignored the signal").unwrap();
+        assert_eq!(code(&out), 130, "{}", stderr(&out));
+
+        if extra.is_empty() {
+            assert!(out.stdout.is_empty());
+            let notes = stderr(&out);
+            assert!(notes.contains("said before"), "{notes}");
+            assert!(notes.contains("may or may not have been sent"), "{notes}");
+            continue;
+        }
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["status"], "interrupted");
+        assert_eq!(report["sent"], Value::Null);
+        assert!(report["error"].as_str().unwrap().contains("interrupted"));
+        let earlier = &report["earlier_messages"][0];
+        assert_eq!(earlier["message"]["data"]["text"], "said before");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -597,7 +777,8 @@ async fn mcp_client_is_told_about_messages_but_not_their_text() {
     let init = mcp.next(15).await.unwrap();
     assert_eq!(init["result"]["capabilities"]["logging"], json!({}));
 
-    mallory.send(&alice.did, "attack text").await;
+    // More than one peek used to list, so Bob's mail must be found behind it.
+    mallory.send_sealed(&alice.did, "attack text", 25).await;
     bob.send(&alice.did, "secret text").await;
     let pushed = mcp.next(20).await.expect("no notification");
     assert_eq!(pushed["method"], "notifications/message");

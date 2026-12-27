@@ -310,7 +310,9 @@ console.log(JSON.stringify({ jsonrpc: "2.0", id: 2, result: ${JSON.stringify(res
 
   stub({ ...text({ status: "accepted" }), isError: true });
   await assert.rejects(send("agent@example.com"), /did not accept/);
-  await assert.rejects(layr9Dispatcher({ bin: join(dir, "missing"), socket })("agent@example.com"));
+  // Node 22 keeps the spawn timer alive after ENOENT, so a long timeout would hold the test process.
+  const missing = layr9Dispatcher({ bin: join(dir, "missing"), socket, timeoutMs: 100 });
+  await assert.rejects(missing("agent@example.com"), /ENOENT/);
   assert.throws(() => layr9Dispatcher({}), /LAYR0_AGENT_SOCKET/);
 });
 

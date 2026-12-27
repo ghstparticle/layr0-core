@@ -6,9 +6,10 @@
 #
 # Membership rule: a target belongs here ONLY if stress/harness/teeth.sh proves
 # it CATCHes a representative injected bug at the CI budget (60s, committed-corpus
-# only). Proven 2026-06-13: 14/14 below CATCH at 60s.
+# only). Proven 2026-06-13 for the first 14 below, 2026-12-27 for the rest: all
+# CATCH at 60s.
 #
-# DELIBERATELY EXCLUDED (kept as nightly canaries, GHST-664):
+# DELIBERATELY EXCLUDED (kept as weekly canaries in fuzz-weekly.yml, GHST-664):
 #   d_ucan, d_envelope_cbor — serde-derived CBOR idempotence is vacuous by
 #   construction (an encoder bug applies symmetrically to both compared
 #   encodings, so the oracle can never fire). teeth.sh asserts they MISS; a
@@ -27,3 +28,15 @@ d_wire_one
 d_wire_two
 d_wire_six
 d_wire_cookie
+r_wire_init_pq
+r_wire_resp_pq
+d_wire_init_pq
+d_wire_resp_pq
+r_sealed_envelope
+r_httpsig_input
+r_httpsig_signature
+r_webvh_log
+d_strict_json
+r_cose
+r_eml
+r_authorized_message

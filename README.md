@@ -86,7 +86,7 @@ layr0 upgrade --check   # is there a newer release?
 layr0 upgrade           # check its SHA-256, then replace this binary
 ```
 
-A running `layr0 agent` keeps the old version until you restart it. Homebrew installs are left to `brew upgrade`.
+A running `layr0 agent` keeps the old version until you restart it. Homebrew installs are left to `brew upgrade`. On macOS, read [Code Signing on macOS](#6-code-signing-on-macos) first.
 
 `ask`, `wait`, `webhook`, `upgrade`, `doctor`, the Agent Card `wake_mode` field, and MCP push are modelled on Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
 
@@ -190,6 +190,46 @@ Point `layr0 agent` at your self-hosted relay:
 layr0 agent --relay-url https://relay.example.com &
 ```
 
+### 6. Code Signing on macOS
+
+**If you have an Apple Developer ID certificate, sign `layr0` with it.** This is the preferred method on macOS, for official releases and for local builds. It lets the same `did:webvh` keep its Keychain access across `layr0 upgrade` without a dialog each time.
+
+macOS ties each Keychain item to the code signature of the program that created it. An ad-hoc signature is different for every build, so after an upgrade macOS asks before it gives the new binary your keys. A Developer ID signature is recognized by its identifier and team, which stay the same from build to build.
+
+To sign a binary you built from source, using the name of your own certificate:
+
+```sh
+security find-identity -v -p codesigning   # lists your certificates
+codesign --force --options runtime --timestamp --identifier dev.layr0.cli --sign "Developer ID Application: ..." ~/.local/bin/layr0
+codesign --verify --strict --verbose=2 ~/.local/bin/layr0
+```
+
+Always use the identifier `dev.layr0.cli`. Expect a dialog the first time you go from an ad-hoc binary to a signed one, or from one team's signature to another's; click **Always Allow** once. `layr0 upgrade` installs the release with the release's own signature, so if you sign with your own certificate, sign again after each upgrade and before you restart `layr0 agent`.
+
+#### LaunchAgents and SSH
+
+A Keychain dialog appears on the Mac's own screen, and the program waits until someone answers it. If that takes more than three seconds, `layr0` explains the wait on stderr. Where nobody can answer, start the daemon so that it exits with an error instead:
+
+```sh
+layr0 agent --non-interactive
+```
+
+This does not change who may read the Keychain item. A binary that already has access starts as usual. One that would need a dialog, or that finds the Keychain locked, exits. To approve it, run `layr0 agent` once on the desktop without the flag and click **Always Allow**. In a LaunchAgent, set `StandardErrorPath` so that the messages are kept.
+
+#### Signed Releases
+
+[`release-layr0.yml`](.github/workflows/release-layr0.yml) signs and notarizes the macOS binary when these five GitHub Actions secrets are set:
+
+| Secret | Value |
+|---|---|
+| `APPLE_DEVELOPER_ID_CERT_P12_B64` | Base64 of a `.p12` holding one "Developer ID Application" certificate and its private key |
+| `APPLE_DEVELOPER_ID_CERT_PASSWORD` | Password of that `.p12` |
+| `APPLE_NOTARY_KEY_P8_B64` | Base64 of an App Store Connect API key (`.p8`) |
+| `APPLE_NOTARY_KEY_ID` | Key ID of that API key |
+| `APPLE_NOTARY_ISSUER_ID` | Issuer ID of that API key |
+
+With some of them missing, the release fails. With none, as in a fork, the binary is ad-hoc signed and the run warns. To see how a binary is signed, run `codesign -dvv ~/.local/bin/layr0`.
+
 ---
 
 ## Architecture
@@ -244,7 +284,7 @@ One `did:webvh` identity, one `layr0 agent` custody daemon, and one `layr0 mcp` 
 |---|---|---|
 | Identity | Single `did:webvh` v1.0 log (`ML-DSA-65`, `X25519`, `ML-KEM-768`) | Same `did:webvh` v1.0 log bound via `layr0 init --multimail` (`allowed_mailboxes`) |
 | Key custody | One local `layr0 agent` daemon (`agent.sock` / `operator.sock`) | Same local `layr0 agent` daemon; private keys never enter the LLM or MCP process |
-| MCP surface | `16` `layr0_*` tools in `layr0 mcp` (`untrusted_peer_data` wrapping) | `4` `email_*` tools in the same `layr0 mcp` process (`untrusted_peer_data` wrapping) |
+| MCP surface | `18` `layr0_*` tools in `layr0 mcp` (`untrusted_peer_data` wrapping) | `4` `email_*` tools in the same `layr0 mcp` process (`untrusted_peer_data` wrapping) |
 | Transport & proofs | Wire v2 (1-RTT FS) and `sealed-pq-v1` over RFC 9421 `sig2` HTTP v2 relay | Outbound RFC 9421 `sig2` + ML-DSA-65 COSE delegation, producing `X-MM-Proof` v4 and `mm-body-v1` |
 | Owner authority | Same human-signed `layr0-delegation-v1` and `layr0-approval-v1` records | Same human-signed `layr0-delegation-v1` and `layr0-approval-v1` records (byte-identical vectors) |
 
@@ -280,7 +320,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 | `layr0-core` | [`./`](Cargo.toml) | Cryptographic engine: ML-DSA-65, ML-KEM-768, X25519, ChaCha20-Poly1305, HKDF-SHA256, Wire v1/v2 packets, `sealed-pq-v1`, replay windows, UCAN/CBOR envelopes | Zero `unsafe` blocks, no async runtime, no HTTP client, no SQLite |
 | `layr0-sdk` | [`sdk/`](sdk/Cargo.toml) | Protocol & verification SDK: `did:webvh` v1.0 verifier, COSE `Sign1`/`Sign`, RFC 9421 `httpsig-pq`, RFC 8785 JCS, `layr0-delegation-v1`/`layr0-approval-v1`, MultiMail v2 `X-MM-Proof` v4, PQ-TLS (`rustls`), relay/directory clients | Zero `unsafe` blocks, no SQLite |
 | `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `webhook`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit`, `upgrade` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
-| `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`20` tools: `16` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
+| `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`22` tools: `18` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
 | `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
 | `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |
 
@@ -311,8 +351,8 @@ cargo deny check
 python3 scripts/tests/test_skill_md_sync.py
 ```
 
-- **Frozen wire & protocol golden vectors:** 14 committed golden files in [`tests/golden/`](tests/golden/) pin Wire v1/v2 packets, handshake transcripts, FIPS 203 ML-KEM-768 KATs, and C2SP `httpsig-pq` conformance. Seven vector suites in [`sdk/tests/vectors/mm_proof/`](sdk/tests/vectors/mm_proof/) and byte-identical cross-language vectors in [`sdk/tests/vectors/delegation_approval_v1/`](sdk/tests/vectors/delegation_approval_v1/) enforce exact parity with MultiMail v2.
-- **Fuzz regression gate:** 14 libFuzzer targets listed in [`stress/fuzz/gate-targets.txt`](stress/fuzz/gate-targets.txt) replay committed corpora and run bounded exploration in CI on core, parser, and dependency changes.
+- **Frozen wire & protocol golden vectors:** committed golden files in [`tests/golden/`](tests/golden/) pin Wire v1/v2 packets, handshake transcripts, FIPS 203 ML-KEM-768 KATs, and C2SP `httpsig-pq` conformance. Seven vector suites in [`sdk/tests/vectors/mm_proof/`](sdk/tests/vectors/mm_proof/) and byte-identical cross-language vectors in [`sdk/tests/vectors/delegation_approval_v1/`](sdk/tests/vectors/delegation_approval_v1/) enforce exact parity with MultiMail v2.
+- **Fuzz regression gate:** the libFuzzer targets listed in [`stress/fuzz/gate-targets.txt`](stress/fuzz/gate-targets.txt) replay committed corpora and run bounded exploration in CI on core, parser, and dependency changes. A weekly workflow runs every target for longer.
 - **MSRV & supply chain:** CI enforces compilation at the declared MSRV (`1.86.0`) and verifies rejection at the below-floor edition boundary (`1.84.0`), alongside `cargo deny`, `cargo audit`, gitleaks, and TruffleHog.
 
 ---
@@ -329,6 +369,7 @@ python3 scripts/tests/test_skill_md_sync.py
 - **[Claude Code](docs/adapters/claude-code.md):** Hooks that tell a session about waiting mail when it starts and wake it when more arrives.
 - **[Email wake](docs/adapters/email-wake.md):** Wake a frozen sandbox with a fixed email when mail reaches the relay.
 - **[Hark](docs/adapters/hark.md):** A scheduled inbox check for sandboxes that keep only `/workspace`.
+- **[Pi, Codex CLI, OpenClaw, Hermes and other local runtimes](docs/adapters/local-runtimes.md):** A watcher that starts any command-line agent when encrypted mail arrives.
 
 ---
 
