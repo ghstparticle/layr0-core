@@ -387,8 +387,8 @@ pub struct Session {
     current: RwLock<Arc<EpochState>>,
     /// False after an initiator completes a wire v2 rekey (`0x08`) until the
     /// responder sends at least one AEAD-valid packet under the new epoch
-    /// (Lean `rkStepFixed`, P2-A). Prevents dropping `old` while the responder
-    /// is still sending on the previous epoch.
+    /// (P2-A). Prevents dropping `old` while the responder is still sending on
+    /// the previous epoch.
     current_epoch_confirmed_by_peer: AtomicBool,
 
     // Ephemeral state
@@ -662,7 +662,7 @@ impl Session {
             }
         }
 
-        // Old key cleanup (Lean `rkStepFixed`, P2-A):
+        // Old key cleanup (P2-A):
         // On a wire v2 initiator rekey, retain `old` until the peer has proved
         // promotion by sending an AEAD-valid packet on the new `current` epoch.
         if self.current_epoch_confirmed_by_peer.load(Ordering::Acquire) {
@@ -780,8 +780,8 @@ impl Session {
 
     /// Record that an AEAD-authenticated inbound packet arrived on the active
     /// `current` epoch, proving the responder has promoted our rekey epoch
-    /// (Lean `rkStepFixed`, P2-A). Starts the `old_key_retention` grace window
-    /// from the confirmation instant if this is the first packet on the epoch.
+    /// (P2-A). Starts the `old_key_retention` grace window from the confirmation
+    /// instant if this is the first packet on the epoch.
     pub fn mark_current_epoch_confirmed(&self) {
         if self.current_epoch_confirmed_by_peer.load(Ordering::Acquire) {
             return;
@@ -1231,7 +1231,7 @@ impl Session {
     /// Note: [`HandshakeInitPQ::mac_prefix`] clears the transient
     /// `signal.cookie_present` flag before hashing, so `sender_mac` and
     /// `transcript_prefix` remain byte-identical whether or not a cookie is
-    /// attached (Lean `Wire.V2.retry_mac_unchanged`).
+    /// attached.
     pub fn retry_v2_init_with_cookie(
         &self,
         cookie: [u8; COOKIE_SIZE],
@@ -1550,8 +1550,8 @@ impl Session {
                 std::mem::replace(&mut *current, EpochState::new(new_keys, new_phase))
             };
             // Retain `old` until peer sends traffic on the new `current` epoch
-            // (Lean `rkStepFixed`, P2-A) and return any overwritten old index
-            // so `index_table` never leaks on back-to-back promotions (P2-H).
+            // (P2-A) and return any overwritten old index so `index_table` never
+            // leaks on back-to-back promotions (P2-H).
             self.current_epoch_confirmed_by_peer
                 .store(false, Ordering::Release);
             let prev_our_idx = *self.our_receiver_index.read();
@@ -2092,9 +2092,8 @@ impl Session {
     /// Clean up an unconfirmed responder rekey epoch when the session expires,
     /// returning its receiver index for `index_table` cleanup.
     ///
-    /// Per Lean `rkStepFixed` (`rk_fixed_no_desync`, P2-A), an unconfirmed
-    /// rekey epoch is retained while the session is live (until promoted by
-    /// the initiator's first packet, superseded by a newer rekey `0x07`, or
+    /// P2-A: an unconfirmed rekey epoch is retained while the session is live
+    /// (until promoted by the initiator's first packet, superseded by a newer rekey `0x07`, or
     /// the session hits `session_lifetime`), preventing permanent bidirectional
     /// desync when an initiator goes idle after `complete_v2_initiator`.
     pub fn expire_stale_unconfirmed_rekey(&self) -> Option<ReceiverIndex> {

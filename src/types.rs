@@ -185,7 +185,7 @@ impl SignalByte {
 
     /// Strict decoder for wire v2 (`0x07` / `0x08`) packets: rejects bytes
     /// with reserved bit 7 (`0x80`) set so accepted wire bytes match
-    /// authenticated bytes canonically (Lean `Wire.V2.signal_bit7_malleable`).
+    /// authenticated bytes canonically.
     pub fn decode_strict(byte: u8) -> crate::error::Result<Self> {
         if byte & 0x80 != 0 {
             return Err(crate::error::ProofNetError::MalformedPacket);

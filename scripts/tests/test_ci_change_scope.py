@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-change-scope.sh"
@@ -79,26 +78,6 @@ class ScopeTests(unittest.TestCase):
         code, flags = self.classify(paths=["docs/guide.md"], base_paths=["Cargo.lock"])
         self.assertEqual(code, 0)
         self.assertEqual(set(flags.values()), {"true"})
-
-    def test_manual_proof_drift_comparison_is_validated_before_infra_checkout(self):
-        repo = SCRIPT.parent.parent
-        workflow = (repo / ".github/workflows/ci.yml").read_text()
-        step = workflow.split("      - name: Validate drift comparison\n", 1)[1]
-        step = step.split("      - name: Checkout layr0-infra proofs\n", 1)[0]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-        base = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=repo, text=True).strip()
-        for value, expected in [("", False), ("invalid", False), ("f" * 40, False),
-                                (head, False), (head.upper(), False), (base, True)]:
-            result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=repo,
-                                    env=dict(os.environ, CI_DRIFT_BASE=value, GITHUB_SHA=head),
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode == 0, expected, value)
-        missing = subprocess.run(["bash", str(repo / "scripts/proof-drift.sh"),
-                                  "--base", "", "--head", head], cwd=repo,
-                                 capture_output=True, text=True)
-        self.assertEqual(missing.returncode, 2)
-        self.assertIn("--base and --head required", missing.stderr)
 
     def test_explicit_manual_and_schedule_run_all_optional_gates(self):
         for event in ["workflow_dispatch", "schedule"]:

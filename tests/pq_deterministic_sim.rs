@@ -1,17 +1,16 @@
 //! Deterministic simulation CI suite for Layr0 Wire v2 (PR1b).
 //!
-//! Covers all 7 counterexample scenarios surfaced by the Lean 4 formal
-//! verification (`KeyExchangeV2.lean` and `Wire.lean`) plus back-to-back
-//! promotion receiver-index cleanup (P2-H) and counter saturation (P2-E):
+//! Covers 7 known failure scenarios plus back-to-back promotion receiver-index
+//! cleanup (P2-H) and counter saturation (P2-E):
 //!
-//! 1. Idle-initiator rekey (P2-A / `rk_fixed_no_desync`)
-//! 2. Initial glare under one `PeerId` — all 24 interleavings (P2-B / `initial_glare_fixed_converges`)
-//! 3. Lost `0x08` during rekey recovery (P2-C / `lost_08_unrecoverable`)
-//! 4. Downgrade pin restart round-trip (P1-A / `pin_persistence_gap`, `pk_only_pin_not_exported`)
-//! 5. Clock step-back & saturation (P2-D / `clock_regression_lockout`, P2-E / `next_counter_saturates`)
-//! 6. Under-load spray: N=1,000 peers, 10,000 random 0x07s (P1-B / `cookie_does_not_bound_scan`)
-//! 7. SignalByte bit-7 fuzz on golden 0x07/0x08 vectors (P2-G / `signal_bit7_malleable`)
-//! 8. Back-to-back promotion receiver-index cleanup (P2-H / `index_leak`)
+//! 1. Idle-initiator rekey (P2-A)
+//! 2. Initial glare under one `PeerId` — all 24 interleavings (P2-B)
+//! 3. Lost `0x08` during rekey recovery (P2-C)
+//! 4. Downgrade pin restart round-trip (P1-A)
+//! 5. Clock step-back & saturation (P2-D, P2-E)
+//! 6. Under-load spray: N=1,000 peers, 10,000 random 0x07s (P1-B)
+//! 7. SignalByte bit-7 fuzz on golden 0x07/0x08 vectors (P2-G)
+//! 8. Back-to-back promotion receiver-index cleanup (P2-H)
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -182,7 +181,7 @@ fn establish_v2_pair(
     (alice, bob, alice_pk, bob_pk)
 }
 
-/// Scenario 1 (P2-A / `rk_fixed_no_desync`):
+/// Scenario 1 (P2-A):
 /// Idle-initiator rekey — drop all A->B data for 11 s, tick both every second.
 /// Both directions MUST remain live (no permanent desync), and once A->B resumes
 /// Bob promotes cleanly and Alice eventually cleans up the old epoch.
@@ -330,7 +329,7 @@ fn permutations(items: &[GlareEvent]) -> Vec<Vec<GlareEvent>> {
     out
 }
 
-/// Scenario 2 (P2-B / `initial_glare_fixed_converges`):
+/// Scenario 2 (P2-B):
 /// Simultaneous initial `0x07` glare under ONE `PeerId`: test ALL 24 delivery
 /// interleavings of A/B `0x07` and `0x08` and assert every single interleaving
 /// converges to live bidirectional encrypted traffic.
@@ -385,7 +384,7 @@ fn sim_2_initial_glare_all_24_interleavings_converge() {
         let mut resp_to_a: Option<Vec<u8>> = None;
         let mut resp_to_b: Option<Vec<u8>> = None;
 
-        // Run priority scheduler (exact mirror of Lean `sched gStepFixed prio 8 gGlare`).
+        // Run priority scheduler.
         for _ in 0..8 {
             let next_ev = prio.iter().copied().find(|ev| match ev {
                 GlareEvent::DeliverInitToB => init_to_b.is_some(),
@@ -438,7 +437,7 @@ fn sim_2_initial_glare_all_24_interleavings_converge() {
             }
         }
 
-        // Exact convergence check matching Lean `initial_glare_fixed_converges`:
+        // Every ordering must end with A `Upgraded` and B `ResponderUnconfirmed`:
         assert_eq!(
             a.peer_session_state(shared_peer_id),
             Some(SessionState::Upgraded),
@@ -467,7 +466,7 @@ fn sim_2_initial_glare_all_24_interleavings_converge() {
     }
 }
 
-/// Scenario 3 (P2-C / `lost_08_unrecoverable`):
+/// Scenario 3 (P2-C):
 /// Drop Bob's `0x08` during rekey, tick Alice through `RekeyDeadlineExpired`,
 /// regenerate a fresh `0x07` via `retry_v2_rekey`, and verify rekey completes.
 #[test]
@@ -564,7 +563,7 @@ fn sim_3_lost_0x08_in_rekey_recovers_with_fresh_counter_0x07() {
     );
 }
 
-/// Scenario 4 (P1-A / `pin_persistence_gap`, `pk_only_pin_not_exported`):
+/// Scenario 4 (P1-A):
 /// Pin, export, restart into fresh `SessionManager`, import, assert `add_peer`
 /// returns `DowngradeRejected` for BOTH DID+pubkey peers AND pubkey-only peers.
 #[test]
@@ -860,7 +859,7 @@ fn sim_5_clock_step_back_distinct_error_bounded_recovery_and_saturation() {
     let _ = alice_clock.current_unix_us();
 }
 
-/// Scenario 6 (P1-B / `cookie_does_not_bound_scan`, `cookie_first_never_worse`):
+/// Scenario 6 (P1-B):
 /// Register N = 1,000 known v2 peers, enable `under_load = true`, spray 10,000
 /// random unauthenticated `0x07` datagrams -> assert `HMAC count <= cookie checks`
 /// (in fact 0 peer HMACs computed!). Also verify legitimate peer with valid cookie
@@ -984,7 +983,7 @@ fn sim_6_under_load_spray_cookie_gate_runs_before_hmac_scan() {
     assert!(dir.hmac_check_count() <= dir.cookie_check_count());
 }
 
-/// Scenario 7 (P2-G / `signal_bit7_malleable`, `signal_decode_ignores_bit7`):
+/// Scenario 7 (P2-G):
 /// Flip bit 7 of byte 1 on committed golden `0x07` (with and without cookie)
 /// and `0x08` vectors -> v2 decoders MUST reject every bit-7-set alias!
 #[test]
@@ -1055,7 +1054,7 @@ fn sim_7_bit7_signal_byte_fuzz_rejected_on_golden_v2_vectors() {
     }
 }
 
-/// Scenario 8 (P2-H / `index_leak`):
+/// Scenario 8 (P2-H):
 /// Two back-to-back v2 rekey promotions within `OLD_KEY_RETENTION` (5 s) MUST
 /// immediately remove the displaced first epoch's `old_receiver_index` from
 /// `index_table` on BOTH initiator and responder — zero leaked routes.

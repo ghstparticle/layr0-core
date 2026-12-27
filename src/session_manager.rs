@@ -2288,10 +2288,9 @@ impl SessionManager {
             return Err(ProofNetError::InvalidSetupMac(init.sender_index.0));
         }
 
-        // P2-B: Deterministic simultaneous initial-handshake glare tiebreak
-        // (Lean `initial_glare_fixed_converges`). While `AwaitingConfirm` for
-        // the same peer, the lower static public key keeps initiator role and
-        // drops the peer's 0x07; the higher static public key yields.
+        // P2-B: Deterministic simultaneous initial-handshake glare tiebreak.
+        // While `AwaitingConfirm` for the same peer, the lower static public key
+        // keeps initiator role and drops the peer's 0x07; the higher static public key yields.
         if existing_awaiting_same_peer {
             if self.identity.public_key().as_bytes() < peer_public_key.as_bytes() {
                 tracing::warn!(
@@ -2646,7 +2645,7 @@ struct BurstState {
 }
 
 /// Cookie-first, source-address fast-path directory for inbound UDP wire v2
-/// `0x07 HandshakeInitPQ` packets (P1-B, Lean `KeyExchangeV2.macsCookieFirst`).
+/// `0x07 HandshakeInitPQ` packets (P1-B).
 ///
 /// DoS defenses:
 /// - Under load: verifies the stateless `0x05` cookie FIRST (zero peer HMACs on
@@ -2850,8 +2849,7 @@ impl V2PeerDirectory {
         let now = self.clock.monotonic_now();
 
         // P1-B: Cookie check FIRST when under load — ZERO per-peer HMACs on
-        // unauthenticated off-path spray (Lean `cookie_does_not_bound_scan` /
-        // `cookie_first_never_worse`).
+        // unauthenticated off-path spray.
         let under_load = cookies.is_under_load();
         let cookie_verified = if under_load {
             self.cookie_checks.fetch_add(1, Ordering::Relaxed);

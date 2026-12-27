@@ -183,9 +183,9 @@ Cloudflare Email Service treats `Message-ID` and `Date` as platform-controlled h
 
 ---
 
-## 6. Formal Invariants Table (PR4 Lean 4 Modeling Contract)
+## 6. Security Invariants
 
-The following security invariants are enforced in Rust (PR2) and form the authoritative specification for Lean 4 formalization (`UCAN.lean`, `IdentityV2.lean`) in PR4 (`layr0-infra`):
+The Rust implementation enforces the following invariants. The last column names the tests that cover each one:
 
 | ID | Invariant Statement | Enforcement Location | Verification Test |
 |---|---|---|---|

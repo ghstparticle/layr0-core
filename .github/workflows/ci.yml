@@ -6,15 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      run_infrastructure:
-        description: "Explicitly run private infrastructure proofs and proof-drift checks"
-        type: boolean
-        default: false
-      drift_base:
-        description: "Ancestor commit SHA required when run_infrastructure is true"
-        type: string
-        required: false
 
 # U4 (plan 2026-07-01-001): least-privilege before the repo flips public — a
 # fork PR must never run with write scope. Jobs needing more must declare it
@@ -150,46 +141,6 @@ jobs:
             }
           fi
 
-  lean4-proofs:
-    name: Lean 4 formal proofs (layr0-infra)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_infrastructure && (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
-    runs-on: ubuntu-latest
-    continue-on-error: false
-    steps:
-      # Install a reviewed release before introducing private checkout access.
-      - name: Install pinned elan release
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/elan-v4.2.4.tar.gz"
-          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            https://github.com/leanprover/elan/releases/download/v4.2.4/elan-x86_64-unknown-linux-gnu.tar.gz \
-            --output "$archive"
-          printf '%s  %s\n' 42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63 "$archive" | sha256sum --check --strict
-          mkdir -p "$RUNNER_TEMP/elan-v4.2.4"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/elan-v4.2.4"
-          "$RUNNER_TEMP/elan-v4.2.4/elan-init" -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Checkout layr0-infra
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          repository: multimail-dev/layr0-infra
-          token: ${{ secrets.LAYR0_INFRA_TOKEN }}
-          persist-credentials: false
-          path: layr0-infra
-      # Private build outputs must not be saved in the public core repo's cache.
-      - name: Build proofs
-        working-directory: layr0-infra/proofs
-        run: lake build
-      - name: Verify no sorry
-        working-directory: layr0-infra/proofs
-        run: |
-          if grep -rn "sorry" Layr0/*.lean Layr0.lean; then exit 1; fi
-      - name: Verify no axiom
-        working-directory: layr0-infra/proofs
-        run: |
-          if grep -rn "^axiom " Layr0/*.lean Layr0.lean; then exit 1; fi
-
   # Replay corpus on SDK/agent changes. Core/parser, dependency, harness or CI
   # changes keep pre-merge exploration; relevant main/manual runs do so too.
   fuzz-gate:
@@ -244,53 +195,3 @@ jobs:
             echo "::endgroup::"
           done < stress/fuzz/gate-targets.txt
           [ "$fails" -eq 0 ] || { echo "$fails fuzz target(s) failed"; exit 1; }
-
-  proof-drift-gate:
-    name: Proof-drift gate
-    # Private infra access is opt-in manual validation, never an ordinary PR job.
-    if: github.event_name == 'workflow_dispatch' && inputs.run_infrastructure && (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
-    runs-on: ubuntu-latest
-    continue-on-error: false
-    env:
-      # WARN soak (GHST-672 Phase 2). Flip to "enforce" in Phase 3 after the
-      # warn window clears false positives. Kill-switch: vars.PROOF_DRIFT_GATE.
-      DRIFT_MODE: warn
-    steps:
-      - name: Checkout layr0-core (full history for stamp-SHA diffs)
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Validate drift comparison
-        env:
-          CI_DRIFT_BASE: ${{ inputs.drift_base }}
-        run: |
-          [[ "$CI_DRIFT_BASE" =~ ^[[:xdigit:]]{40}$ ]] || {
-            echo "::error::run_infrastructure requires a drift_base commit SHA"
-            exit 1
-          }
-          drift_base="$(git rev-parse --verify "${CI_DRIFT_BASE}^{commit}")"
-          git merge-base --is-ancestor "$drift_base" "$GITHUB_SHA"
-          [ "$drift_base" != "$GITHUB_SHA" ] || {
-            echo "::error::drift_base must precede the dispatched head"
-            exit 1
-          }
-      - name: Checkout layr0-infra proofs
-        uses: actions/checkout@v5
-        with:
-          repository: multimail-dev/layr0-infra
-          token: ${{ secrets.LAYR0_INFRA_TOKEN }}
-          path: layr0-infra
-      - name: Validate manifest <-> stamps
-        run: ./scripts/proof-drift.sh --check-config --proofs-dir layr0-infra/proofs/Layr0
-      - name: Detect proof drift
-        # PR_BODY passed via env (not inline) to avoid shell injection from PR text.
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-          BASE_SHA: ${{ inputs.drift_base }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          ./scripts/proof-drift.sh \
-            --base "$BASE_SHA" --head "$HEAD_SHA" \
-            --proofs-dir layr0-infra/proofs/Layr0 \
-            --mode "$DRIFT_MODE" \
-            --trailer "${PR_BODY:-}"

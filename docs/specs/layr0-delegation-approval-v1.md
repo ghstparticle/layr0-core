@@ -161,7 +161,7 @@ A delegation chain `[d_0, d_1, ..., d_{k-1}]` (where `d_0` is the leaf and `d_{k
      - If `ps.max_per_hour !== undefined`, then `cs.max_per_hour !== undefined` and `cs.max_per_hour <= ps.max_per_hour`.
      - If `ps.max_per_day !== undefined`, then `cs.max_per_day !== undefined` and `cs.max_per_day <= ps.max_per_day`.
 
-By transitivity (formally proved in `lean/MultiMailV2/DelegationApproval.lean`), valid chains guarantee:
+By transitivity, valid chains guarantee:
 - `scopesSubset(leaf.scopes, root.scopes)`
 - `root.not_before <= leaf.not_before <= leaf.expires_at <= root.expires_at`
 - Acyclicity and `1 <= depth <= 4`.
@@ -279,20 +279,3 @@ The follow-up Rust implementation in `layr0-core` MUST pass every vector byte-fo
 - Standard `SHA-256` lowercase hex digests
 - Strict `base64url` no-pad (`URL_SAFE_NO_PAD`) and base58btc multihash `kid` verification
 - Fail-closed `#[serde(deny_unknown_fields)]` plus duplicate-key rejection on JSON parse.
-
----
-
-## 7. Formal Verification (`lean/MultiMailV2/DelegationApproval.lean`)
-
-The core structural invariants are formally proved inside the Lean 4 kernel with zero `sorry`, zero `native_decide`, and standard axioms only (`propext`, `Classical.choice`, `Quot.sound`):
-
-- `MultiMailV2.scope_attenuates_trans` (T1) — Preorder transitivity of capability, approval, monetary, and rate attenuation.
-- `MultiMailV2.chain_scope_attenuation_monotone` (T1) — Valid multi-hop chain implies leaf scopes ⊆ root owner scopes.
-- `MultiMailV2.chain_window_attenuation_monotone` (T1) — Valid multi-hop chain implies leaf `[not_before, expires_at]` ⊆ root owner `[not_before, expires_at]`.
-- `MultiMailV2.chain_bounded_depth_and_acyclic` (T1) — Valid chain has `1 ≤ depth ≤ 4` and strictly duplicate-free (acyclic) `prf` digests.
-- `MultiMailV2.prf_walk_rejects_cycle_and_overflow` (T1) — Bounded recursive `prf` walk terminates within 4 steps, rejects cycles and depth > 4, and only accepts valid acyclic chains.
-- `MultiMailV2.approval_digest_binding_sound` (T1) — Over executable `verifyApprovalBool`, an approval for `action_digest_1` NEVER authorizes `action_digest_2 ≠ action_digest_1`.
-- `MultiMailV2.approval_agent_binding_sound` (T1) — Over executable `verifyApprovalBool`, an approval for `agent_1` binds `leaf.subject` and NEVER authorizes `agent_2 ≠ agent_1`.
-- `MultiMailV2.approval_root_owner_and_no_escalation` (T1) — Over executable `verifyApprovalBool` with multi-root `trustedRoots`, every accepted approval binds `owner_did = root.issuer ∈ trustedRoots` (rejecting any other trusted root), binds `action_kind ↔ reqCap`, enforces an active delegation window, and NEVER escalates beyond root owner scope authority.
-- `MultiMailV2.approval_nonce_replay_rejected` (T1) — After executable `consumeApprovalNonce` succeeds, both `verifyApprovalBool` and `consumeApprovalNonce` reject any replay of that nonce.
-- `MultiMailV2.approval_expired_delegation_rejected` (T1) — Over executable `verifyApprovalBool`, an inactive/expired delegation window at `now ± skew` is unconditionally rejected even when the approval itself is unexpired.

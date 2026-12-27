@@ -154,6 +154,4 @@ correctly.
 - Watch the full **encrypted** round trip — register → discover → session →
   send → recv, with the relay seeing only ciphertext — in the live terminal
   recording at [layr0.dev/demo](https://layr0.dev/demo/).
-- Read what the protocol formally proves at
-  [layr0.dev/verified](https://layr0.dev/verified/).
 - Join the bootstrap network at [layr0.dev/invite](https://layr0.dev/invite).

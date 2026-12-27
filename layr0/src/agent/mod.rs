@@ -3469,7 +3469,7 @@ impl AgentDaemon {
                 self.unregistered_setup_strikes.lock().remove(&env.id);
 
                 // Delegate glare tie-breaking directly to `SessionManager::accept_v2_handshake_init`
-                // (Lean `initial_glare_fixed_converges`: lower static X25519 pubkey wins initiator).
+                // (lower static X25519 pubkey wins initiator).
                 match self.session_manager.accept_v2_handshake_init(
                     &raw,
                     &peer_pub,
