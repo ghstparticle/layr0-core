@@ -324,7 +324,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 | `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
 | `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |
 
-The workspace also includes an unpublished `reference-agent` binary ([`reference-agent/`](reference-agent/Cargo.toml)) used by end-to-end CI workflows.
+The workspace also includes an unpublished `reference-agent` binary ([`reference-agent/`](reference-agent/Cargo.toml)) used by the manually dispatched live release check.
 
 ---
 
@@ -336,7 +336,8 @@ Reproducible verification gates enforced in CI ([`.github/workflows/ci.yml`](.gi
 
 ```sh
 # 1. Full workspace unit, integration, golden-vector, and CLI tests + lints
-cargo test --workspace --locked
+cargo nextest run --workspace --locked   # or: cargo test --workspace --locked
+cargo test --workspace --doc --locked    # nextest does not run doctests
 cargo clippy --workspace -- -D warnings
 cargo fmt --all -- --check
 

@@ -1351,6 +1351,7 @@ const STATELESS: &[&str] = &["--mcp-protocol", "stateless"];
 /// each answering per its own mode, plus the stdio spellings of both.
 #[test]
 fn dual_and_stateless_modes_are_independently_runnable() {
+    layr0_sdk::install_pq_tls_provider();
     // stdio, dual (default): the legacy handshake succeeds.
     let dual = stdio_call(
         "modes-dual-stdio",

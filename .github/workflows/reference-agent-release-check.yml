@@ -26,8 +26,8 @@ jobs:
     # Note for contributors: this test hits live relay.layr0.dev and
     # directory.layr0.dev, registering fixed allowlisted staging test
     # identities. If the staging infrastructure is down, this test will fail.
-    # Live staging and secrets are separate from ordinary PR gating. Keep the
-    # existing nightly coverage and allow explicit manual validation.
+    # Live staging and secrets are separate from ordinary PR gating. This manual
+    # check is the only workflow that runs the live test.
     if: github.event_name == 'workflow_dispatch' && inputs.confirm_reserved_pair
     runs-on: ubuntu-latest
     timeout-minutes: 10

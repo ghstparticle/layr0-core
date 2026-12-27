@@ -237,7 +237,7 @@ async fn register_card_or_panic(directory_url: &str, identity: &SigningIdentity,
 // -- U3: staging health + allowlist-drift preflight -------------------------
 //
 // An additive classification layer that runs *before* the round-trip and
-// labels its own failures so a red nightly is self-diagnosing: staging down
+// labels its own failures so a red live run is self-diagnosing: staging down
 // (`STAGING_UNREACHABLE`) vs an E2E DID dropped from the allowlist
 // (`DID_NOT_ALLOWLISTED`) vs a real transport regression (which only the
 // round-trip below can produce). It NEVER substitutes for the round-trip

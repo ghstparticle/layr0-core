@@ -1,0 +1,16 @@
+# These tests assert a wall-clock bound of 500 ms or less on rejecting hostile
+# input. Sharing the CPU with other tests can break the bound without a
+# regression, so each one runs alone. Keep the bounds as they are.
+[[profile.default.overrides]]
+filter = '''
+test(=malicious_500_proof_did_log_rejected_fast_without_stalling_health)
+| test(=r2_p1_a_rejects_1000_duplicate_assertion_methods_under_50ms)
+| test(=r2_p2_d_saturated_did_semaphores_fail_fast_with_503)
+| test(=oversized_base58_did_fields_rejected_fast_end_to_end)
+| test(=oversized_sig_kid_is_rejected_before_quadratic_base58_decoding)
+| test(/::oversized_base58_keys_rejected_fast_before_decode$/)
+| test(/::oversized_multihash_and_scid_rejected_fast$/)
+| test(/::precheck_rejects_excessive_proofs_and_1000_duplicate_assertion_methods_fast$/)
+| test(/::oversized_base58_fields_fail_fast_in_precheck_and_decoders$/)
+'''
+threads-required = "num-test-threads"

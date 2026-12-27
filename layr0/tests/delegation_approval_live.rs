@@ -266,6 +266,30 @@ fn now_unix() -> u64 {
     Utc::now().timestamp().max(0) as u64
 }
 
+/// Waits until the relay holds `sender`'s `session_setup` for `recipient`, so that the
+/// recipient answers that handshake instead of starting its own at the same time.
+async fn wait_for_session_setup(relay: &RelayServer, sender: &str, recipient: &str) {
+    let store = &relay.state().store;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (msgs, _) = store
+            .list_messages(recipient.to_string(), 50, 4 * 1024 * 1024, 0)
+            .await
+            .unwrap();
+        if msgs
+            .iter()
+            .any(|m| m.msg_type == "session_setup" && m.from == sender)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "relay never received the session_setup from {sender}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn daemon_and_mcp_verify_multihop_delegation_and_approval_with_cross_restart_nonce_replay_and_forged_non_poisoning(
 ) {
@@ -862,7 +886,7 @@ async fn peer_messaging_wire_v2_and_sealed_pq_v1_auto_verify_and_stay_backward_c
             &mut alice_mcp,
         ),
         async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            wait_for_session_setup(&relay_srv, alice_id.did(), bob_id.did()).await;
             handle_tool_call(
                 "layr0_add_peer",
                 json!({

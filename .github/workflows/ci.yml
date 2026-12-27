@@ -73,7 +73,12 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Fetch locked dependencies for offline artifact checks
         run: cargo fetch --locked
-      - run: cargo test --workspace
+      - uses: taiki-e/install-action@16b05812d776ae1dfaabc8277e421fb6d2506419 # v2 (v2.82.7)
+        with:
+          tool: cargo-nextest@0.9.138
+      - run: cargo nextest run --workspace
+      # nextest does not run doctests.
+      - run: cargo test --workspace --doc
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo fmt --all -- --check
 

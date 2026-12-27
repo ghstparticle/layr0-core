@@ -170,6 +170,30 @@ fn setup_daemon_identity(
     (did, x25519_b64)
 }
 
+/// Waits until the relay holds `sender`'s `session_setup` for `recipient`, so that the
+/// recipient answers that handshake instead of starting its own at the same time.
+async fn wait_for_session_setup(relay: &RelayServer, sender: &str, recipient: &str) {
+    let store = &relay.state().store;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (msgs, _) = store
+            .list_messages(recipient.to_string(), 50, 4 * 1024 * 1024, 0)
+            .await
+            .unwrap();
+        if msgs
+            .iter()
+            .any(|m| m.msg_type == "session_setup" && m.from == sender)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "relay never received the session_setup from {sender}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn build_mcp_state_for_daemon(socket_path: &Path, did: &str, name: &str) -> AgentState {
     let bridge: Arc<dyn DaemonBridge> =
         Arc::new(SocketDaemonBridge::new(AgentClient::new(socket_path)));
@@ -281,8 +305,7 @@ async fn alice_bob_full_stack_e2e_wire_v2_over_relay_with_mcp_and_zero_knowledge
     }
 
     // 2. Both sides register each other via `layr0_add_peer` with NO UDP address (pure relay!).
-    //    Let Alice post 0x07 first so Bob accepts it synchronously during `layr0_add_peer`
-    //    without waking Bob's 60s background poller.
+    //    Alice posts 0x07 first and Bob answers it during `layr0_add_peer`.
     let (alice_add_res, bob_add_res) = tokio::join!(
         handle_tool_call(
             "layr0_add_peer",
@@ -293,7 +316,7 @@ async fn alice_bob_full_stack_e2e_wire_v2_over_relay_with_mcp_and_zero_knowledge
             &mut alice_mcp,
         ),
         async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            wait_for_session_setup(&relay_server, &alice_did, &bob_did).await;
             handle_tool_call(
                 "layr0_add_peer",
                 json!({
@@ -309,6 +332,14 @@ async fn alice_bob_full_stack_e2e_wire_v2_over_relay_with_mcp_and_zero_knowledge
     assert_eq!(alice_add["wire_version"], json!(2));
     let bob_add = bob_add_res.expect("Bob layr0_add_peer");
     assert_eq!(bob_add["wire_version"], json!(2));
+
+    // `layr0_add_peer` always wakes Bob's background poller once. That poll holds the relay
+    // poll lock, and this receive queues behind it, so once it returns Bob will not poll
+    // again for 60s and Alice's message stays in SQLite until step 5.
+    let bob_recv0 = handle_tool_call("layr0_receive", json!({}), &mut bob_mcp)
+        .await
+        .expect("Bob layr0_receive before Alice sends");
+    assert_eq!(bob_recv0["data"]["count"], json!(0));
 
     // 3. Alice sends Wire v2 encrypted payload to Bob over the HTTP v2 relay.
     let secret_a_to_b = "ALICE_TO_BOB_SUPER_SECRET_WIRE_V2_MLKEM768_PLAINTEXT_98765";
@@ -327,7 +358,7 @@ async fn alice_bob_full_stack_e2e_wire_v2_over_relay_with_mcp_and_zero_knowledge
     assert_eq!(send_a["encrypted"], json!(true));
 
     // 4. ZERO-KNOWLEDGE PROOF: inspect live SQLite database BEFORE Bob calls `layr0_receive`.
-    //    - Bob's background poller is sleeping for 60s, so the encrypted message row is still
+    //    - Bob's background poller is idle for 60s (see step 2), so the encrypted message row is still
     //      present in SQLite right after Alice sends.
     //    - The raw SQLite DB + WAL bytes and the stored payload MUST contain ZERO occurrence of
     //      the plaintext string!
@@ -2466,7 +2497,7 @@ async fn p2_r2_330_junk_message_flood_does_not_lose_alice_message() {
             &mut alice_mcp,
         ),
         async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            wait_for_session_setup(&relay_server, &alice_did, &bob_did).await;
             handle_tool_call(
                 "layr0_add_peer",
                 json!({ "peer_did": alice_did, "peer_x25519_pub_b64": alice_x25519 }),
@@ -4310,7 +4341,7 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
         peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
     };
     let (alice_conn, bob_conn) = tokio::join!(alice_client.call(&alice_connect_op), async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        wait_for_session_setup(&relay_server, &alice.did, &bob.did).await;
         bob_client
             .call(&AgentOp::Connect {
                 peer_did: alice.did.clone(),

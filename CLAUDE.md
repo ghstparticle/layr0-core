@@ -54,8 +54,9 @@ Seven members, listed in `Cargo.toml`:
 ## reference-agent
 
 The canonical A2A agent — one binary, one flow — used three ways: (1) the quickstart rendered on
-the layr0 site, (2) the live end-to-end integration test (`reference-agent-e2e.yml`; the workflow is
-currently disabled, so nothing runs it on a schedule), and (3) the time-to-first-message baseline.
+the layr0 site, (2) a live end-to-end test that is run by hand, locally or with
+`reference-agent-release-check.yml` (nothing runs it on a schedule), and (3) the
+time-to-first-message baseline.
 Flow: `register → discover → session → send → recv`, seven exit codes.
 
 ```bash
@@ -83,7 +84,9 @@ See [SECURITY.md](SECURITY.md) for the threat model and disclosure policy.
 
 ```bash
 cargo build --workspace
-cargo test --workspace          # every crate's tests (unit + integration)
+cargo test --workspace          # every crate's tests (unit + integration + doc)
+cargo nextest run --workspace   # what CI runs, in parallel; needs cargo-nextest, skips doctests
+cargo test --workspace --doc    # doctests, which CI runs separately
 cargo bench --bench hotpath     # crypto hot-path microbenchmarks
 cd python && maturin develop    # build + install the `layr0` Python bindings locally
 ```

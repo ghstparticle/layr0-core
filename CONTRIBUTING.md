@@ -12,7 +12,7 @@ Run these before opening a pull request:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace -- -D warnings
-cargo test --workspace --locked
+cargo test --workspace --locked   # or, as CI does: cargo nextest run --workspace && cargo test --workspace --doc
 cargo deny check
 ```
 
@@ -27,6 +27,8 @@ When touching `layr0` CLI subcommands, `layr0-mcp` tools, `layr0/install.sh`, or
 ```sh
 python3 scripts/tests/test_skill_md_sync.py
 ```
+
+CI runs the tests with [`cargo-nextest`](https://nexte.st), which starts a separate process for each test. A test must not depend on setup done by another test, and a `static` lock does not serialize tests there.
 
 ## Wire Compatibility & Protected Vectors
 

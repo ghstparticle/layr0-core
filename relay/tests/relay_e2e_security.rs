@@ -591,6 +591,33 @@ async fn unauthenticated_requests_never_populate_did_cache_and_allowlist_skips_f
     allow_server.shutdown().await.unwrap();
 }
 
+/// Sends one rejected signed request from an unrelated agent, so that first-use
+/// setup in this process is not counted by the timed request that follows.
+async fn warm_up_did_rejection(
+    dir: &MockDidDirectory,
+    dir_addr: SocketAddr,
+    client: &reqwest::Client,
+    base: &str,
+    now: u64,
+) {
+    let agent = create_test_agent(dir, dir_addr, "warm-up");
+    dir.publish("warm-up", "{}\n".to_string());
+    let resp = send_signed(
+        client,
+        "GET",
+        &format!("{base}/v2/messages"),
+        None,
+        b"",
+        agent.did(),
+        agent.mldsa65(),
+        now,
+        300,
+        "nonce-warm-up-01",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
 // ---------------------------------------------------------------------------
 // 3. P1-2: 500-proof CPU DoS log rejected in < 50ms without stalling /health
 // ---------------------------------------------------------------------------
@@ -627,6 +654,8 @@ async fn malicious_500_proof_did_log_rejected_fast_without_stalling_health() {
         .unwrap();
     let base = server.base_url();
     let client = test_http_client();
+
+    warm_up_did_rejection(&dir, dir_addr, &client, &base, clock.now_unix_secs()).await;
 
     let start = Instant::now();
     let resp = send_signed(
@@ -920,6 +949,8 @@ async fn r2_p1_a_rejects_1000_duplicate_assertion_methods_under_50ms() {
         .unwrap();
     let base = server.base_url();
     let client = test_http_client();
+
+    warm_up_did_rejection(&dir, dir_addr, &client, &base, clock.now_unix_secs()).await;
 
     let start = Instant::now();
     let resp = send_signed(
@@ -2419,6 +2450,8 @@ async fn oversized_base58_did_fields_rejected_fast_end_to_end() {
             }),
         ),
     ];
+
+    warm_up_did_rejection(&dir, dir_addr, &client, &base, clock.now_unix_secs()).await;
 
     for (idx, (label, entry_json)) in cases.iter().enumerate() {
         let scid = layr0_sdk::webvh::sha256_multihash_b58(format!("bs58-bomb-{idx}").as_bytes());

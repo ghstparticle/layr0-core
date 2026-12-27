@@ -3,8 +3,8 @@
 The canonical layr0 A2A agent. **One binary, one flow, seven exit codes.** Used three ways:
 
 1. **Quickstart** — what the Layr0 site renders verbatim. New users run it to prove their install works against staging.
-2. **CI integration test** — runs nightly or on explicit manual dispatch against production. Ordinary PRs run the local workspace tests without live staging. The test passes only if two allowlisted test identities complete an encrypted round-trip within the T2FM budget.
-3. **T2FM baseline source of truth** — emits one JSON line per run with stage-level timings. CI aggregates these.
+2. **Live integration test** — run by hand against production, either [locally](#running-the-e2e-test-locally) or by dispatching the `reference-agent-release-check` workflow. Nothing runs it on a schedule. Ordinary PRs run the local workspace tests without live staging. The test passes only if two allowlisted test identities complete an encrypted round-trip within the T2FM budget.
+3. **T2FM baseline source of truth** — emits one JSON line per run with stage-level timings. The release check uploads them as an artifact.
 
 If the reference-agent is broken, layr0 is broken. Treat regressions here as release blockers.
 
@@ -146,7 +146,7 @@ export E2E_BOB_SEED='...'
 cargo test -p reference-agent --test e2e -- --ignored staging_round_trip
 ```
 
-The test is marked `#[ignore]` so `cargo test` never hits the network unsolicited. CI runs it explicitly with two fixed allowlisted staging identities supplied through `E2E_ALICE_SEED` and `E2E_BOB_SEED`.
+The test is marked `#[ignore]` so `cargo test` never hits the network unsolicited. The manual `reference-agent-release-check` workflow runs it five times with two fixed allowlisted staging identities supplied through `E2E_ALICE_SEED` and `E2E_BOB_SEED`.
 
 ## Oversight modes
 
@@ -229,5 +229,5 @@ Regression coverage for these claims lives in `reference-agent/tests/e2e.rs` (`t
 
 - **Persistence.** Identity is fresh each run. Storing keys is the caller's job.
 - **Multi-peer.** Initiator mode dials exactly one peer. Server mode accepts many, but each session is independent.
-- **Retries.** One attempt per stage. If staging is flaky, the CI run surfaces it.
+- **Retries.** One attempt per stage. If staging is flaky, the live test surfaces it.
 - **Transport fallback.** WebSocket relay only. No direct UDP fallback.

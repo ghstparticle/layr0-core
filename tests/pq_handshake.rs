@@ -659,7 +659,8 @@ fn v2_handshake_deadline_reuses_upgrade_deadline() {
         Duration::from_millis(20),
         Duration::from_millis(60),
         Duration::from_millis(10),
-        Duration::from_millis(200),
+        // Long lifetime, so a slow run cannot expire the session first.
+        Duration::from_secs(60),
         2,
     )
     .unwrap();

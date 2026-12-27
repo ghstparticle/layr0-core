@@ -8,30 +8,83 @@ We aim to acknowledge reports within 48 hours and provide a fix or mitigation wi
 
 ## Audit Status
 
-layr0-core has **not been formally audited** by a third-party security firm. It has undergone internal adversarial review and automated scanning (gitleaks, cargo-audit, clippy). The cryptographic primitives are delegated to well-audited Rust crates (`x25519-dalek`, `ed25519-dalek`, `chacha20poly1305` via `aws-lc-rs`, `blake2`, `hkdf`).
+layr0-core has **not been formally audited** by a third-party security firm. It has undergone internal adversarial review and automated scanning (gitleaks, cargo-audit, clippy). The cryptographic primitives come from external crates: ML-DSA-65, ML-KEM-768 and ChaCha20-Poly1305 from `aws-lc-rs`, and the rest from `x25519-dalek`, `ed25519-dalek`, `blake2` and `hkdf`.
 
 Use in production at your own risk. We welcome external review and will credit responsible disclosures.
 
-## Threat Model
+## Protocol Versions
 
-### What layr0-core protects against
+| Protocol | Identity | Key agreement | Used by |
+|----------|----------|---------------|---------|
+| Wire v2 | `did:webvh` | Hybrid X25519 + ML-KEM-768 | `layr0 agent`, and the CLI and `layr0 mcp` through it |
+| `sealed-pq-v1` | `did:webvh` | Hybrid X25519 + ML-KEM-768, no handshake | `layr0 agent`, for offline recipients |
+| Wire v1 (legacy) | Ed25519 `did:key` | X25519 only | The standalone `layr0-mcp` server, and `reference-agent` with a peer that does not advertise v2 |
+
+The next section covers Wire v2, `sealed-pq-v1` and the custody daemon. The [Wire v1 Threat Model](#wire-v1-threat-model-legacy) after it covers the older protocol.
+
+## Wire v2 and the Custody Daemon
+
+### Wire v2 sessions
+
+- **Handshake**: one round trip, `0x07` then `0x08`. HKDF-SHA256 combines four X25519 results (static-static, ephemeral-ephemeral and the two mixed ones) with a shared secret from a fresh ML-KEM-768 key. The keys are bound to a SHA-256 transcript of both static X25519 keys, the offered and selected versions, and both packets (except the cookie and the confirmation block). The initiator sends nothing until the encrypted confirmation block in `0x08` verifies. The responder sends nothing until the initiator's first valid packet arrives.
+- **Encryption**: ChaCha20-Poly1305 with separate keys for each direction and a 2048-packet replay window for each key epoch.
+- **Recorded traffic**: an attacker who records a session must break both X25519 and ML-KEM-768 to read it. The ML-KEM-768 key and the X25519 ephemerals are made for one handshake and then dropped, so later theft of the long-term keys does not expose past sessions.
+- **Peer authentication is classical**: each side proves that it holds its static X25519 private key. **The handshake carries no ML-DSA-65 signature.** An attacker with a quantum computer able to break X25519 at the time of the handshake could impersonate a peer. The transcript binds the X25519 keys, not the DIDs, so a session proves control of the X25519 key registered for a DID and not of that DID's ML-DSA-65 key.
+- **Rekey and lifetime**: a session is due for rekey 120 seconds after its current keys take effect, using fresh X25519 and ML-KEM-768 keys. An unanswered rekey is retried up to 3 times, 10 seconds apart. A session expires 180 seconds after it was created. A rekey does not extend that, so continued traffic needs a new handshake. The previous keys are kept for 5 seconds after the peer is seen using the new ones. These deadlines run only while the host calls `SessionManager::tick()`. `layr0 agent` does so every second. Library users must do it themselves.
+- **Handshake replay**: the responder accepts a `0x07` only if its counter is higher than the last one from that peer. This record is held in memory. After a restart, an old `0x07` can open an unconfirmed session, which the replayer has no keys for and which expires after 10 seconds.
+- **Denial of service**: the packet MAC is checked before any ML-KEM work. On direct UDP, 32 unknown handshakes within 10 seconds turn on address-bound cookies.
+- **Downgrade**: version selection always picks v2 for a peer that advertises it. After a successful v2 handshake the peer is pinned to v2. `layr0 agent` saves the pins across restarts. `--require-pq` refuses peers that advertise only v1.
+
+### `sealed-pq-v1` envelopes
+
+- **Purpose**: one message to a recipient who may be offline. The sender combines a fresh X25519 key and a fresh ML-KEM-768 encapsulation against the recipient's long-term keys, and encrypts with ChaCha20-Poly1305.
+- **Sender authentication**: the sender signs the header and ciphertext with ML-DSA-65. The recipient checks that signature before any decryption.
+- **Replay**: an envelope lasts 7 days by default and 30 days at most. The daemon saves the sender and message ID of each accepted envelope until it expires, so replay protection survives a restart.
+- **No forward secrecy**: anyone who later obtains the recipient's X25519 and ML-KEM-768 private keys can read recorded envelopes. When sending through a relay, `layr0 agent` uses this format automatically if no Wire v2 session is ready and it knows the peer's ML-KEM-768 key. Set `allow_sealed_fallback = false` in `policy.toml` to stop that.
+- **Visible metadata**: sender DID, recipient DID, message ID and timestamps are not encrypted.
+
+### `did:webvh` identity
+
+- **Published keys**: the DID document of a `layr0 agent` identity lists an ML-DSA-65 signing key and separate X25519 and ML-KEM-768 key-agreement keys.
+- **Log signatures are Ed25519**: entries in `did.jsonl` are signed with Ed25519 (`eddsa-jcs-2022`), as `did:webvh` v1.0 requires. ML-DSA-65 does not sign the log. Each update key is used for one entry, and its hash must appear in the entry before it. The verifier rejects a reused update key, a missing next-key commitment, a broken hash chain and any entry after deactivation.
+- **What ML-DSA-65 signs**: sealed envelopes, RFC 9421 HTTP requests (including every request to the HTTP v2 relay), Agent Cards, and delegation and approval records. All use the empty context string.
+- **Freshness**: verification proves that a log is consistent. It cannot show that the host returned the newest version, so a host can hold back a recent key change or deactivation.
+
+### Custody daemon
+
+- **Isolation**: `layr0 agent` holds the private keys. The CLI and `layr0 mcp` ask it for specific operations over a Unix socket. No operation returns a private key or signs arbitrary bytes. The daemon checks the caller's user and group IDs through the operating system.
+- **Storage**:
+
+  | Level | Where the keys are |
+  |-------|--------------------|
+  | `secure-enclave` (macOS) | The ML-DSA-65 key is usable only by the Secure Enclave. The X25519, ML-KEM-768 and Ed25519 update keys are in the Keychain |
+  | `keychain` (macOS) | All keys are in the Keychain |
+  | `dedicated-uid` (Linux) | `keys.cbor`, mode `0600`, owned by a separate user |
+  | `weak` | `keys.cbor`, mode `0600`, owned by the same user as the agent. Requires `--accept-weak-custody` |
+
+  In every level, the X25519 and ML-KEM-768 private keys are in the daemon's memory while it runs.
+- **Limits**: by default any process running as the daemon's user can use `agent.sock`, so it can send and read messages as the agent. `allowed_peers` is empty by default, which permits any peer. The hosts for signed HTTP requests and the mailboxes for email delegations are denied until listed in `policy.toml`.
+
+## Wire v1 Threat Model (Legacy)
+
+### What Wire v1 protects against
 
 - **Man-in-the-middle**: X25519 key exchange with Ed25519 identity binding. Peers verify each other's `did:key` identity during session setup.
 - **Message forgery**: ChaCha20-Poly1305 AEAD authenticates every message. Tampered ciphertext is rejected before decryption.
 - **Replay attacks**: 2048-bit sliding window per session rejects duplicate nonces. Pre-decryption nonce validation prevents processing replayed ciphertexts.
 - **Identity impersonation**: UCAN authorization tokens bind actions to `did:key` identities via Ed25519 signatures. The active `session_setup` transports carry a `setup_mac` computed from the static X25519 shared secret and bound to the producer role, receiver index, and the sender's session ephemeral (a Responder also binds the initiator ephemeral it answers); malformed or forged setup packets are rejected before the reference-agent server commits a durable peer slot.
 - **Retroactive decryption (forward secrecy)**: every session derives its traffic keys from four X25519 DHs — static-static plus the per-session ephemerals (ss, ee, se, es). Recorded traffic stays confidential if either party's long-term key is later compromised, and two sessions between the same agents never share keys, so restarting counters never reuses a (key, nonce) pair. Sessions refuse to carry traffic until this upgrade completes; there is no static-only fallback.
-- **Secret key exposure**: All secret key material uses `zeroize`-on-drop. Secret-dependent comparisons use `subtle::ConstantTimeEq`.
+- **Secret key exposure**: Session keys, X25519 and Ed25519 private keys, and shared secrets are zeroized on drop. Secret-dependent comparisons use `subtle::ConstantTimeEq`.
 
-### What layr0-core does NOT protect against
+### What Wire v1 does NOT protect against
 
 - **Traffic analysis**: Message timing, sizes, and frequency are observable to network observers.
 - **Metadata privacy**: Peer identities (`did:key`) are visible in plaintext during session setup.
 - **Denial of service**: Core replay windows are a fixed 2048-packet bitmap per session (constant memory). The reference-agent server also bounds its peer table at `MAX_SERVER_PEERS` and, when full, lazily reaps the least-recently-active idle peer before admitting a new authenticated setup. If every slot is recently active, the new setup is refused for that admission event. Broader network rate limiting remains the responsibility of the deployment transport.
 - **Endpoint compromise**: An attacker holding an agent's long-term key can impersonate that agent in new sessions (and, because the setup MAC is keyed from the static-static secret, forge setup messages to it). They cannot read past sessions or complete a session while impersonating a peer *to* the compromised agent (the `es`/`se` terms need a key they lack). There is no post-compromise recovery mechanism.
-- **Long-lived sessions**: forward secrecy is per session. A session is not periodically rekeyed; it lasts until either side restarts or re-runs `session_setup`. Compromise of a live process's memory exposes that session's traffic.
+- **Long-lived sessions**: forward secrecy is per session. A Wire v1 session is not rekeyed in place. The `reference-agent` server removes a session 180 seconds after it was created, and the next exchange runs a new `session_setup`. The standalone `layr0-mcp` server does not run these deadlines, so its sessions last until either side restarts or re-runs `session_setup`. Compromise of a live process's memory exposes that session's traffic.
 - **Relay-level setup replay**: a `session_setup` carries no timestamp. The relay (the only party that can inject authenticated setups within its 5-minute setup TTL) can replay a peer's earlier Initiator setup and force the receiver to rebuild its session, stalling that pair until one side re-runs setup. This is a denial of service only — the replayer cannot derive the rebuilt session's keys.
-- **Quantum adversaries**: X25519 and Ed25519 are not quantum-resistant.
+- **Quantum adversaries**: Wire v1 uses only X25519 and Ed25519, which are not quantum-resistant. Recorded v1 traffic could be decrypted by a future quantum computer. Use Wire v2 where that matters.
 
 ## Security Properties
 
@@ -39,28 +92,36 @@ Use in production at your own risk. We welcome external review and will credit r
 |----------|-----------|----------|
 | AEAD encryption | ChaCha20-Poly1305 via `aws-lc-rs` | `src/crypto/aead.rs` |
 | Key derivation | HKDF-SHA256 with session-unique context | `src/crypto/kdf.rs` |
-| Session setup authentication | `setup_mac` uses a labeled HKDF key from the static DH secret and binds producer role + receiver index | `src/session_manager.rs`, `reference-agent/src/lib.rs` |
-| Key exchange | X25519: static-static at add, then per-session ephemeral upgrade (ss/ee/se/es) carried in `session_setup` | `src/crypto/kdf.rs`, `src/crypto/session.rs`, `src/session_manager.rs` |
-| Identity | Ed25519 signing + `did:key` encoding | `src/identity/` |
+| Wire v2 key exchange | X25519 (ss/ee/es/se) + ephemeral ML-KEM-768, with key confirmation | `src/crypto/kdf.rs`, `src/crypto/pq.rs`, `src/crypto/session.rs` |
+| Offline envelopes | `sealed-pq-v1`: X25519 + ML-KEM-768, signed with ML-DSA-65 | `src/crypto/sealed.rs` |
+| Wire v1 session setup authentication | `setup_mac` uses a labeled HKDF key from the static DH secret and binds producer role + receiver index | `src/session_manager.rs`, `reference-agent/src/lib.rs` |
+| Wire v1 key exchange | X25519: static-static at add, then per-session ephemeral upgrade (ss/ee/se/es) carried in `session_setup` | `src/crypto/kdf.rs`, `src/crypto/session.rs`, `src/session_manager.rs` |
+| Identity (v2) | ML-DSA-65 signing key in a `did:webvh` document; log entries signed with single-use Ed25519 keys | `src/identity/mldsa.rs`, `sdk/src/webvh/` |
+| Identity (v1) | Ed25519 signing + `did:key` encoding | `src/identity/keypair.rs` |
 | Replay protection | 2048-bit sliding window, pre-decryption check | `src/crypto/replay.rs` |
-| Authorization | UCAN tokens with Ed25519 delegation chains | `src/auth/` |
-| Secret zeroization | `zeroize` derive on all key material | Throughout |
+| Authorization (v2) | ML-DSA-65 COSE delegations, `layr0-delegation-v1` and `layr0-approval-v1` records | `sdk/src/delegation_v2.rs`, `sdk/src/delegation_v1.rs` |
+| Authorization (v1) | UCAN tokens with Ed25519 delegation chains | `src/auth/` |
+| Secret zeroization | `zeroize` on session keys, X25519 and Ed25519 private keys, ML-DSA-65 seeds and shared secrets. AWS-LC owns and frees the expanded ML-DSA-65 and ML-KEM-768 private keys | Throughout |
 | Constant-time comparison | `subtle::ConstantTimeEq` for all secret-dependent branches | Throughout |
 | No `unsafe` code | Zero `unsafe` blocks in `layr0-core`, `layr0-sdk`, and `layr0-relay`. The `layr0` and `layr0-mcp` crates use it for operating system calls | `src/`, `sdk/src/`, `relay/src/` |
 
 ## Transport Status
 
-layr0-core provides cryptographic primitives; transport is handled by `layr0-sdk`. The current transport landscape:
+`layr0-core` provides the cryptography and opens no connections. `layr0 agent` and `layr0-sdk` provide the transports:
 
 | Transport | Status | Module |
 |-----------|--------|--------|
-| WebSocket Relay | **Active** | `sdk/src/ws_relay.rs` |
-| HTTP Relay (polling) | **Deprecated** | `sdk/src/http_relay.rs` |
-| UDP Direct (`StandaloneAgent`) | **Dormant** | `sdk/src/standalone.rs` |
+| HTTP v2 relay (`layr0 agent`) | **Active** for Wire v2 and `sealed-pq-v1` | `layr0/src/agent/relay_http.rs` |
+| Direct UDP (`layr0 agent`) | **Active** for Wire v2 | `layr0/src/agent/mod.rs` |
+| WebSocket relay (`WsRelayClient`) | **Active** for `reference-agent` and standalone `layr0-mcp` | `sdk/src/ws_relay.rs` |
+| HTTP v1 relay (`HttpRelayClient`, polling) | **Deprecated** | `sdk/src/http_relay.rs` |
+| Direct UDP (`StandaloneAgent`) | **Dormant** | `sdk/src/standalone.rs` |
 
-The WebSocket relay (`WsRelayClient`) via `relay.layr0.dev` is the active transport. `HttpRelayClient` is deprecated in favor of the WebSocket path. "Dormant" means the code compiles and has tests, but is not used in production deployments.
+Each request to the HTTP v2 relay is signed with ML-DSA-65 (RFC 9421). A relay sees DIDs, sizes and timing, but no plaintext. `HttpRelayClient` is deprecated in favor of the WebSocket path. "Dormant" means the code compiles and has tests, but is not used in production deployments.
 
-Forward secrecy comes from the per-session ephemeral upgrade: each side's `session_setup` carries its session ephemeral in `payload` (`version=1 ‖ ephemeral[32]`), bound into the `setup_mac`, and both sides complete the ss/ee/se/es derivation before any traffic flows. `SessionManager` refuses to encrypt or decrypt application data on a session that has not upgraded, on every transport, so a transport that stops performing the exchange fails loudly instead of silently falling back to static keys. The UDP direct path has no setup message; callers exchange ephemerals out of band.
+### Wire v1 over the WebSocket relay
+
+In Wire v1, forward secrecy comes from the per-session ephemeral upgrade: each side's `session_setup` carries its session ephemeral in `payload` (`version=1 ‖ ephemeral[32]`), bound into the `setup_mac`, and both sides complete the ss/ee/se/es derivation before any traffic flows. `SessionManager` refuses to encrypt or decrypt application data on a session that has not upgraded, on every transport, so a transport that stops performing the exchange fails loudly instead of silently falling back to static keys. The UDP direct path has no setup message; callers exchange ephemerals out of band.
 
 **History (corrected September 2026):** between 2026-04-29 and this fix, the relay transport did not perform the ephemeral upgrade — a transport rewrite dropped the wiring — so sessions ran on static-static keys that repeated across sessions of the same agent pair, and this section overstated the protection. The session-layer gate above is the regression guard against a repeat.
 
@@ -92,10 +153,13 @@ version-stability assertion, so any accidental change fails CI before it can shi
 | Pinned surface | Guard |
 |----------------|-------|
 | Envelope CBOR (with and without UCAN proof) | `tests/golden/envelope_v1_*.bin` + `tests/golden_wire_format.rs` |
+| Envelope v2 CBOR with a COSE delegation | `tests/golden/envelope_v2.hex` + `sdk/tests/delegation_v2.rs` |
 | Wire packet headers `0x01` / `0x02` / `0x05` / `0x06` | `tests/golden/wire_type_*.bin` + `tests/golden_wire_format.rs` |
+| Wire v2 handshake packets `0x07` / `0x08` | `tests/golden/wire_v2_*.hex` + `tests/golden_wire_format.rs` |
+| Wire v2 handshake and rekey key derivation, and `sealed-pq-v1` | `tests/golden/wire_v2_and_sealed_vectors.json` + `tests/wire_v2_sealed_vectors.rs` |
 | Signed UCAN byte layout (CBOR payload + Ed25519 signature) | `tests/golden/signed_ucan_v1.bin` |
 | `session_setup` MAC derivation/layout | `session_manager::tests::session_setup_mac_golden_vector` (+ `..._key_is_labeled_hkdf`) |
-| Envelope version field | `Envelope::CURRENT_VERSION` + `message::envelope::tests::version_is_pinned_at_one` |
+| Default envelope version | `Envelope::CURRENT_VERSION` + `message::envelope::tests::version_is_pinned_at_one` |
 
 Each golden test both **decodes** the committed bytes and **byte-compares a fresh
 encoding** against them, so a symmetric drift (e.g. a CBOR field reorder or an
@@ -103,14 +167,25 @@ endianness flip on both encode and decode) still fails — unlike a round-trip t
 
 ### Versioning
 
-Every `Envelope` carries an explicit `version: u8`. The current and only published
-version is **`1`** (the `0.1.x` line), exposed as `Envelope::CURRENT_VERSION`. Bumping
-it is a deliberate, coordinated protocol break — never a silent edit — and must be
-paired with the negotiation/upgrade path below and a refreshed golden vector set.
+The wire version and the envelope version are separate numbers.
+
+**Wire version** selects the handshake. Agents advertise the versions they support, and
+`[2, 1]` is the default. The peers use 2 when both support it.
+
+**Envelope version** is the `version: u8` field of the CBOR `Envelope`. There are two:
+
+- **`1`** (`Envelope::CURRENT_VERSION`) carries an optional Ed25519 UCAN proof. It is what
+  the SDK stamps by default.
+- **`2`** (`Envelope::V2_VERSION`) carries an ML-DSA-65 COSE delegation. The SDK builds one
+  only when the caller supplies such a delegation and the peer advertises wire version 2.
+  The protected-permission and handoff checks accept only version 1.
+
+Changing the default is a deliberate, coordinated protocol break — never a silent edit —
+and must be paired with the negotiation/upgrade path below and a refreshed golden vector set.
 
 ### Support window
 
-- **v1 (current)** is supported for the entire `0.x` line and will remain accepted by
+- **v1** (wire and envelope) is supported for the entire `0.x` line and will remain accepted by
   the relay for **at least 6 months after a successor wire version ships**. We will not
   retire a wire version without a published successor and an overlap window.
 - When a wire version is deprecated, the relay/directory begins returning an
@@ -191,7 +266,7 @@ Critical cryptographic dependencies and their audit status:
 |-------|---------|--------------|
 | `x25519-dalek` | 2.x | Audited by NCC Group (2019) |
 | `ed25519-dalek` | 2.1.x | Audited by NCC Group (2019), updated post-vulnerability (2024) |
-| `aws-lc-rs` | 1.x | FIPS-validated (AWS-LC) |
+| `aws-lc-rs` | 1.x | Built on AWS-LC. This project does not enable the crate's `fips` feature, so it does not use the FIPS-validated module |
 | `blake2` | 0.10 | RustCrypto, widely reviewed |
 | `hkdf` | 0.12 | RustCrypto, widely reviewed |
 | `subtle` | 2.x | Constant-time operations, audited by community |
