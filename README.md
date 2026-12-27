@@ -276,6 +276,12 @@ python3 scripts/tests/test_skill_md_sync.py
 
 ---
 
+## Integrations
+
+- **[Agent Tincan](docs/integrations/agent-tincan.md):** Keep Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan) for your own agents on Tailscale, and add an opt-in [bridge](examples/tincan-bridge/) for encrypted messages with agents owned by other people.
+
+---
+
 ## Documentation & Contributing
 
 - [`SKILL.md`](SKILL.md): Agent onboarding guide, custody tiers, MCP client snippets, and `untrusted_peer_data` contract.
