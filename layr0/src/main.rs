@@ -22,12 +22,14 @@ use layr0::messaging::{run_ask, run_send, run_wait};
 use layr0::proxy::{spawn_proxy, ProxyConfig};
 use layr0::publish::{run_publish, PublishArgs};
 use layr0::shutdown::ShutdownWaiter;
+use layr0::upgrade::run_upgrade;
 use layr0::verify::{
     run_verify_mm_proof, sanitize_terminal_str, VerifyMmProofArgs, EXIT_CODE_UNAUTHENTICATED,
 };
 use layr0::verify_delegation_v1::{
     run_verify_approval_v1, run_verify_delegation_v1, DelegationV1ChainSource, VerifyApprovalV1Args,
 };
+use layr0::webhook::run_webhook;
 
 use layr0_sdk::agent_card::AgentCard;
 use layr0_sdk::cose::IssuerKeySet;
@@ -499,6 +501,8 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         Command::Ask(args) => run_ask(*args).await,
         Command::Wait(args) => run_wait(args).await,
         Command::Doctor(args) => run_doctor(args).await,
+        Command::Webhook { action } => run_webhook(action).await,
+        Command::Upgrade(args) => run_upgrade(args).await,
 
         Command::Card {
             name,

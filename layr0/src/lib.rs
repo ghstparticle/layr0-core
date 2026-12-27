@@ -10,5 +10,7 @@ pub mod messaging;
 pub mod proxy;
 pub mod publish;
 pub mod shutdown;
+pub mod upgrade;
 pub mod verify;
 pub mod verify_delegation_v1;
+pub mod webhook;

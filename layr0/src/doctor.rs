@@ -16,6 +16,7 @@ use layr0_sdk::directory::DirectoryClient;
 use layr0_sdk::error::SdkError;
 use layr0_sdk::peer_did::ValidatedPeerDid;
 use layr0_sdk::webvh::fetch_active_did_log;
+use layr0_sdk::WakeMode;
 
 use crate::agent::ops::{AgentOp, AgentResponse};
 use crate::agent::relay_http::{
@@ -106,7 +107,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, Box<dyn Error>> {
     ];
     let own = running.or(on_disk.ok());
 
-    let (published, relay, card) = tokio::join!(
+    let (published, relay, (card, wake_mode)) = tokio::join!(
         check_published_keys(own.as_ref(), args.allow_insecure_local_did),
         check_relay(&args, daemon_relay.as_deref()),
         check_card(own.as_ref(), &args),
@@ -129,6 +130,7 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, Box<dyn Error>> {
         let report = json!({
             "healthy": healthy,
             "did": own.map(|o| o.did),
+            "wake_mode": wake_mode.map(|mode| mode.to_string()),
             "checks": checks,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -344,17 +346,24 @@ async fn check_relay(args: &DoctorArgs, daemon_relay: Option<&str>) -> Check {
     }
 }
 
-async fn check_card(own: Option<&OwnKeys>, args: &DoctorArgs) -> Check {
+/// Returns the check, and the wake mode that the published card advertises to senders.
+async fn check_card(own: Option<&OwnKeys>, args: &DoctorArgs) -> (Check, Option<WakeMode>) {
     const NAME: &str = "directory-card";
     let Some(own) = own else {
-        return Check::new(NAME, Status::Skip, "no identity to look up", "");
+        let skipped = Check::new(NAME, Status::Skip, "no identity to look up", "");
+        return (skipped, None);
     };
     let env = std::env::var("LAYR0_DIRECTORY_URL").ok();
     let url = resolve_directory_url(args.directory.as_deref(), env.as_deref());
     let register =
         format!("sign a card with `layr0 card` and POST it to {url}/cards through `layr0 proxy`");
     let client = DirectoryClient::new(url).with_insecure_local_did(args.allow_insecure_local_did);
-    match client.get_card(&own.did).await {
+    let entry = client.get_card(&own.did).await;
+    let wake_mode = entry
+        .as_ref()
+        .ok()
+        .and_then(DirectoryClient::card_wake_mode);
+    let check = match entry {
         Ok(entry) => match card_age_days(&entry) {
             Some(days) if days >= CARD_MAX_AGE_DAYS => Check::new(
                 NAME,
@@ -362,7 +371,10 @@ async fn check_card(own: Option<&OwnKeys>, args: &DoctorArgs) -> Check {
                 format!("card at {url} was last refreshed {days} days ago"),
                 &register,
             ),
-            _ => Check::ok(NAME, format!("card at {url} verifies")),
+            _ => {
+                let wakes = wake_mode.map_or(String::new(), |m| format!(", wake mode {m}"));
+                Check::ok(NAME, format!("card at {url} verifies{wakes}"))
+            }
         },
         Err(SdkError::DaemonError(e)) if e.starts_with("directory get_card returned 404") => Check::new(
             NAME,
@@ -376,7 +388,8 @@ async fn check_card(own: Option<&OwnKeys>, args: &DoctorArgs) -> Check {
             format!("card lookup at {url} failed: {e}"),
             "check the network and the directory URL; if the card does not verify, register it again",
         ),
-    }
+    };
+    (check, wake_mode)
 }
 
 /// Age by the directory's own timestamp, for directories that publish one. The public directory

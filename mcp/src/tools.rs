@@ -2034,7 +2034,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_discover",
-            "description": "Fetch a peer's Agent Card from the directory by DID and verify it. For did:webvh the card must be signed by the keys in the peer's verified did.jsonl log. Only the card is verified; fields next to it (badges, domain, reachable) are the directory's claims.",
+            "description": "Fetch a peer's Agent Card from the directory by DID and verify it. For did:webvh the card must be signed by the keys in the peer's verified did.jsonl log. Only the card is verified; fields next to it (badges, domain, reachable) are the directory's claims. wake_hint is present when the card says the peer is not always running.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "peer_did": { "type": "string", "description": "DID to discover (did:webvh:... or did:key:z...)" } },
@@ -2787,7 +2787,15 @@ pub async fn handle_tool_call(
                     .push(PeerEntry::new(did.to_string(), None, None));
             }
 
-            let result = json!({ "peer_did": did, "agent_card": card });
+            let mut result = json!({ "peer_did": did, "agent_card": card });
+            // Tells the model why a sleeping peer does not answer at once.
+            if let Some(hint) =
+                DirectoryClient::card_wake_mode(&card).and_then(|mode| mode.sender_hint())
+            {
+                result["wake_hint"] = json!(format!(
+                    "{hint}; send with \"sealed\": true and do not expect a prompt reply"
+                ));
+            }
             if state.wrap_untrusted_peer_data {
                 Ok(wrap_untrusted_peer_data(result))
             } else {

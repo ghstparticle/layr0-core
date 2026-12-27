@@ -8,11 +8,11 @@
 //! - Serves TWO strictly separated Unix domain sockets bound safely under `umask`:
 //!   1. `<state_dir>/agent.sock` ([`SocketChannel::Agent`]): serves `Status` (with
 //!      `pending_approvals` stripped!), `Connect`, `EnsurePeer`, `Send`, `Recv`, `RecvFrom`,
-//!      `WaitInbox`, `SignHttpRequest`, `IssueDelegation`, and `SignCard`. **Rejects** `Approve` and `WebvhUpdate`
-//!      with `operator_channel_required`!
+//!      `WaitInbox`, `SignHttpRequest`, `IssueDelegation`, and `SignCard`. **Rejects** `Approve`, `WebvhUpdate`
+//!      and the relay webhook ops with `operator_channel_required`!
 //!   2. `<state_dir>/operator.sock` ([`SocketChannel::Operator`], mode `0600`):
 //!      authorized exclusively for `operator_uids` (disjoint from `allowed_uids`),
-//!      serving `Status` (with full `pending_approvals`), `Approve`, and `WebvhUpdate`.
+//!      serving `Status` (with full `pending_approvals`), `Approve`, `WebvhUpdate`, and the webhook ops.
 
 pub mod approval_nonce;
 pub mod audit;
@@ -89,7 +89,8 @@ use crate::agent::owner_auth::{
 };
 use crate::agent::policy::{ApprovalId, ApprovalRegistry, PolicyConfig, PolicyDecision};
 use crate::agent::relay_http::{
-    BatchAckResult, DaemonRelayClient, RelayClientError, MAX_RELAY_ACK_BATCH, MAX_RELAY_POLL_BATCH,
+    BatchAckResult, DaemonRelayClient, RelayClientError, WebhookRequest, MAX_RELAY_ACK_BATCH,
+    MAX_RELAY_POLL_BATCH,
 };
 use crate::agent::sealed_replay::{SealedReplayCache, SealedReplayError};
 use crate::agent::socket::{
@@ -192,7 +193,8 @@ static UMASK_BIND_LOCK: Mutex<()> = Mutex::new(());
 pub enum SocketChannel {
     /// Agent/harness socket (`agent.sock`): no `Approve`, no `WebvhUpdate`, no approval IDs.
     Agent,
-    /// Operator-only socket (`operator.sock`, mode `0600`): `Status`, `Approve`, `WebvhUpdate`.
+    /// Operator-only socket (`operator.sock`, mode `0600`): also serves the ops in
+    /// [`AgentOp::requires_operator_channel`].
     Operator,
 }
 
@@ -1453,10 +1455,8 @@ impl AgentDaemon {
             };
         }
 
-        // P0 #1 & P1 #2: Operator-only ops (`Approve`, `WebvhUpdate`) are NEVER served on `agent.sock`!
-        if channel == SocketChannel::Agent
-            && matches!(op, AgentOp::Approve { .. } | AgentOp::WebvhUpdate { .. })
-        {
+        // P0 #1 & P1 #2: Operator-only ops are NEVER served on `agent.sock`!
+        if channel == SocketChannel::Agent && op.requires_operator_channel() {
             let _ = self.audit.record(
                 creds.pid,
                 creds.uid,
@@ -1757,6 +1757,16 @@ impl AgentDaemon {
                 }
             }
 
+            AgentOp::SetWebhook { url, secret } => {
+                self.op_webhook(creds, op_name, WebhookRequest::Set { url, secret })
+                    .await
+            }
+            AgentOp::ClearWebhook => self.op_webhook(creds, op_name, WebhookRequest::Clear).await,
+            AgentOp::WebhookStatus => {
+                self.op_webhook(creds, op_name, WebhookRequest::Status)
+                    .await
+            }
+
             AgentOp::WebvhUpdate {
                 action,
                 operator_secret,
@@ -2007,6 +2017,43 @@ impl AgentDaemon {
                     message: e.to_string(),
                 }
             }
+        }
+    }
+
+    /// Send one webhook request to the connected relay, signed inside custody.
+    async fn op_webhook(
+        &self,
+        creds: PeerCredentials,
+        op_name: &str,
+        request: WebhookRequest,
+    ) -> AgentResponse {
+        let fail = |code: &str, message: String| {
+            let _ = self
+                .audit
+                .record(creds.pid, creds.uid, op_name, "error", Some(&message));
+            AgentResponse::Error {
+                code: code.to_string(),
+                message,
+            }
+        };
+        let Some(relay) = self.current_relay_client() else {
+            return fail("relay_not_connected", "no relay is connected".to_string());
+        };
+        match relay.webhook(&self.identity, &request).await {
+            Ok(state) => {
+                let detail = format!("relay={} {}", relay.base_url(), request.audit_detail());
+                let _ = self
+                    .audit
+                    .record(creds.pid, creds.uid, op_name, "allowed", Some(&detail));
+                AgentResponse::Webhook {
+                    relay_url: relay.base_url().to_string(),
+                    registered: state.registered,
+                    url: state.url,
+                    consecutive_failures: state.consecutive_failures,
+                    disabled_until: state.disabled_until,
+                }
+            }
+            Err(e) => fail(e.daemon_error_code(), e.to_string()),
         }
     }
 

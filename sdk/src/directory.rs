@@ -5,6 +5,7 @@
 //! async throughout.
 
 use base64::Engine as _;
+use serde::Deserialize as _;
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 
@@ -19,7 +20,7 @@ use layr0_core::attestation::SignedAttestation;
 use layr0_core::identity::keypair::SigningIdentity;
 use layr0_core::identity::{MlDsa65KeyPair, VerifyingKeyAny};
 
-use crate::agent_card::AgentCard;
+use crate::agent_card::{AgentCard, WakeMode};
 use crate::cose::IssuerKeySet;
 use crate::error::{Result, SdkError};
 use crate::jcs::parse_json_no_duplicate_keys;
@@ -287,6 +288,13 @@ impl DirectoryClient {
     ///   v1 signature.
     pub async fn get_card(&self, did: &str) -> Result<Value> {
         Ok(self.fetch_verified_card(did).await?.0)
+    }
+
+    /// The wake mode in a card returned by [`Self::get_card`], which verified it as part of the
+    /// signed card. A `wake_mode` next to a wrapped card is the directory's claim and is ignored.
+    pub fn card_wake_mode(entry: &Value) -> Option<WakeMode> {
+        let mode = entry.get("card").unwrap_or(entry).get("wake_mode")?;
+        WakeMode::deserialize(mode).ok()
     }
 
     async fn fetch_verified_card(&self, did: &str) -> Result<(Value, AgentCard)> {

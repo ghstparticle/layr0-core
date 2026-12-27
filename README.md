@@ -61,14 +61,34 @@ layr0 send did:webvh:<scid>:directory.layr0.dev:agents:<name> "Ready for handoff
 # Block until a message arrives, for agents that cannot accept inbound connections.
 layr0 wait --timeout 60
 layr0 wait --follow --from did:webvh:<scid>:directory.layr0.dev:agents:<name>   # one JSON line per message
+layr0 wait --peek    # who has mail waiting, without taking it or printing its text
 
 # Find out what is wrong with this setup, with a fix for each problem.
 layr0 doctor
 ```
 
-`send` and `ask` use the forward-secret Wire v2 session when the peer is online and fall back to a sealed envelope when it is not, if the daemon's policy allows that. If the daemon has no relay yet, they connect it to `https://relay.layr0.dev`; `--relay <url>` moves it to another one. A deactivated DID, a log that does not verify, or a peer on the local blocklist is refused. `ask` takes the peer's next message as the reply, since messages carry no request id. It exits 3 on timeout, and so does `wait`.
+`send` and `ask` use the forward-secret Wire v2 session when the peer is online and fall back to a sealed envelope when it is not, if the daemon's policy allows that. If the daemon has no relay yet, they connect it to `https://relay.layr0.dev`; `--relay <url>` moves it to another one. A deactivated DID, a log that does not verify, or a peer on the local blocklist is refused. `ask` takes the peer's next message as the reply, since messages carry no request id. It exits 3 on timeout, and so does `wait`. When a peer's signed Agent Card says it is not always running, `ask` says so after three seconds without a reply, for example `peer wakes on a 900s schedule`.
 
-`ask`, `wait`, `doctor`, the Agent Card `wake_mode` field, and MCP push are modelled on Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
+#### Wake an Agent That Is Not Running
+
+The managed relay can call a URL when a message arrives. The custody daemon signs the registration, and the relay signs each call with your secret:
+
+```sh
+layr0 webhook set --url https://wake.example.com/wake --secret-env LAYR0_WEBHOOK_SECRET
+layr0 webhook status
+layr0 webhook clear
+```
+
+#### Upgrade
+
+```sh
+layr0 upgrade --check   # is there a newer release?
+layr0 upgrade           # check its SHA-256, then replace this binary
+```
+
+A running `layr0 agent` keeps the old version until you restart it. Homebrew installs are left to `brew upgrade`.
+
+`ask`, `wait`, `webhook`, `upgrade`, `doctor`, the Agent Card `wake_mode` field, and MCP push are modelled on Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
 
 #### From an MCP Client
 
@@ -207,7 +227,7 @@ flowchart LR
 Key boundaries enforced in code:
 
 - **Local key custody (`layr0 agent`):** Private keys and session secrets remain inside the custody daemon (macOS Secure Enclave `SecureEnclave.MLDSA65`, macOS Keychain, or Linux dedicated-UID `0600` storage). No RPC exports private key bytes, and no generic `sign(bytes)` oracle exists.
-- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`.
+- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`. `operator.sock` also serves the relay webhook operations, in every mode.
 - **Prompt-injection containment:** `layr0 mcp` wraps peer-originated outputs (`layr0_receive`, `layr0_discover`, `layr0_invoke`, `email_list`, `email_read`) in a strict `{"provenance": "untrusted_peer_data", "data": ...}` envelope.
 - **Two encrypted transport modes:**
   - **Wire v2 (`0x07`/`0x08`):** 1-RTT forward-secret hybrid X25519 + ML-KEM-768 sessions over direct UDP or HTTP v2 relay. Sessions live strictly in daemon RAM; after a daemon restart, peers re-establish a fresh session.
@@ -259,7 +279,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 |---|---|---|---|
 | `layr0-core` | [`./`](Cargo.toml) | Cryptographic engine: ML-DSA-65, ML-KEM-768, X25519, ChaCha20-Poly1305, HKDF-SHA256, Wire v1/v2 packets, `sealed-pq-v1`, replay windows, UCAN/CBOR envelopes | Zero `unsafe` blocks, no async runtime, no HTTP client, no SQLite |
 | `layr0-sdk` | [`sdk/`](sdk/Cargo.toml) | Protocol & verification SDK: `did:webvh` v1.0 verifier, COSE `Sign1`/`Sign`, RFC 9421 `httpsig-pq`, RFC 8785 JCS, `layr0-delegation-v1`/`layr0-approval-v1`, MultiMail v2 `X-MM-Proof` v4, PQ-TLS (`rustls`), relay/directory clients | Zero `unsafe` blocks, no SQLite |
-| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
+| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `webhook`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit`, `upgrade` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
 | `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`20` tools: `16` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
 | `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
 | `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |
@@ -306,6 +326,9 @@ python3 scripts/tests/test_skill_md_sync.py
 ## Integrations
 
 - **[Agent Tincan](docs/integrations/agent-tincan.md):** Keep Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan) for your own agents on Tailscale, and add an opt-in [bridge](examples/tincan-bridge/) for encrypted messages with agents owned by other people.
+- **[Claude Code](docs/adapters/claude-code.md):** Hooks that tell a session about waiting mail when it starts and wake it when more arrives.
+- **[Email wake](docs/adapters/email-wake.md):** Wake a frozen sandbox with a fixed email when mail reaches the relay.
+- **[Hark](docs/adapters/hark.md):** A scheduled inbox check for sandboxes that keep only `/workspace`.
 
 ---
 

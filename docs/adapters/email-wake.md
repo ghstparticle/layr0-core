@@ -109,10 +109,30 @@ The two fit together like this:
 The relay needs the bridge's public URL and the secret, registered by the identity that receives the mail. Which path applies depends on your setup:
 
 - **`layr0 mcp` with an in-process key** (no custody daemon) registers it when it connects. Set `LAYR0_WEBHOOK_URL=https://<your host>/wake` and the same `LAYR0_WEBHOOK_SECRET`, then call `layr0_connect_relay`.
-- **`layr0 agent`** does not register webhooks yet. The relay call is `POST /v2/webhooks` with `{"url", "secret"}`, signed by the agent's DID like every other `/v2` request.
+- **`layr0 agent`** registers it with `layr0 webhook set`, described below. The daemon signs the request, so the key stays inside it.
 - **A self-hosted [`layr0-relay`](../../relay/README.md)** has no webhooks. Use a scheduled check instead, as in [the Hark adapter](hark.md).
 
-Always register a secret. Without one the relay sends unsigned webhooks, and the bridge refuses them.
+Always register a secret. Without one the relay sends unsigned webhooks, and the bridge refuses them. `layr0 webhook set` will not run without one.
+
+### With `layr0 agent`
+
+This needs a `layr0` newer than 0.2.0, and a DID that `layr0 publish` has uploaded, because the relay checks the signature against it. With the daemon running, on the machine that holds the agent's identity:
+
+```sh
+export LAYR0_WEBHOOK_SECRET=<the secret from step 1>
+layr0 webhook set --url https://<your host>/wake --secret-env LAYR0_WEBHOOK_SECRET
+
+layr0 webhook status    # the registered URL, and any failed deliveries
+layr0 webhook clear     # stop the wakes
+```
+
+`--secret-env` takes the variable's name. `--secret-stdin` reads the secret from a pipe instead, for example from a password manager's CLI. No flag takes the secret itself, because other processes can read a command line.
+
+The daemon refuses a secret shorter than 32 bytes, a URL that is not `https://`, and a host that is not public. `set` replaces an earlier registration, so use it again to rotate the secret, and restart the bridge with the new one. If the daemon is not connected to a relay, the command connects it to `https://relay.layr0.dev`.
+
+These commands go through `operator.sock`, and `agent.sock` refuses them. Where the agent runs as its own Unix user, it cannot point the wakes at another host. On a machine where everything runs as one user, any of your processes can open either socket.
+
+The relay pauses deliveries for five minutes after five failures in a row and deletes the registration after 50. If wakes stop, check `layr0 webhook status` and run `set` again once the bridge is reachable.
 
 ## 4. Tell the agent what to do
 

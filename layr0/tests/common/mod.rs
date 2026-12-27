@@ -15,7 +15,7 @@ use layr0::agent::{AgentDaemon, AgentDaemonConfig, DaemonHandle};
 use layr0::custody::{CustodyIdentity, InitIdentityOptions, StateDirLock};
 use layr0_relay::config::RelayConfig;
 use layr0_relay::RelayServer;
-use layr0_sdk::AgentCard;
+use layr0_sdk::{AgentCard, WakeMode};
 
 /// Serves fixed bodies by path: `/cards/<did>` and `/agents/<name>/did.jsonl`.
 #[derive(Clone)]
@@ -60,6 +60,10 @@ impl Host {
 
     /// Create a custody identity in `dir`, then publish its log and its signed card.
     pub fn create_agent(&self, dir: &Path, name: &str) -> String {
+        self.create_agent_with(dir, name, None)
+    }
+
+    pub fn create_agent_with(&self, dir: &Path, name: &str, wake_mode: Option<WakeMode>) -> String {
         std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
         let lock = StateDirLock::acquire(dir).unwrap();
         let options = InitIdentityOptions {
@@ -83,7 +87,7 @@ impl Host {
             supported_message_types: vec![],
             groups: vec![],
             wire_versions: vec![2, 1],
-            wake_mode: None,
+            wake_mode,
             signature: None,
             signatures: vec![],
         };

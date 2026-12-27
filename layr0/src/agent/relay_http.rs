@@ -6,6 +6,7 @@
 //! - `POST /v2/send`
 //! - `GET /v2/messages?limit=N`
 //! - `POST /v2/messages/{id}/ack`
+//! - `POST`, `GET`, and `DELETE /v2/webhooks` (managed relay only)
 //!
 //! Security properties:
 //! - Authenticates every `/v2/*` request with pure ML-DSA-65 RFC 9421 `sig2` signed
@@ -36,6 +37,7 @@ use layr0_core::crypto::sealed::{SealedEnvelopeV1, SEALED_PQ_V1_RELAY_TYPE};
 use layr0_core::types::EncryptedPayload;
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HTTPSIG_MAX_REQUEST_TTL_SECS};
 
+use crate::agent::ops::WebhookSecret;
 use crate::custody::CustodyIdentity;
 use crate::verify::is_globally_routable_ip;
 
@@ -83,6 +85,14 @@ pub enum RelayClientError {
 
     #[error("invalid relay response: {0}")]
     Deserialization(String),
+
+    #[error("invalid webhook: {0}")]
+    InvalidWebhook(String),
+
+    #[error(
+        "this relay has no webhooks (HTTP {status}); a self-hosted layr0-relay does not offer them"
+    )]
+    WebhooksUnsupported { status: u16 },
 }
 
 impl RelayClientError {
@@ -92,6 +102,8 @@ impl RelayClientError {
             Self::InvalidUrl(_) => "invalid_relay_url",
             Self::SsrfBlocked(_) => "ssrf_blocked",
             Self::Signing(_) => "sign_failed",
+            Self::InvalidWebhook(_) => "invalid_webhook",
+            Self::WebhooksUnsupported { .. } => "webhooks_unsupported",
             Self::Transport(_) | Self::HttpStatus { .. } | Self::Deserialization(_) => {
                 "relay_error"
             }
@@ -168,6 +180,84 @@ struct RelayAckBatchReceipt {
     ok: bool,
     #[serde(default)]
     acked: usize,
+}
+
+/// Shortest webhook secret accepted, the same floor `wake-bridge.mjs` applies.
+pub const MIN_WEBHOOK_SECRET_BYTES: usize = 32;
+/// The relay refuses a registration body above 4 KiB. These two bounds stay under it.
+const MAX_WEBHOOK_SECRET_BYTES: usize = 512;
+const MAX_WEBHOOK_URL_BYTES: usize = 2048;
+
+/// One operation on `/v2/webhooks`.
+pub enum WebhookRequest {
+    Set { url: String, secret: WebhookSecret },
+    Clear,
+    Status,
+}
+
+impl WebhookRequest {
+    /// The origin only: the path of a webhook URL can hold a token.
+    pub fn audit_detail(&self) -> String {
+        match self {
+            Self::Set { url, .. } => match reqwest::Url::parse(url) {
+                Ok(url) => format!("webhook={}", url.origin().ascii_serialization()),
+                Err(_) => "webhook=invalid".to_string(),
+            },
+            Self::Clear => "webhook=none".to_string(),
+            Self::Status => "read".to_string(),
+        }
+    }
+}
+
+/// Registration as reported by `GET /v2/webhooks`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct RelayWebhookState {
+    pub registered: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: Option<u64>,
+    #[serde(default)]
+    pub disabled_until: Option<String>,
+}
+
+/// Refuse what the relay or the receiving bridge would refuse, with a reason. The relay answers
+/// only with a status code that reaches the user.
+fn validate_webhook(url: &str, secret: &str) -> Result<(), RelayClientError> {
+    let invalid = |reason: &str| Err(RelayClientError::InvalidWebhook(reason.to_string()));
+    if secret.len() < MIN_WEBHOOK_SECRET_BYTES {
+        return invalid(
+            "the secret must be at least 32 bytes; make one with `openssl rand -hex 32`",
+        );
+    }
+    if secret.len() > MAX_WEBHOOK_SECRET_BYTES {
+        return invalid("the secret must be at most 512 bytes");
+    }
+    if secret.chars().any(char::is_control) {
+        return invalid("the secret must be one line without control characters");
+    }
+    if url.len() > MAX_WEBHOOK_URL_BYTES {
+        return invalid("the URL must be at most 2048 bytes");
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return invalid("the URL cannot be parsed");
+    };
+    if parsed.scheme() != "https" {
+        return invalid("the URL must use https://");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return invalid("the URL must not contain credentials");
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    let public = match parse_ip_literal(host) {
+        Some(IpAddr::V6(_)) => return invalid("the URL must not use an IPv6 address"),
+        Some(ip) => is_globally_routable_ip(ip),
+        None => !is_forbidden_relay_hostname(host),
+    };
+    if !public {
+        return invalid("the relay must be able to reach the URL, so its host must be public");
+    }
+    Ok(())
 }
 
 /// Outcome of [`DaemonRelayClient::ack_batch`].
@@ -757,6 +847,48 @@ impl DaemonRelayClient {
         Ok(BatchAckResult::Acked(receipt.acked))
     }
 
+    /// Set, clear, or read this agent's webhook through authenticated `/v2/webhooks` calls, and
+    /// return the resulting registration.
+    pub async fn webhook(
+        &self,
+        identity: &RwLock<CustodyIdentity>,
+        request: &WebhookRequest,
+    ) -> Result<RelayWebhookState, RelayClientError> {
+        let (method, body) = match request {
+            WebhookRequest::Set { url, secret } => {
+                validate_webhook(url, secret.expose())?;
+                let body = json!({ "url": url, "secret": secret.expose() });
+                ("POST", body.to_string().into_bytes())
+            }
+            WebhookRequest::Clear => ("DELETE", Vec::new()),
+            WebhookRequest::Status => ("GET", Vec::new()),
+        };
+        let resp = self
+            .send_signed(identity, method, "/v2/webhooks", body)
+            .await?;
+        let status = resp.status().as_u16();
+        if matches!(status, 404 | 405) {
+            return Err(RelayClientError::WebhooksUnsupported { status });
+        }
+        if let WebhookRequest::Status = request {
+            return read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await;
+        }
+        let receipt: RelayAckReceipt = read_json_or_error(resp, MAX_CONTROL_RESPONSE_BYTES).await?;
+        if !receipt.ok {
+            return Err(RelayClientError::Deserialization(
+                "relay webhook request returned ok=false".to_string(),
+            ));
+        }
+        Ok(match request {
+            WebhookRequest::Set { url, .. } => RelayWebhookState {
+                registered: true,
+                url: Some(url.clone()),
+                ..Default::default()
+            },
+            _ => RelayWebhookState::default(),
+        })
+    }
+
     async fn send_signed(
         &self,
         identity: &RwLock<CustodyIdentity>,
@@ -923,6 +1055,47 @@ mod tests {
         assert!(normalize_relay_origin("https://relay.layr0.dev/#frag").is_err());
         assert!(normalize_relay_origin("https://user:pass@relay.layr0.dev").is_err());
         assert!(normalize_relay_origin("ftp://relay.layr0.dev").is_err());
+    }
+
+    #[test]
+    fn webhooks_need_a_public_https_url_and_a_long_secret() {
+        let secret = "s".repeat(MIN_WEBHOOK_SECRET_BYTES);
+        for url in [
+            "https://wake.example.com/wake/alice",
+            "https://wake.example.com:8443/",
+            "https://1.1.1.1/wake",
+        ] {
+            validate_webhook(url, &secret).unwrap();
+        }
+        for url in [
+            "http://wake.example.com/wake",
+            "ftp://wake.example.com",
+            "wake.example.com",
+            "https://user:pass@wake.example.com",
+            "https://localhost/wake",
+            "https://wake.internal/",
+            "https://127.0.0.1/wake",
+            "https://0x7f.1/wake",
+            "https://10.0.0.1/wake",
+            "https://[2606:4700::1111]/wake",
+        ] {
+            assert!(validate_webhook(url, &secret).is_err(), "{url}");
+        }
+        let long_url = format!("https://wake.example.com/{}", "a".repeat(2048));
+        assert!(validate_webhook(&long_url, &secret).is_err());
+        let ok_url = "https://wake.example.com/";
+        for secret in [&secret[1..], &"s".repeat(513), &format!("{secret}\nx")] {
+            assert!(validate_webhook(ok_url, secret).is_err());
+        }
+    }
+
+    #[test]
+    fn webhook_secret_and_url_path_stay_out_of_logs() {
+        let secret = WebhookSecret::new("hunter2-hunter2".to_string());
+        assert!(!format!("{secret:?}").contains("hunter2"));
+        let url = "https://wake.example.com/wake/token123".to_string();
+        let detail = WebhookRequest::Set { url, secret }.audit_detail();
+        assert_eq!(detail, "webhook=https://wake.example.com");
     }
 
     #[tokio::test]

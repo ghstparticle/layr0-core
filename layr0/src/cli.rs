@@ -169,6 +169,15 @@ pub enum Command {
     /// Check identity files, daemon, published keys, relay, directory card, and MCP binary
     Doctor(DoctorArgs),
 
+    /// Have the relay call a URL when a message arrives, to wake an agent that is not running
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookSubcommand,
+    },
+
+    /// Replace this binary with the latest release, after checking its SHA-256
+    Upgrade(UpgradeArgs),
+
     /// Typed signing operations delegated to `layr0 agent` (never exposes a generic sign(bytes) oracle)
     Sign {
         #[command(subcommand)]
@@ -302,6 +311,12 @@ pub struct WaitArgs {
     /// Keep going and print every message as one JSON line
     #[arg(long, default_value_t = false)]
     pub follow: bool,
+    /// Only report who has mail and how much. Prints no message text and leaves the messages queued
+    #[arg(long, default_value_t = false, conflicts_with_all = ["follow", "once"])]
+    pub peek: bool,
+    /// With --peek, ignore mail up to this `seq` from an earlier `--peek --json`
+    #[arg(long, default_value_t = 0, requires = "peek")]
+    pub after_seq: u64,
     #[command(flatten)]
     pub daemon: DaemonArgs,
 }
@@ -324,6 +339,78 @@ pub struct DoctorArgs {
     /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
     #[arg(long, default_value_t = false)]
     pub allow_insecure_local_did: bool,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WebhookSubcommand {
+    /// Register a URL, replacing an earlier one. The relay signs each call with HMAC-SHA256
+    Set {
+        /// Public https:// URL the relay calls when a message arrives
+        #[arg(long)]
+        url: String,
+        #[command(flatten)]
+        secret: WebhookSecretArgs,
+        #[command(flatten)]
+        operator: OperatorArgs,
+    },
+    /// Remove the registration
+    Clear {
+        #[command(flatten)]
+        operator: OperatorArgs,
+    },
+    /// Show the registered URL and whether deliveries are failing
+    Status {
+        #[command(flatten)]
+        operator: OperatorArgs,
+    },
+}
+
+/// Where the webhook secret is read from. There is no flag that takes the secret itself, because
+/// other processes can read command lines.
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct WebhookSecretArgs {
+    /// Name of the environment variable that holds the secret (at least 32 bytes)
+    #[arg(long, value_name = "VAR")]
+    pub secret_env: Option<String>,
+    /// Read the secret from standard input
+    #[arg(long, default_value_t = false)]
+    pub secret_stdin: bool,
+}
+
+/// How `webhook` reaches the custody daemon's operator socket and its relay.
+#[derive(Args, Debug)]
+pub struct OperatorArgs {
+    /// Relay origin URL. Switches the daemon to this relay if it is on another one
+    #[arg(long)]
+    pub relay: Option<String>,
+    /// Operator Unix socket path (default: $LAYR0_OPERATOR_SOCKET, then <state_dir>/operator.sock)
+    #[arg(long)]
+    pub operator_socket: Option<PathBuf>,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct UpgradeArgs {
+    /// Only report whether a newer release exists
+    #[arg(long, default_value_t = false)]
+    pub check: bool,
+    /// Install this version instead of the latest, even if it is older (e.g. 0.2.0)
+    #[arg(long)]
+    pub version: Option<String>,
+    /// GitHub repository to take releases from
+    #[arg(long, default_value = "ghstparticle/layr0-core")]
+    pub repo: String,
+    /// Releases API URL of a mirror. http:// is accepted strictly on loopback, for tests
+    #[arg(long)]
+    pub releases_base_url: Option<String>,
     /// Print machine-readable JSON output
     #[arg(long, default_value_t = false)]
     pub json: bool,

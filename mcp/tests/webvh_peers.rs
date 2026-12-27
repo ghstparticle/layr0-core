@@ -21,7 +21,7 @@ use layr0_mcp::tools::{
 };
 use layr0_sdk::identity_v2::IdentityV2;
 use layr0_sdk::webvh::{compute_jcs_entry_hash, PreRotatedUpdateKey};
-use layr0_sdk::AgentCard;
+use layr0_sdk::{AgentCard, WakeMode};
 
 const T0: &str = "2026-01-01T00:00:00Z";
 const T1: &str = "2026-01-01T00:00:01Z";
@@ -146,6 +146,10 @@ impl Host {
     }
 
     fn serve_card(&self, id: &IdentityV2) {
+        self.serve_card_with(id, None);
+    }
+
+    fn serve_card_with(&self, id: &IdentityV2, wake_mode: Option<WakeMode>) {
         let mut card = AgentCard {
             version: "1.0".into(),
             identity: id.did().into(),
@@ -157,7 +161,7 @@ impl Host {
             supported_message_types: vec![],
             groups: vec![],
             wire_versions: vec![2, 1],
-            wake_mode: None,
+            wake_mode,
             signature: None,
             signatures: vec![],
         };
@@ -446,6 +450,7 @@ async fn discover_then_send_opens_the_session_on_demand() {
         .await
         .unwrap();
     assert_eq!(found["agent_card"]["card"]["identity"], did);
+    assert!(found.get("wake_hint").is_none());
     let sent = call(&mut state, "layr0_send", message).await.unwrap();
     assert_eq!(sent["status"], "sent");
     assert_eq!(*bridge.connected.lock().unwrap(), [peer.expected()]);
@@ -456,6 +461,34 @@ async fn discover_then_send_opens_the_session_on_demand() {
     call(&mut state, "layr0_add_peer", args).await.unwrap();
     assert_eq!(state.peers.len(), 1);
     assert_eq!(state.peers[0].name.as_deref(), Some("Alice"));
+}
+
+#[tokio::test]
+async fn discover_says_when_a_peer_is_not_always_running() {
+    let host = Host::start().await;
+    let peer = Peer::publish(&host, "alice", true);
+    let (mut state, _) = host.state();
+    let args = json!({ "peer_did": peer.id.did() });
+
+    host.serve_card_with(&peer.id, Some(WakeMode::Scheduled { interval_secs: 900 }));
+    let requests = host.hits();
+    let found = call(&mut state, "layr0_discover", args.clone())
+        .await
+        .unwrap();
+    let hint = found["wake_hint"].as_str().unwrap();
+    assert!(hint.starts_with("peer wakes on a 900s schedule"), "{hint}");
+    // The card and the DID log, as before.
+    assert_eq!(host.hits() - requests, 2);
+
+    // A wake mode beside the signed card is only the directory's claim.
+    host.serve_card(&peer.id);
+    let path = format!("/cards/{}", peer.id.did().replace('%', "%25"));
+    let (_, body) = host.routes.lock().unwrap()[&path].clone();
+    let mut entry: Value = serde_json::from_str(&body).unwrap();
+    entry["wake_mode"] = json!({ "mode": "webhook" });
+    host.serve(&path, 200, entry.to_string());
+    let found = call(&mut state, "layr0_discover", args).await.unwrap();
+    assert!(found.get("wake_hint").is_none(), "{found}");
 }
 
 #[tokio::test]

@@ -50,6 +50,31 @@ pub enum WakeMode {
     },
 }
 
+/// The form [`WakeMode::from_str`](std::str::FromStr::from_str) parses.
+impl std::fmt::Display for WakeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlwaysOn => f.write_str("always-on"),
+            Self::Webhook => f.write_str("webhook"),
+            Self::Scheduled { interval_secs } => write!(f, "scheduled:{interval_secs}"),
+        }
+    }
+}
+
+impl WakeMode {
+    /// What a sender should know about a peer that is not always running. `None` for
+    /// [`WakeMode::AlwaysOn`]. Contains no text chosen by the peer.
+    pub fn sender_hint(&self) -> Option<String> {
+        match self {
+            Self::AlwaysOn => None,
+            Self::Webhook => Some("peer is asleep until a webhook wakes it".to_string()),
+            Self::Scheduled { interval_secs } => {
+                Some(format!("peer wakes on a {interval_secs}s schedule"))
+            }
+        }
+    }
+}
+
 impl std::str::FromStr for WakeMode {
     type Err = String;
 
@@ -472,6 +497,7 @@ mod tests {
             ),
         ] {
             assert_eq!(text.parse::<WakeMode>().unwrap(), mode);
+            assert_eq!(mode.to_string(), text);
             assert_eq!(serde_json::to_string(&mode).unwrap(), json);
             card.wake_mode = Some(mode);
             let round = serde_json::to_string(&card).unwrap();
@@ -481,6 +507,17 @@ mod tests {
         for bad in ["", "scheduled", "scheduled:0", "scheduled:x", "AlwaysOn"] {
             assert!(bad.parse::<WakeMode>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_sleeping_peers_get_a_sender_hint() {
+        assert_eq!(WakeMode::AlwaysOn.sender_hint(), None);
+        assert!(WakeMode::Webhook.sender_hint().unwrap().contains("webhook"));
+        let scheduled = WakeMode::Scheduled { interval_secs: 900 };
+        assert_eq!(
+            scheduled.sender_hint().unwrap(),
+            "peer wakes on a 900s schedule"
+        );
     }
 
     /// The exact bytes covered by both signature schemes before `wake_mode` existed.

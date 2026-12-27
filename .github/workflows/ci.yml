@@ -62,6 +62,21 @@ jobs:
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo fmt --all -- --check
 
+  # Adapter examples use only the Python and Node standard libraries.
+  adapters:
+    name: Adapter examples
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: python3 -m unittest discover -s examples/tincan-bridge
+      - run: python3 -m unittest discover -s examples/hark-cron
+      - run: python3 -m unittest discover -s examples/claude-code-wake
+      - run: node --test examples/email-wake-bridge/wake-bridge.test.mjs
+
   # Cross-runtime ML-DSA-65 differential interop (U12 / R15):
   # Proves Rust <-> Cloudflare workerd (webcrypto_modern_algorithms) in both directions
   # for raw ML-DSA-65 (empty ctx passes, non-empty ctx fails), COSE_Sign1, and RFC 9421 sig2.

@@ -42,11 +42,17 @@ thiserror = "2"
 parking_lot = "0.12"
 rand = "0.8"
 subtle = "2"
+# `layr0 upgrade`: unpack a verified release archive and swap the binary in place.
+flate2 = "1"
+semver = "1"
+tar = { version = "0.4", default-features = false }
+tempfile = "3.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3.8"
+# Mock relay and releases server in tests.
+axum = "0.8"
 proptest = "1.4"
 layr0-relay = { version = "0.2.0", path = "../relay" }

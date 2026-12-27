@@ -63,7 +63,7 @@ pub struct PolicyConfig {
     pub allowed_uids: Vec<u32>,
     /// Authorized Unix GIDs permitted to connect to `agent.sock` (e.g. `layr0-clients`).
     pub allowed_gids: Vec<u32>,
-    /// UIDs authorized to connect to `operator.sock` for `Approve` / `WebvhUpdate`.
+    /// UIDs authorized to connect to `operator.sock`.
     /// Empty means only the daemon's own effective UID is allowed.
     pub operator_uids: Vec<u32>,
     /// Allowed capability command prefixes for `IssueDelegation` (e.g. `["/email/", "/a2a/"]`).
@@ -229,7 +229,7 @@ impl PolicyConfig {
         self.allowed_uids.contains(&peer_uid) || self.allowed_gids.contains(&peer_gid)
     }
 
-    /// Check whether a socket caller is authorized on `operator.sock` for `Approve` / `WebvhUpdate`.
+    /// Check whether a socket caller is authorized on `operator.sock`.
     pub fn authorize_operator(&self, daemon_uid: u32, peer_uid: u32) -> bool {
         if self.operator_uids.is_empty() {
             peer_uid == daemon_uid

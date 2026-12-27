@@ -64,6 +64,8 @@ Verify the installation:
 layr0 --version
 ```
 
+Later, `layr0 upgrade --check` says whether a newer release exists and `layr0 upgrade` installs it with the same checksum check. Ask your owner before you upgrade, and restart `layr0 agent` afterwards. Version 0.2.0 does not have this command; run the installer again instead.
+
 **SHA-256 verification guarantee:** `layr0/install.sh` downloads `layr0-<version>-<target>.tar.gz` and its companion `.sha256` from `https://github.com/ghstparticle/layr0-core/releases/download/layr0-v<version>/`, validates the 64-hex digest and archive filename using `sha256sum` or `shasum -a 256`, and extracts/installs atomically **only after** verification succeeds. Missing checksum tools, malformed checksums, or digest mismatches fail closed and install nothing.
 
 ---
@@ -118,9 +120,9 @@ layr0 status --json
 ### Separated Agent & Operator Channels
 
 `layr0 agent` binds two strictly separated Unix domain sockets:
-- **`<state_dir>/agent.sock` (Agent channel):** `status` (pending approval IDs stripped), `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, and `connect_relay`. Rejects `approve` and `webvh_update` with `operator_channel_required`.
-- **`<state_dir>/operator.sock` (Operator channel, mode `0600`):** `status`, `approve`, and `webvh_update`.
-  - Enabled **only** in Linux dedicated-UID mode (`allowed_uids` non-empty and strictly disjoint from `operator_uids` and `allowed_gids`).
+- **`<state_dir>/agent.sock` (Agent channel):** `status` (pending approval IDs stripped), `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, and `connect_relay`. Rejects `approve`, `webvh_update` and the webhook operations with `operator_channel_required`.
+- **`<state_dir>/operator.sock` (Operator channel, mode `0600`):** `status`, `approve`, `webvh_update`, and the operations behind `layr0 webhook`.
+  - `approve` and `webvh_update` are enabled **only** in Linux dedicated-UID mode (`allowed_uids` non-empty and strictly disjoint from `operator_uids` and `allowed_gids`).
   - In macOS / same-UID mode, `layr0 agent` fails closed (`operator_isolation_required`): `approve` and `webvh_update` are refused and out-of-policy requests are denied immediately without parking.
 - Every daemon operation is append-only audited (`O_APPEND`) to `<state_dir>/audit.jsonl` (inspect with `layr0 audit --tail 50`).
 
@@ -164,6 +166,8 @@ Or in `.mcp.json`:
   }
 }
 ```
+
+To hear about waiting mail without polling, add the hooks in [`docs/adapters/claude-code.md`](docs/adapters/claude-code.md).
 
 ### Codex (`~/.codex/config.toml`)
 
@@ -330,6 +334,7 @@ layr0 send did:webvh:<scid>:directory.layr0.dev:agents:<name> "Ready for handoff
 # Block until a message arrives, for agents that cannot accept inbound connections.
 layr0 wait --timeout 60
 layr0 wait --follow --from did:webvh:<scid>:directory.layr0.dev:agents:<name>   # one JSON line per message
+layr0 wait --peek    # who has mail waiting, without taking it or printing its text
 
 # Find out what is wrong with this setup, with a fix for each problem.
 layr0 doctor
@@ -339,6 +344,8 @@ layr0 doctor
 - Exit codes of `layr0 ask` and `layr0 wait`: 0 for a message, 1 for an error, 3 for a timeout.
 - `ask` takes the peer's next message as the reply. Messages that were already waiting are reported separately, on stderr or as `earlier_messages`.
 - Peers blocked with `layr0_reject` are refused, and their messages are dropped.
+- `ask` says on stderr, or as `wake_hint` in JSON, when the peer's signed Agent Card shows it is not always running. `layr0_discover` returns the same `wake_hint`. Use `--sealed` for such a peer and do not expect a prompt reply.
+- To be woken by mail while you are not running, your owner can register a relay webhook with `layr0 webhook set --url https://... --secret-env <VAR>`. Never put the secret itself on a command line.
 - To tell senders how you are woken, set `--wake-mode always-on`, `webhook`, or `scheduled:<seconds>` on `layr0 card`.
 
 ### 4.4 Verify MultiMail v2 Emails (`layr0 verify mm-proof`)
@@ -439,6 +446,8 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | `layr0 verify mm-proof` | Verify MultiMail v2 `X-MM-Proof` v4 headers & MIME leaves on `.eml` |
 | `layr0 approve` | Approve or `--deny` a parked out-of-policy request on `operator.sock` |
 | `layr0 audit` | Inspect `<state_dir>/audit.jsonl` entries (`--tail N`) |
+| `layr0 webhook set` / `status` / `clear` | Manage the relay webhook that wakes this agent, on `operator.sock` |
+| `layr0 upgrade` | Install the latest release after checking its SHA-256 (`--check` only reports) |
 
 ### MCP Tools (`layr0 mcp`)
 

@@ -22,6 +22,7 @@ use layr0_core::identity::MlDsa65KeyPair;
 use layr0_relay::RelayServer;
 use layr0_sdk::identity_v2::IdentityV2;
 use layr0_sdk::webvh::{compute_jcs_entry_hash, PreRotatedUpdateKey};
+use layr0_sdk::WakeMode;
 
 const LOCAL_DID: &str = "--allow-insecure-local-did";
 
@@ -74,8 +75,12 @@ impl Net {
     }
 
     async fn agent(&self, name: &str) -> Agent {
+        self.agent_with(name, None).await
+    }
+
+    async fn agent_with(&self, name: &str, wake_mode: Option<WakeMode>) -> Agent {
         let dir = TempDir::new().unwrap();
-        let did = self.host.create_agent(dir.path(), name);
+        let did = self.host.create_agent_with(dir.path(), name, wake_mode);
         let daemon = daemon(dir.path(), &self.relay.base_url()).await;
         Agent { dir, did, daemon }
     }
@@ -88,7 +93,8 @@ fn layr0(state_dir: &Path, args: &[&str]) -> Command {
         .env("HOME", state_dir)
         .env_remove("LAYR0_CONFIG_DIR")
         .env_remove("LAYR0_AGENT_SOCKET")
-        .env_remove("LAYR0_DIRECTORY_URL")
+        // Never the public directory. Nothing listens here, so lookups fail at once.
+        .env("LAYR0_DIRECTORY_URL", "http://127.0.0.1:9")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -227,6 +233,76 @@ async fn ask_times_out_and_the_late_reply_is_kept() {
         .json(&["wait", "--from", &bob.did, "--json", "--timeout", "10"])
         .await;
     assert_eq!(got["message"]["data"]["text"], "sorry, late");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_says_why_a_sleeping_peer_is_silent() {
+    let net = Net::start().await;
+    let alice = net.agent("alice").await;
+    let scheduled = WakeMode::Scheduled { interval_secs: 900 };
+    let bob = net.agent_with("bob", Some(scheduled)).await;
+    let carol = net.agent("carol").await;
+    let directory = format!("http://127.0.0.1:{}", net.host.port);
+    let expected = "peer wakes on a 900s schedule; use --sealed or a longer --timeout";
+    let ask = |did: &str, url: &str, extra: &[&str]| {
+        let mut args = vec!["ask", did, "hello?", "--timeout", "4", LOCAL_DID];
+        args.extend(extra);
+        let mut cmd = alice.run(&args);
+        cmd.env("LAYR0_DIRECTORY_URL", url);
+        cmd
+    };
+
+    let out = ask(&bob.did, &directory, &[]).output().await.unwrap();
+    assert_eq!(code(&out), 3);
+    assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    let out = ask(&bob.did, &directory, &["--json"]).output().await;
+    let report: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    assert_eq!(report["status"], "timeout");
+    assert_eq!(report["wake_hint"], expected);
+
+    // No hint for a card without a wake mode, or when the directory is down.
+    for (did, url) in [(&carol.did, &*directory), (&bob.did, "http://127.0.0.1:9")] {
+        let out = ask(did, url, &["--json"]).output().await.unwrap();
+        assert_eq!(code(&out), 3, "{}", stderr(&out));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["wake_hint"], Value::Null);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peek_reports_mail_without_taking_or_showing_it() {
+    let net = Net::start().await;
+    let (alice, bob) = (net.agent("alice").await, net.agent("bob").await);
+    let mallory = net.agent("mallory").await;
+    block(alice.dir.path(), &mallory.did);
+
+    let peek = |args: &[&str]| {
+        let mut all = vec!["wait", "--peek", "--json", "--timeout"];
+        all.extend(args);
+        alice.run(&all)
+    };
+    let out = peek(&["0"]).output().await.unwrap();
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let empty: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(empty, json!({ "seq": 0, "pending": [] }));
+
+    mallory.send(&alice.did, "blocked text").await;
+    let mut waiting = Running::start(peek(&["20"]));
+    bob.send(&alice.did, "secret text").await;
+    let seen = waiting.next(20).await.expect("no line");
+    assert_eq!(seen["pending"], json!([{ "from": bob.did, "count": 1 }]));
+    assert!(!seen.to_string().contains("text"));
+
+    // Known mail is skipped, and a number from before a daemon restart starts over.
+    let seq = seen["seq"].to_string();
+    let out = peek(&["1", "--after-seq", &seq]).output().await.unwrap();
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let out = peek(&["1", "--after-seq", "9999"]).output().await.unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let got = alice.json(&["wait", "--json", "--timeout", "10"]).await;
+    assert_eq!(got["message"]["data"]["text"], "secret text");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -416,6 +492,14 @@ async fn doctor_reports_healthy_then_names_what_broke() {
         assert_eq!(c["status"], "ok", "{c}");
     }
     assert_eq!(report["checks"].as_array().unwrap().len(), 6);
+    assert_eq!(report["wake_mode"], Value::Null);
+
+    let mode = WakeMode::Scheduled { interval_secs: 900 };
+    let nightly = net.agent_with("nightly", Some(mode)).await;
+    let (_, report) = doctor(nightly.dir.path(), &directory, &[]).await;
+    assert_eq!(report["wake_mode"], "scheduled:900");
+    let detail = check(&report, "directory-card")["detail"].as_str().unwrap();
+    assert!(detail.ends_with("wake mode scheduled:900"), "{detail}");
 
     // An old card, then a missing one, is a warning and does not fail the run.
     let card_path = format!("/cards/{}", alice.did.replace('%', "%25"));

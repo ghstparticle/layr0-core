@@ -150,6 +150,17 @@ pub enum AgentOp {
         wake_mode: Option<WakeMode>,
     },
 
+    /// Have the connected relay call `url` whenever a message for this agent arrives, signed with
+    /// HMAC-SHA256 under `secret`. Replaces an earlier registration. Requires `operator.sock`:
+    /// the relay tells that URL who writes to this agent and when.
+    SetWebhook { url: String, secret: WebhookSecret },
+
+    /// Remove this agent's webhook from the connected relay. Requires `operator.sock`.
+    ClearWebhook,
+
+    /// Ask the connected relay which webhook is registered. Requires `operator.sock`.
+    WebhookStatus,
+
     /// Perform a pre-rotated `did:webvh` log update (key rotation or legacy alias bind).
     /// Requires `operator.sock` + either isolated operator UID or out-of-band `operator_secret`.
     WebvhUpdate {
@@ -275,6 +286,18 @@ pub enum AgentOp {
 }
 
 impl AgentOp {
+    /// Operations served on `operator.sock` only.
+    pub const fn requires_operator_channel(&self) -> bool {
+        matches!(
+            self,
+            Self::Approve { .. }
+                | Self::WebvhUpdate { .. }
+                | Self::SetWebhook { .. }
+                | Self::ClearWebhook
+                | Self::WebhookStatus
+        )
+    }
+
     /// Stable short operation name used in `audit.jsonl` entries.
     pub const fn op_name(&self) -> &'static str {
         match self {
@@ -290,6 +313,9 @@ impl AgentOp {
             Self::IssueDelegation { .. } => "issue_delegation",
             Self::IssueEmailDelegation { .. } => "issue_email_delegation",
             Self::SignCard { .. } => "sign_card",
+            Self::SetWebhook { .. } => "set_webhook",
+            Self::ClearWebhook => "clear_webhook",
+            Self::WebhookStatus => "webhook_status",
             Self::WebvhUpdate { .. } => "webvh_update",
             Self::Approve { .. } => "approve",
             Self::SendAuthorized { .. } => "send_authorized",
@@ -297,6 +323,27 @@ impl AgentOp {
             Self::VerifyDelegationV1 { .. } => "verify_delegation_v1",
             Self::VerifyApprovalV1 { .. } => "verify_approval_v1",
         }
+    }
+}
+
+/// Secret shared with the relay for signing webhooks. Zeroized on drop and never printed.
+#[derive(Clone, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(transparent)]
+pub struct WebhookSecret(String);
+
+impl WebhookSecret {
+    pub fn new(secret: String) -> Self {
+        Self(secret)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for WebhookSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebhookSecret(..)")
     }
 }
 
@@ -423,6 +470,19 @@ pub enum AgentResponse {
         signature_input: String,
         signature: String,
         signature_agent: Option<String>,
+    },
+
+    /// Webhook registration of this agent, as reported by `relay_url`.
+    Webhook {
+        relay_url: String,
+        registered: bool,
+        #[serde(default)]
+        url: Option<String>,
+        /// Failed deliveries in a row. Relays pause or drop a webhook that keeps failing.
+        #[serde(default)]
+        consecutive_failures: Option<u64>,
+        #[serde(default)]
+        disabled_until: Option<String>,
     },
 
     DelegationIssued {
