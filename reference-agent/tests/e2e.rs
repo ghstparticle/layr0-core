@@ -214,6 +214,7 @@ fn build_reference_card(identity: &SigningIdentity) -> serde_json::Value {
         supported_message_types: vec!["message".into()],
         groups: vec!["reference".into()],
         wire_versions: vec![2, 1],
+        wake_mode: None,
         signature: None,
         signatures: vec![],
     };

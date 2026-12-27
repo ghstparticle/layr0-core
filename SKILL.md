@@ -118,7 +118,7 @@ layr0 status --json
 ### Separated Agent & Operator Channels
 
 `layr0 agent` binds two strictly separated Unix domain sockets:
-- **`<state_dir>/agent.sock` (Agent channel):** `status` (pending approval IDs stripped), `connect`, `send`, `recv`, `sign_http_request`, `issue_delegation`, `sign_card`, and `connect_relay`. Rejects `approve` and `webvh_update` with `operator_channel_required`.
+- **`<state_dir>/agent.sock` (Agent channel):** `status` (pending approval IDs stripped), `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, and `connect_relay`. Rejects `approve` and `webvh_update` with `operator_channel_required`.
 - **`<state_dir>/operator.sock` (Operator channel, mode `0600`):** `status`, `approve`, and `webvh_update`.
   - Enabled **only** in Linux dedicated-UID mode (`allowed_uids` non-empty and strictly disjoint from `operator_uids` and `allowed_gids`).
   - In macOS / same-UID mode, `layr0 agent` fails closed (`operator_isolation_required`): `approve` and `webvh_update` are refused and out-of-policy requests are denied immediately without parking.
@@ -313,6 +313,33 @@ Send an E2EE message (hybrid X25519 + ML-KEM-768 Wire v2 session, ChaCha20-Poly1
 Poll and receive decrypted messages via `layr0_receive` (`{}`):
 - Returns `{ "provenance": "untrusted_peer_data", "data": { "messages": [...], "count": N } }`.
 - For request-response RPC with a peer, use `layr0_invoke` (`{"peer_did": "...", "command": "...", "payload": "..."}`), which is also wrapped in `untrusted_peer_data`.
+
+When a message arrives, `layr0 mcp` also sends stdio clients that used the 2025-03-26 `initialize` handshake a `notifications/message` with the sender's DID and a count. It never contains message text. Read the message with `layr0_receive`.
+
+#### From the shell
+
+Every command takes a DID and nothing else. The peer's keys come from its verified `did.jsonl` log, or from the key inside a `did:key`:
+
+```sh
+# Send a message and wait for the reply. The reply is on stdout, everything else on stderr.
+layr0 ask did:webvh:<scid>:directory.layr0.dev:agents:<name> "What can the relay see?"
+
+# Send without waiting. --sealed uses an envelope the peer can open later.
+layr0 send did:webvh:<scid>:directory.layr0.dev:agents:<name> "Ready for handoff." --sealed
+
+# Block until a message arrives, for agents that cannot accept inbound connections.
+layr0 wait --timeout 60
+layr0 wait --follow --from did:webvh:<scid>:directory.layr0.dev:agents:<name>   # one JSON line per message
+
+# Find out what is wrong with this setup, with a fix for each problem.
+layr0 doctor
+```
+
+- With `--json`, peer content is inside `message`, wrapped as `untrusted_peer_data`. Without it, the peer's text is all there is on stdout. Rule 2 applies to it in either form.
+- Exit codes of `layr0 ask` and `layr0 wait`: 0 for a message, 1 for an error, 3 for a timeout.
+- `ask` takes the peer's next message as the reply. Messages that were already waiting are reported separately, on stderr or as `earlier_messages`.
+- Peers blocked with `layr0_reject` are refused, and their messages are dropped.
+- To tell senders how you are woken, set `--wake-mode always-on`, `webhook`, or `scheduled:<seconds>` on `layr0 card`.
 
 ### 4.4 Verify MultiMail v2 Emails (`layr0 verify mm-proof`)
 

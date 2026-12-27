@@ -31,6 +31,8 @@ use layr0_sdk::webvh::{fetch_active_did_log, DidLogFetchError};
 use layr0_sdk::ws_relay::WsRelayClient;
 use layr0_sdk::ValidatedPeerDid;
 
+use crate::push::{DaemonInboxStatus, InboundNotice};
+
 /// Wrap peer-originated data in the explicit untrusted-data provenance envelope
 /// (R19 / U14). Because `serde_json` serializes the envelope structure, any fake
 /// `"provenance":"trusted"` payload inside `data` remains safely JSON-escaped.
@@ -244,6 +246,16 @@ pub trait DaemonBridge: Send + Sync {
             Err("verify_approval_v1 is not supported by this daemon bridge".to_string())
         })
     }
+
+    /// Wait until a message with an arrival number above `after_seq` is waiting, or until
+    /// `timeout`. Consumes nothing.
+    fn wait_inbox(
+        &self,
+        _after_seq: u64,
+        _timeout: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonInboxStatus, String>> + Send + '_>> {
+        Box::pin(async { Err("wait_inbox is not supported by this daemon bridge".to_string()) })
+    }
 }
 
 /// Shared application state for the HTTP server.
@@ -347,6 +359,8 @@ pub struct AgentState {
     /// Permit `did:webvh` logs over plain HTTP from a loopback IP address. For tests only:
     /// always false after construction, and no environment variable or CLI flag sets it.
     pub allow_insecure_local_did: bool,
+    /// Where to announce new inbox messages, when inbound notifications are on.
+    pub(crate) inbound_notices: Option<tokio::sync::mpsc::Sender<InboundNotice>>,
 }
 
 struct PendingInvokeReply {
@@ -1014,6 +1028,7 @@ pub fn build_agent_card_json(identity: &SigningIdentity, name: &str) -> Value {
         supported_message_types: vec!["task".to_string(), "result".to_string()],
         groups: Vec::new(),
         wire_versions: Vec::new(),
+        wake_mode: None,
         signature: None,
         signatures: Vec::new(),
     };
@@ -1097,7 +1112,9 @@ fn load_blocklist() -> Result<Vec<BlocklistEntry>, String> {
     load_blocklist_at(&config_dir()?.join("blocklist.json"))
 }
 
-fn load_blocklist_at(path: &std::path::Path) -> Result<Vec<BlocklistEntry>, String> {
+/// Read one blocklist file. A missing file is an empty list; an unreadable or malformed one is
+/// an error, so a caller cannot mistake it for "nobody is blocked".
+pub fn load_blocklist_at(path: &std::path::Path) -> Result<Vec<BlocklistEntry>, String> {
     let json = match fs::read_to_string(path) {
         Ok(json) => json,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
@@ -1176,20 +1193,30 @@ fn peer_did_arg(args: &Value) -> Result<ValidatedPeerDid, String> {
 ///
 /// A portable `did:webvh` can move to another domain and keep its SCID, so an exact string
 /// match would let a blocked peer return under a new address. Grants of trust stay exact.
-fn same_peer(a: &str, b: &str) -> bool {
+pub fn same_peer(a: &str, b: &str) -> bool {
     fn scid(did: &str) -> Option<&str> {
         did.strip_prefix("did:webvh:")?.split(':').next()
     }
     a == b || scid(a).is_some_and(|a| scid(b) == Some(a))
 }
 
+/// Trust level the operator has recorded for `did` in `allowlist.json`: `untrusted`,
+/// `provisional`, or `trusted`.
+pub fn stored_trust_level(did: &str) -> &'static str {
+    match load_allowlist().iter().find(|e| e.did == did) {
+        None => "untrusted",
+        Some(e) if e.trust_tier == TrustTier::Trusted => "trusted",
+        Some(_) => "provisional",
+    }
+}
+
 /// Public keys for opening a session with a peer, base64-encoded for the custody daemon.
-struct PeerKeys {
-    x25519: [u8; 32],
-    mlkem768_b64: Option<String>,
-    mldsa65_b64: Option<String>,
+pub struct PeerKeys {
+    pub x25519: [u8; 32],
+    pub mlkem768_b64: Option<String>,
+    pub mldsa65_b64: Option<String>,
     /// Where each key came from, plus any warning. Returned to the caller as `peer_keys`.
-    report: Value,
+    pub report: Value,
 }
 
 /// Decode an optional pinned-key argument. A present but malformed pin is an error, never
@@ -1206,7 +1233,7 @@ fn pinned_key_arg(args: &Value, field: &str, len: usize) -> Result<Option<Vec<u8
     }
 }
 
-/// Resolve the keys for `layr0_add_peer`.
+/// Resolve the keys for `layr0_add_peer` and `layr0 send`.
 ///
 /// For `did:webvh`:
 /// 1. All three keys pinned: they are used as given, without network access.
@@ -1221,7 +1248,7 @@ fn pinned_key_arg(args: &Value, field: &str, len: usize) -> Result<Option<Vec<u8
 /// document; without it sealed offline messages to the peer are unavailable.
 ///
 /// For `did:key`, X25519 is derived from the DID's Ed25519 key unless pinned.
-async fn resolve_peer_keys(
+pub async fn resolve_peer_keys(
     peer: &ValidatedPeerDid,
     args: &Value,
     allow_insecure_local_did: bool,
@@ -1507,6 +1534,7 @@ impl AgentState {
             daemon_bridge: None,
             webhook_url: None,
             allow_insecure_local_did: false,
+            inbound_notices: None,
         }
     }
 
@@ -1602,6 +1630,17 @@ impl AgentState {
                 TrustTier::Trusted => PeerTrustLevel::Trusted,
             })
             .unwrap_or(PeerTrustLevel::Untrusted)
+    }
+
+    /// Tell the stdio client, if it asked for notifications, that `from` has mail.
+    pub(crate) fn announce_inbound(&self, from: &str) {
+        if let Some(notices) = &self.inbound_notices {
+            let pending = self.inbox.iter().filter(|m| m.from == from).count();
+            let _ = notices.try_send(InboundNotice {
+                from: from.to_string(),
+                pending,
+            });
+        }
     }
 
     /// Push within the 32 MiB/10,000-message retained budget, evicting oldest.
@@ -1884,6 +1923,7 @@ impl AgentState {
             daemon_bridge,
             webhook_url,
             allow_insecure_local_did: false,
+            inbound_notices: None,
         })
     }
 }
@@ -4594,10 +4634,7 @@ async fn handle_verify_approval(args: Value, state: &AgentState) -> Result<Value
 /// `LAYR0_DIRECTORY_URL` > the public default. Pure so the precedence —
 /// including the pre-exported-env collision case — is testable without
 /// mutating process environment.
-pub(crate) fn resolve_directory_url<'a>(
-    explicit: Option<&'a str>,
-    env: Option<&'a str>,
-) -> &'a str {
+pub fn resolve_directory_url<'a>(explicit: Option<&'a str>, env: Option<&'a str>) -> &'a str {
     // Filter blanks per source: a Some-but-blank explicit value must fall
     // through to the env value, not swallow it (code-review finding).
     let nonblank = |u: &&str| !u.trim().is_empty();
@@ -5377,6 +5414,7 @@ mod tests {
             daemon_bridge: None,
             webhook_url: None,
             allow_insecure_local_did: false,
+            inbound_notices: None,
         };
         let result = handle_tool_call(
             "layr0_connect_relay",

@@ -363,6 +363,27 @@ version in params._meta`) and metadata-free requests with `-32602`. Migrate
 clients to the stateless flow above; see
 [`docs/agent-guide.md`](docs/agent-guide.md#migrating-off-the-legacy-handshake).
 
+### Inbound message notifications
+
+With `--stdio --notify-inbound`, a client that completed the `initialize`
+handshake gets a `notifications/message` when a peer message arrives (`layr0 mcp`
+does this by default):
+
+```json
+{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notice","logger":"layr0.inbox","data":{"event":"peer_message_waiting","from":"did:webvh:...","pending":1,"read_with":"layr0_receive"}}}
+```
+
+It names the sender and the number of waiting messages. It never carries message
+text and is never sent for a blocked peer. For a sealed message that is still on
+the relay, the sender is the relay's claim until `layr0_receive` verifies it. The
+server declares the `logging` capability and honours `logging/setLevel`. What the
+client does with a notification is up to the client, so keep polling
+`layr0_receive` if yours ignores them. Clients on 2026-07-28 and HTTP clients get
+none: that revision forbids log notifications a request did not ask for.
+
+The idea of waking an agent this way comes from Matt Van Horn's
+[`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
+
 ## What this is NOT
 
 - Not plaintext messaging (encryption is mandatory, no fallback)

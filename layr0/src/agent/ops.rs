@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use layr0_sdk::agent_card::Capability;
+use layr0_sdk::agent_card::{Capability, WakeMode};
 
 use crate::custody::CustodyLevel;
 
@@ -47,6 +47,17 @@ pub enum AgentOp {
         peer_mldsa65_pub_b64: Option<String>,
     },
 
+    /// Register a peer like [`AgentOp::Connect`], but keep a Wire v2 session that recently
+    /// carried inbound traffic under the same keys instead of replacing it.
+    EnsurePeer {
+        peer_did: String,
+        peer_x25519_pub_b64: String,
+        #[serde(default)]
+        peer_mlkem768_pub_b64: Option<String>,
+        #[serde(default)]
+        peer_mldsa65_pub_b64: Option<String>,
+    },
+
     /// Encrypt and transmit an application payload over an established session, or
     /// asynchronously via a `sealed-pq-v1` offline post-quantum envelope over the relay.
     Send {
@@ -66,6 +77,24 @@ pub enum AgentOp {
     Recv {
         #[serde(default)]
         max_messages: Option<usize>,
+    },
+
+    /// Drain decrypted inbound messages from one sender. Other senders' messages stay queued,
+    /// and their sealed envelopes stay on the relay.
+    RecvFrom {
+        from_did: String,
+        #[serde(default)]
+        max_messages: Option<usize>,
+    },
+
+    /// Block until a sender has a message newer than `after_seq`, or until `timeout_ms`
+    /// (capped at 30 seconds). Consumes nothing and returns no message content.
+    WaitInbox {
+        #[serde(default)]
+        from_did: Option<String>,
+        #[serde(default)]
+        after_seq: Option<u64>,
+        timeout_ms: u64,
     },
 
     /// Sign an outbound HTTP request with RFC 9421 `sig2` (`ml-dsa-65`) + optional `sig1` (`ed25519`).
@@ -117,6 +146,8 @@ pub enum AgentOp {
         supported_message_types: Vec<String>,
         #[serde(default)]
         groups: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_mode: Option<WakeMode>,
     },
 
     /// Perform a pre-rotated `did:webvh` log update (key rotation or legacy alias bind).
@@ -250,8 +281,11 @@ impl AgentOp {
             Self::Status => "status",
             Self::ConnectRelay { .. } => "connect_relay",
             Self::Connect { .. } => "connect",
+            Self::EnsurePeer { .. } => "ensure_peer",
             Self::Send { .. } => "send",
             Self::Recv { .. } => "recv",
+            Self::RecvFrom { .. } => "recv_from",
+            Self::WaitInbox { .. } => "wait_inbox",
             Self::SignHttpRequest { .. } => "sign_http_request",
             Self::IssueDelegation { .. } => "issue_delegation",
             Self::IssueEmailDelegation { .. } => "issue_email_delegation",
@@ -291,6 +325,16 @@ pub struct DaemonInboxMessage {
     /// carried a `layr0-authorized-message-v1` (`layr0-delegation-v1` / `layr0-approval-v1`) bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_auth_json: Option<String>,
+}
+
+/// One sender with undelivered messages, as reported by [`AgentOp::WaitInbox`]. Metadata only.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingSender {
+    pub from_did: String,
+    /// Messages queued in the daemon plus sealed envelopes listed on the relay.
+    pub count: usize,
+    /// Arrival number of this sender's newest message. Restarts at zero with the daemon.
+    pub last_seq: u64,
 }
 
 /// Typed response envelope returned by `layr0 agent`. Never contains private key material.
@@ -360,6 +404,12 @@ pub enum AgentResponse {
 
     Received {
         messages: Vec<DaemonInboxMessage>,
+    },
+
+    Inbox {
+        /// Highest arrival number so far; pass it back as `after_seq`.
+        seq: u64,
+        pending: Vec<PendingSender>,
     },
 
     SignedHttpRequest {

@@ -6,6 +6,7 @@ pub mod inbox;
 pub mod ownership;
 pub mod persistence;
 pub mod protocol;
+pub mod push;
 pub mod relay_bridge;
 pub mod tools;
 pub mod transport;
@@ -35,6 +36,9 @@ pub struct McpServerOptions {
     pub daemon_bridge: Option<Arc<dyn DaemonBridge>>,
     /// Identity DID fetched from the custody daemon (when `daemon_bridge` is set).
     pub daemon_did: Option<String>,
+    /// Tell a stdio client that completed the 2025-03-26 handshake when a peer message arrives.
+    /// Adds the logging capability to the `initialize` result.
+    pub inbound_notifications: bool,
     /// Label used in startup stderr banner (`"layr0 mcp"` or `"layr0-mcp"`).
     pub binary_label: &'static str,
 }
@@ -107,7 +111,8 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     };
 
     let relay_url = opts.relay.clone();
-    let agent_state = match AgentState::new_with_options(
+    let watched_daemon = opts.daemon_bridge.clone();
+    let mut agent_state = match AgentState::new_with_options(
         opts.relay,
         opts.name,
         opts.wrap_untrusted_peer_data,
@@ -120,6 +125,17 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
             std::process::exit(3);
         }
     };
+
+    let push_enabled =
+        opts.stdio && opts.inbound_notifications && protocol_mode == protocol::ProtocolMode::Dual;
+    let push = push_enabled.then(|| {
+        let (notices, receiver) = push::channel();
+        match watched_daemon {
+            Some(bridge) => push::spawn_daemon_watcher(bridge, notices),
+            None => agent_state.inbound_notices = Some(notices),
+        }
+        push::StdioPush::new(receiver)
+    });
 
     let api_token = if opts.stdio {
         None
@@ -310,7 +326,7 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     relay_bridge::spawn_relay_bridge(Arc::clone(&app_state));
 
     if opts.stdio {
-        return transport::stdio::run(app_state).await;
+        return transport::stdio::run(app_state, push).await;
     }
 
     let bind_addr = format!("127.0.0.1:{}", opts.port);

@@ -181,6 +181,7 @@ async fn process_relay_message(msg: &RelayMessage, state: &Arc<AppState>) {
                         );
                         if !delivered_to_invoke {
                             agent_state.inbox_push(inbox_msg);
+                            agent_state.announce_inbound(&inbox_from);
                         }
                         debug!(from = %msg.from, peer_id = peer_id.0, ?action, "AEAD-authenticated message buffered");
                     }

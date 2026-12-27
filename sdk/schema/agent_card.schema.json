@@ -74,6 +74,17 @@
       "description": "Agent Card format version",
       "type": "string"
     },
+    "wake_mode": {
+      "description": "How this agent gets woken when a message arrives, as a hint to senders about reply latency. Omitted from the JSON when `None`, so cards that do not set it keep the same signed bytes. Covered by the card signatures when present.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/WakeMode"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "wire_versions": {
       "description": "Supported wire protocol versions advertised by this agent (e.g. `[2, 1]`). Absent on legacy v1 cards (interpreted as `[1]`). Covered by `signature`.",
       "type": "array",
@@ -122,6 +133,63 @@
           "type": "string"
         }
       }
+    },
+    "WakeMode": {
+      "description": "How an agent learns that it has inbound messages.\n\nThis is advisory metadata: it tells a sender whether to expect a prompt reply, and nothing enforces it. The idea of advertising a wake mode per agent comes from Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).\n\nLegacy v1 cards are verified by re-serializing the parsed struct. An SDK release that predates this field drops it while parsing, so it rejects a v1-signed card that sets `wake_mode`. Leave it unset on v1 cards that older verifiers must accept. JCS-signed v2 cards verified from their raw JSON are unaffected.",
+      "oneOf": [
+        {
+          "description": "A process is always running and polls or holds a relay connection.",
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "always_on"
+              ]
+            }
+          }
+        },
+        {
+          "description": "An external webhook starts the agent when a message arrives.",
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "webhook"
+              ]
+            }
+          }
+        },
+        {
+          "description": "The agent wakes on a timer and reads its inbox then.",
+          "type": "object",
+          "required": [
+            "interval_secs",
+            "mode"
+          ],
+          "properties": {
+            "interval_secs": {
+              "description": "Seconds between wake-ups.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "scheduled"
+              ]
+            }
+          }
+        }
+      ]
     }
   }
 }

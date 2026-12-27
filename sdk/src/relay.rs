@@ -345,6 +345,7 @@ mod tests {
             supported_message_types: vec!["task".into()],
             groups: vec![],
             wire_versions: vec![2, 1],
+            wake_mode: None,
             signature: None,
             signatures: vec![],
         }

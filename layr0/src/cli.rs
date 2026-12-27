@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+
+use layr0_sdk::WakeMode;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -155,6 +157,18 @@ pub enum Command {
         auth_token: Option<String>,
     },
 
+    /// Send one end-to-end encrypted message to a peer, by DID
+    Send(Box<SendArgs>),
+
+    /// Send one message to a peer and print its reply (exit 3 if none arrives in time)
+    Ask(Box<AskArgs>),
+
+    /// Block until a message arrives, then print it (exit 3 if --timeout passes first)
+    Wait(WaitArgs),
+
+    /// Check identity files, daemon, published keys, relay, directory card, and MCP binary
+    Doctor(DoctorArgs),
+
     /// Typed signing operations delegated to `layr0 agent` (never exposes a generic sign(bytes) oracle)
     Sign {
         #[command(subcommand)]
@@ -173,6 +187,9 @@ pub enum Command {
         name: String,
         #[arg(long, default_value = "Layr0 PQC v2 agent")]
         description: String,
+        /// How this agent is woken: always-on, webhook, or scheduled:<seconds> (omitted from the card by default)
+        #[arg(long)]
+        wake_mode: Option<WakeMode>,
         #[arg(long)]
         socket: Option<PathBuf>,
         #[arg(long)]
@@ -217,6 +234,99 @@ pub enum Command {
         #[arg(long, default_value = "50")]
         tail: usize,
     },
+}
+
+/// How `send`, `ask`, and `wait` reach the custody daemon and its relay.
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    /// Relay origin URL. Switches the daemon to this relay if it is on another one
+    #[arg(long)]
+    pub relay: Option<String>,
+    /// Explicit `layr0 agent` Unix socket (default: $LAYR0_AGENT_SOCKET, then <state_dir>/agent.sock)
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// State directory used to locate agent.sock and blocklist.json
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// Shared arguments of `send` and `ask`.
+#[derive(Args, Debug)]
+pub struct SendArgs {
+    /// Peer DID (`did:webvh:...` or `did:key:...`)
+    pub peer_did: String,
+    /// Message text
+    pub message: String,
+    /// Send a sealed-pq-v1 envelope the peer can open later, instead of a live Wire v2 session
+    #[arg(long, default_value_t = false)]
+    pub sealed: bool,
+    /// Pin the peer's base64 X25519 public key instead of taking it from its DID
+    #[arg(long)]
+    pub pin_x25519: Option<String>,
+    /// Pin the peer's base64 ML-KEM-768 public key
+    #[arg(long)]
+    pub pin_mlkem768: Option<String>,
+    /// Pin the peer's base64 ML-DSA-65 public key
+    #[arg(long)]
+    pub pin_mldsa65: Option<String>,
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct AskArgs {
+    #[command(flatten)]
+    pub send: SendArgs,
+    /// Seconds to wait for the reply after the message is sent
+    #[arg(long, default_value_t = 30)]
+    pub timeout: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct WaitArgs {
+    /// Only accept messages from this peer; others stay queued
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Give up after this many seconds (default: wait forever)
+    #[arg(long)]
+    pub timeout: Option<u64>,
+    /// Exit after one message (this is the default)
+    #[arg(long, default_value_t = false, conflicts_with = "follow")]
+    pub once: bool,
+    /// Keep going and print every message as one JSON line
+    #[arg(long, default_value_t = false)]
+    pub follow: bool,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    /// Relay origin URL to probe (default: the daemon's relay, then the public one)
+    #[arg(long)]
+    pub relay: Option<String>,
+    /// Directory base URL to look the Agent Card up in (default: $LAYR0_DIRECTORY_URL, then the public one)
+    #[arg(long)]
+    pub directory: Option<String>,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Allow a plaintext http:// relay strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_relay: bool,
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]

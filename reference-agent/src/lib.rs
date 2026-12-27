@@ -2005,6 +2005,7 @@ fn build_signed_card(identity: &SigningIdentity) -> Result<serde_json::Value> {
         supported_message_types: vec!["message".into()],
         groups: vec!["reference".into()],
         wire_versions: AgentCard::DEFAULT_WIRE_VERSIONS.to_vec(),
+        wake_mode: None,
         signature: None,
         signatures: vec![],
     };

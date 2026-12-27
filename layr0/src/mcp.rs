@@ -14,9 +14,11 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use layr0_mcp::push::{DaemonInboxStatus, InboundNotice};
 use layr0_mcp::tools::{
     DaemonBridge, DaemonEmailStatus, DaemonSendAuthorizedRequest, DaemonSignedHttpHeaders,
     DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request, InboxMessage,
@@ -305,6 +307,39 @@ impl DaemonBridge for SocketDaemonBridge {
         })
     }
 
+    fn wait_inbox(
+        &self,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonInboxStatus, String>> + Send + '_>> {
+        Box::pin(async move {
+            let op = AgentOp::WaitInbox {
+                from_did: None,
+                after_seq: Some(after_seq),
+                timeout_ms: timeout.as_millis() as u64,
+            };
+            match self.client.call(&op).await? {
+                AgentResponse::Inbox { seq, pending } => Ok(DaemonInboxStatus {
+                    seq,
+                    pending: pending
+                        .into_iter()
+                        .map(|p| {
+                            let notice = InboundNotice {
+                                from: p.from_did,
+                                pending: p.count,
+                            };
+                            (notice, p.last_seq)
+                        })
+                        .collect(),
+                }),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to WaitInbox: {other:?}"
+                )),
+            }
+        })
+    }
+
     fn sign_http_request(
         &self,
         method: String,
@@ -485,6 +520,7 @@ pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::
         wrap_untrusted_peer_data: true,
         daemon_bridge,
         daemon_did,
+        inbound_notifications: true,
         binary_label: "layr0 mcp",
     })
     .await

@@ -157,6 +157,7 @@ impl Host {
             supported_message_types: vec![],
             groups: vec![],
             wire_versions: vec![2, 1],
+            wake_mode: None,
             signature: None,
             signatures: vec![],
         };

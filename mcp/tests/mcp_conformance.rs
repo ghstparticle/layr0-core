@@ -282,6 +282,21 @@ fn stdio_legacy_initialize_has_no_modern_fields() {
 }
 
 #[test]
+fn stdio_notify_inbound_adds_only_the_logging_capability() {
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    let requests = std::slice::from_ref(&request);
+    let initialize = |tag, args: &[&str]| -> Value {
+        let lines = stdio_exchange_with(tag, args, &[], requests);
+        assert_eq!(lines.len(), 1);
+        serde_json::from_str(&lines[0]).unwrap()
+    };
+    let mut expected = initialize("notify-off", &[]);
+    assert_eq!(expected["result"]["capabilities"], json!({ "tools": {} }));
+    expected["result"]["capabilities"]["logging"] = json!({});
+    assert_eq!(initialize("notify-on", &["--notify-inbound"]), expected);
+}
+
+#[test]
 fn stdio_legacy_tools_list_has_no_modern_fields() {
     let response = stdio_call(
         "legacy-list",

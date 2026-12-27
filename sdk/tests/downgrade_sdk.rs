@@ -25,6 +25,7 @@ fn signed_card_with_versions(identity: &SigningIdentity, wire_versions: Vec<u16>
         supported_message_types: vec!["message".into()],
         groups: vec![],
         wire_versions,
+        wake_mode: None,
         signature: None,
         signatures: vec![],
     };

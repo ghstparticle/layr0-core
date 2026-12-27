@@ -37,7 +37,7 @@ use response::{ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_UNSUPPORTED_PROTOCOL
 /// non-object `params` — before era-specific dispatch can run. The echoed id
 /// follows M5: the request's id when it could be read as a legal id, `null`
 /// otherwise.
-fn validate_jsonrpc_shape(request: &Value) -> Option<Value> {
+pub(crate) fn validate_jsonrpc_shape(request: &Value) -> Option<Value> {
     let legal_id = match request.get("id") {
         None => Value::Null,
         Some(Value::String(s)) => Value::String(s.clone()),

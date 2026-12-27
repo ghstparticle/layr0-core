@@ -15,10 +15,13 @@ use layr0::agent::socket::AgentClient;
 use layr0::agent::{AgentDaemon, AgentDaemonConfig};
 use layr0::cli::{Cli, Command, SignSubcommand, VerifySubcommand};
 use layr0::custody::CustodyIdentity;
+use layr0::doctor::run_doctor;
 use layr0::init::{run_init, InitArgs};
 use layr0::mcp::{run_mcp, McpSubcommandArgs};
+use layr0::messaging::{run_ask, run_send, run_wait};
 use layr0::proxy::{spawn_proxy, ProxyConfig};
 use layr0::publish::{run_publish, PublishArgs};
+use layr0::shutdown::ShutdownWaiter;
 use layr0::verify::{
     run_verify_mm_proof, sanitize_terminal_str, VerifyMmProofArgs, EXIT_CODE_UNAUTHENTICATED,
 };
@@ -119,7 +122,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                 .filter(|s| !s.is_empty())
                 .collect();
 
-            let shutdown = ShutdownWaiter::register()?;
+            let mut shutdown = ShutdownWaiter::register()?;
             let daemon = AgentDaemon::start(cfg).await?;
             let handle = daemon.spawn_serving().await?;
             eprintln!(
@@ -282,7 +285,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             signature_agent_url,
             auth_token,
         } => {
-            let shutdown = ShutdownWaiter::register()?;
+            let mut shutdown = ShutdownWaiter::register()?;
             let sock = AgentClient::resolve_socket_path(socket.as_deref(), state_dir.as_deref())?;
             let handle = spawn_proxy(ProxyConfig {
                 listen_addr: listen,
@@ -492,9 +495,15 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             }
         },
 
+        Command::Send(args) => run_send(*args).await,
+        Command::Ask(args) => run_ask(*args).await,
+        Command::Wait(args) => run_wait(args).await,
+        Command::Doctor(args) => run_doctor(args).await,
+
         Command::Card {
             name,
             description,
+            wake_mode,
             socket,
             state_dir,
         } => {
@@ -508,6 +517,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                     oversight_mode: None,
                     supported_message_types: Vec::new(),
                     groups: Vec::new(),
+                    wake_mode,
                 })
                 .await?
             {
@@ -600,44 +610,6 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
 
 /// Pre-registered shutdown signal waiter (`SIGINT` + Unix `SIGTERM`).
 ///
-/// Registered BEFORE binding daemon or proxy sockets so a signal-registration
-/// failure never leaks socket files, and awaited so callers always run
-/// `handle.shutdown().await` on every exit path.
-struct ShutdownWaiter {
-    #[cfg(unix)]
-    sigterm: tokio::signal::unix::Signal,
-}
-
-impl ShutdownWaiter {
-    fn register() -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            Ok(Self {
-                sigterm: signal(SignalKind::terminate())?,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self {})
-        }
-    }
-
-    async fn wait(mut self) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                res = tokio::signal::ctrl_c() => res,
-                _ = self.sigterm.recv() => Ok(()),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::signal::ctrl_c().await
-        }
-    }
-}
-
 fn chain_source(
     leaf: PathBuf,
     chain: layr0::cli::DelegationV1ChainArgs,

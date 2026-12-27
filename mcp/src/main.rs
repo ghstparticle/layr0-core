@@ -42,6 +42,11 @@ struct Cli {
     /// Takes precedence over $LAYR0_MCP_PROTOCOL.
     #[arg(long)]
     mcp_protocol: Option<String>,
+
+    /// With --stdio, send a notifications/message when a peer message arrives (sender and
+    /// count only). Off by default, which keeps the initialize result unchanged.
+    #[arg(long)]
+    notify_inbound: bool,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -114,6 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         wrap_untrusted_peer_data: false,
         daemon_bridge: None,
         daemon_did: None,
+        inbound_notifications: cli.notify_inbound,
         binary_label: "layr0-mcp",
     })
     .await

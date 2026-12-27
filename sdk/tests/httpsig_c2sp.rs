@@ -246,6 +246,7 @@ fn agent_card_jcs_jws_pair_verifies_and_rejects_stripped_mldsa() {
         supported_message_types: vec!["invoke".into()],
         groups: vec![],
         wire_versions: vec![2, 1],
+        wake_mode: None,
         signature: None,
         signatures: vec![],
     };
@@ -614,6 +615,7 @@ fn p2_5_p2_6_agent_card_multi_key_deactivation_and_raw_json_injection_rejection(
         supported_message_types: vec!["invoke".into()],
         groups: vec![],
         wire_versions: vec![2, 1],
+        wake_mode: None,
         signature: None,
         signatures: vec![],
     };

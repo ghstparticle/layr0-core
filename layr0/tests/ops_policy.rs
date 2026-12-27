@@ -507,6 +507,7 @@ async fn sign_card_and_webvh_key_rotation_roundtrip() {
             oversight_mode: Some("monitored".into()),
             supported_message_types: vec!["invoke".into()],
             groups: Vec::new(),
+            wake_mode: None,
         })
         .await
         .unwrap();

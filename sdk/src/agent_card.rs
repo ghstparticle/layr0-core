@@ -26,6 +26,48 @@ pub struct Capability {
     pub input_schema: Option<serde_json::Value>,
 }
 
+/// How an agent learns that it has inbound messages.
+///
+/// This is advisory metadata: it tells a sender whether to expect a prompt reply, and nothing
+/// enforces it. The idea of advertising a wake mode per agent comes from Matt Van Horn's
+/// [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
+///
+/// Legacy v1 cards are verified by re-serializing the parsed struct. An SDK release that
+/// predates this field drops it while parsing, so it rejects a v1-signed card that sets
+/// `wake_mode`. Leave it unset on v1 cards that older verifiers must accept. JCS-signed v2
+/// cards verified from their raw JSON are unaffected.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum WakeMode {
+    /// A process is always running and polls or holds a relay connection.
+    AlwaysOn,
+    /// An external webhook starts the agent when a message arrives.
+    Webhook,
+    /// The agent wakes on a timer and reads its inbox then.
+    Scheduled {
+        /// Seconds between wake-ups.
+        interval_secs: u64,
+    },
+}
+
+impl std::str::FromStr for WakeMode {
+    type Err = String;
+
+    /// Parse `always-on`, `webhook`, or `scheduled:<seconds>`.
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "always-on" => Ok(Self::AlwaysOn),
+            "webhook" => Ok(Self::Webhook),
+            _ => s
+                .strip_prefix("scheduled:")
+                .and_then(|secs| secs.parse().ok())
+                .filter(|secs| *secs > 0)
+                .map(|interval_secs| Self::Scheduled { interval_secs })
+                .ok_or_else(|| "expected always-on, webhook, or scheduled:<seconds>".to_string()),
+        }
+    }
+}
+
 /// Agent Card: a signed, self-describing advertisement of an agent's identity
 /// and capabilities, exchanged over layr0 after session establishment.
 ///
@@ -61,6 +103,11 @@ pub struct AgentCard {
     /// Absent on legacy v1 cards (interpreted as `[1]`). Covered by `signature`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wire_versions: Vec<u16>,
+    /// How this agent gets woken when a message arrives, as a hint to senders about reply
+    /// latency. Omitted from the JSON when `None`, so cards that do not set it keep the same
+    /// signed bytes. Covered by the card signatures when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_mode: Option<WakeMode>,
     /// Base64-encoded Ed25519 signature over the card contents (excluding this field; legacy v1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -88,6 +135,7 @@ impl AgentCard {
     pub fn supports_wire_v2(&self) -> bool {
         self.wire_versions.iter().any(|&v| v >= 2)
     }
+
     /// Sign this Agent Card with the given signing identity.
     ///
     /// The signature covers all fields except `signature` itself.
@@ -400,9 +448,64 @@ mod tests {
             supported_message_types: vec!["task".into(), "result".into()],
             groups: vec!["test-group".into()],
             wire_versions: vec![2, 1],
+            wake_mode: None,
             signature: None,
             signatures: vec![],
         }
+    }
+
+    #[test]
+    fn wake_mode_round_trips_and_is_omitted_when_unset() {
+        let mut card = sample_card();
+        let unset = serde_json::to_value(&card).unwrap();
+        assert!(unset.get("wake_mode").is_none());
+        let parsed: AgentCard = serde_json::from_value(unset).unwrap();
+        assert_eq!(parsed.wake_mode, None);
+
+        for (text, mode, json) in [
+            ("always-on", WakeMode::AlwaysOn, r#"{"mode":"always_on"}"#),
+            ("webhook", WakeMode::Webhook, r#"{"mode":"webhook"}"#),
+            (
+                "scheduled:900",
+                WakeMode::Scheduled { interval_secs: 900 },
+                r#"{"mode":"scheduled","interval_secs":900}"#,
+            ),
+        ] {
+            assert_eq!(text.parse::<WakeMode>().unwrap(), mode);
+            assert_eq!(serde_json::to_string(&mode).unwrap(), json);
+            card.wake_mode = Some(mode);
+            let round = serde_json::to_string(&card).unwrap();
+            let parsed: AgentCard = serde_json::from_str(&round).unwrap();
+            assert_eq!(parsed.wake_mode, Some(mode));
+        }
+        for bad in ["", "scheduled", "scheduled:0", "scheduled:x", "AlwaysOn"] {
+            assert!(bad.parse::<WakeMode>().is_err(), "{bad}");
+        }
+    }
+
+    /// The exact bytes covered by both signature schemes before `wake_mode` existed.
+    #[test]
+    fn signed_bytes_without_wake_mode_are_unchanged() {
+        let mut card = sample_card();
+        let v1 = r#"{"version":"0.1.0","identity":"","fingerprint":"pn:test12345","name":"test-agent","description":"A test agent","capabilities":[{"command":"/test/hello","description":"Say hello"}],"oversight_mode":"autonomous","supported_message_types":["task","result"],"groups":["test-group"],"wire_versions":[2,1]}"#;
+        assert_eq!(card.signing_bytes().unwrap(), v1.as_bytes());
+        let jcs = r#"{"capabilities":[{"command":"/test/hello","description":"Say hello"}],"description":"A test agent","fingerprint":"pn:test12345","groups":["test-group"],"identity":"","name":"test-agent","oversight_mode":"autonomous","supported_message_types":["task","result"],"version":"0.1.0","wire_versions":[2,1]}"#;
+        assert_eq!(card.jcs_signing_bytes().unwrap(), jcs.as_bytes());
+
+        card.wake_mode = Some(WakeMode::Webhook);
+        assert_ne!(card.jcs_signing_bytes().unwrap(), jcs.as_bytes());
+    }
+
+    #[test]
+    fn wake_mode_is_covered_by_the_signature() {
+        let identity = SigningIdentity::generate();
+        let mut card = sample_card();
+        card.identity = identity.to_did_key();
+        card.wake_mode = Some(WakeMode::AlwaysOn);
+        card.sign(&identity).unwrap();
+        card.verify().unwrap();
+        card.wake_mode = Some(WakeMode::Webhook);
+        assert!(card.verify().is_err());
     }
 
     #[test]

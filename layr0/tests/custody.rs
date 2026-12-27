@@ -704,6 +704,21 @@ approval_timeout_secs = 1
         AgentOp::Recv {
             max_messages: Some(10),
         },
+        AgentOp::EnsurePeer {
+            peer_did: "did:webvh:bad:example.test".into(),
+            peer_x25519_pub_b64: "not-base64!!!".into(),
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+        },
+        AgentOp::RecvFrom {
+            from_did: "did:webvh:unknown:example.test".into(),
+            max_messages: Some(10),
+        },
+        AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: None,
+            timeout_ms: 10,
+        },
         AgentOp::SignHttpRequest {
             method: "POST".into(),
             target_uri: "https://example.test/api".into(),
@@ -745,6 +760,7 @@ approval_timeout_secs = 1
             oversight_mode: None,
             supported_message_types: Vec::new(),
             groups: Vec::new(),
+            wake_mode: None,
         },
         AgentOp::Approve {
             approval_id: "apr-nonexistent".into(),

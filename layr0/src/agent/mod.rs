@@ -7,8 +7,8 @@
 //! - Runs periodic `SessionManager::tick()` + v2 ML-KEM rekey timers.
 //! - Serves TWO strictly separated Unix domain sockets bound safely under `umask`:
 //!   1. `<state_dir>/agent.sock` ([`SocketChannel::Agent`]): serves `Status` (with
-//!      `pending_approvals` stripped!), `Connect`, `Send`, `Recv`, `SignHttpRequest`,
-//!      `IssueDelegation`, and `SignCard`. **Rejects** `Approve` and `WebvhUpdate`
+//!      `pending_approvals` stripped!), `Connect`, `EnsurePeer`, `Send`, `Recv`, `RecvFrom`,
+//!      `WaitInbox`, `SignHttpRequest`, `IssueDelegation`, and `SignCard`. **Rejects** `Approve` and `WebvhUpdate`
 //!      with `operator_channel_required`!
 //!   2. `<state_dir>/operator.sock` ([`SocketChannel::Operator`], mode `0600`):
 //!      authorized exclusively for `operator_uids` (disjoint from `allowed_uids`),
@@ -16,6 +16,7 @@
 
 pub mod approval_nonce;
 pub mod audit;
+mod inbox;
 pub mod ops;
 pub mod owner_auth;
 pub mod policy;
@@ -589,6 +590,8 @@ pub struct AgentDaemon {
     did_by_peer_id: Mutex<HashMap<u32, String>>,
     next_peer_id: AtomicU32,
     inbound_queue: Mutex<VecDeque<DaemonInboxMessage>>,
+    inbox_tracker: Mutex<inbox::InboxTracker>,
+    inbox_notify: Notify,
     handshake_notify: Notify,
     socket_path: PathBuf,
     operator_socket_path: PathBuf,
@@ -802,6 +805,8 @@ impl AgentDaemon {
             did_by_peer_id: Mutex::new(did_by_peer_id),
             next_peer_id,
             inbound_queue: Mutex::new(VecDeque::new()),
+            inbox_tracker: Mutex::new(inbox::InboxTracker::default()),
+            inbox_notify: Notify::new(),
             handshake_notify: Notify::new(),
             socket_path: config.socket_path,
             operator_socket_path: config.operator_socket_path,
@@ -1035,7 +1040,7 @@ impl AgentDaemon {
                     // background, but NEVER drain/decrypt/ACK `type=sealed_pq_v1` here — sealed
                     // envelopes use persisted custody keys and remain durable on the relay across
                     // daemon restarts until explicitly consumed by `AgentOp::Recv`!
-                    match relay_daemon.poll_relay_inbox(true, None).await {
+                    match relay_daemon.poll_relay_inbox(true, None, None).await {
                         Ok(handled) => {
                             last_active = handled > 0;
                         }
@@ -1280,7 +1285,7 @@ impl AgentDaemon {
                             .session_wire_version(peer_id)
                             .unwrap_or(WIRE_VERSION_2);
                         let msg = DaemonInboxMessage {
-                            from_did,
+                            from_did: from_did.clone(),
                             payload,
                             received_at: Utc::now().to_rfc3339(),
                             wire_version,
@@ -1292,6 +1297,8 @@ impl AgentDaemon {
                             q.pop_front();
                         }
                         q.push_back(msg);
+                        drop(q);
+                        self.note_wire_arrival(&from_did);
                     }
                     Ok(InboundOutcome::FragmentBuffered(peer_id)) => {
                         self.authorize_session_peer(peer_id, src);
@@ -1538,7 +1545,42 @@ impl AgentDaemon {
                 sealed,
             } => self.op_send(creds, peer_did, payload, sealed).await,
 
-            AgentOp::Recv { max_messages } => self.op_recv(creds, max_messages).await,
+            AgentOp::Recv { max_messages } => self.op_recv(creds, None, max_messages).await,
+
+            AgentOp::RecvFrom {
+                from_did,
+                max_messages,
+            } => self.op_recv(creds, Some(&from_did), max_messages).await,
+
+            AgentOp::EnsurePeer {
+                peer_did,
+                peer_x25519_pub_b64,
+                peer_mlkem768_pub_b64,
+                peer_mldsa65_pub_b64,
+            } => {
+                self.op_ensure_peer(
+                    creds,
+                    peer_did,
+                    peer_x25519_pub_b64,
+                    peer_mlkem768_pub_b64,
+                    peer_mldsa65_pub_b64,
+                )
+                .await
+            }
+
+            AgentOp::WaitInbox {
+                from_did,
+                after_seq,
+                timeout_ms,
+            } => {
+                self.op_wait_inbox(
+                    creds,
+                    from_did,
+                    after_seq,
+                    Duration::from_millis(timeout_ms),
+                )
+                .await
+            }
 
             AgentOp::SignHttpRequest {
                 method,
@@ -1656,6 +1698,7 @@ impl AgentDaemon {
                 oversight_mode,
                 supported_message_types,
                 groups,
+                wake_mode,
             } => {
                 let id = self.identity.read().await;
                 let fp = if let Some(ed_pub) = id.legacy_ed25519_public_bytes() {
@@ -1681,6 +1724,7 @@ impl AgentDaemon {
                     },
                     groups,
                     wire_versions: AgentCard::DEFAULT_WIRE_VERSIONS.to_vec(),
+                    wake_mode,
                     signature: None,
                     signatures: Vec::new(),
                 };
@@ -1966,15 +2010,29 @@ impl AgentDaemon {
         }
     }
 
-    async fn op_recv(&self, creds: PeerCredentials, max_messages: Option<usize>) -> AgentResponse {
+    /// Drain queued messages, all of them or only those sent by `from_did`.
+    async fn op_recv(
+        &self,
+        creds: PeerCredentials,
+        from_did: Option<&str>,
+        max_messages: Option<usize>,
+    ) -> AgentResponse {
+        let op_name = if from_did.is_some() {
+            "recv_from"
+        } else {
+            "recv"
+        };
+        let wanted = |m: &DaemonInboxMessage| from_did.is_none_or(|did| did == m.from_did);
         let limit = max_messages.unwrap_or(100).min(1000);
         if self.current_relay_client().is_some() {
-            if let Err(e) = self.poll_relay_inbox(true, Some(limit)).await {
-                if self.inbound_queue.lock().is_empty() {
+            let polled = self.poll_relay_inbox(true, Some(limit), from_did).await;
+            self.invalidate_sealed_peek();
+            if let Err(e) = polled {
+                if !self.inbound_queue.lock().iter().any(wanted) {
                     let _ = self.audit.record(
                         creds.pid,
                         creds.uid,
-                        "recv",
+                        op_name,
                         "error",
                         Some(&e.to_string()),
                     );
@@ -1990,13 +2048,15 @@ impl AgentDaemon {
         let raw_messages = {
             let mut q = self.inbound_queue.lock();
             let mut drained = Vec::new();
-            for _ in 0..limit {
-                if let Some(m) = q.pop_front() {
+            let mut kept = VecDeque::with_capacity(q.len());
+            for m in q.drain(..) {
+                if drained.len() < limit && wanted(&m) {
                     drained.push(m);
                 } else {
-                    break;
+                    kept.push_back(m);
                 }
             }
+            *q = kept;
             drained
         };
 
@@ -2008,7 +2068,7 @@ impl AgentDaemon {
         let _ = self.audit.record(
             creds.pid,
             creds.uid,
-            "recv",
+            op_name,
             "allowed",
             Some(&format!("count={}", messages.len())),
         );
@@ -2249,7 +2309,7 @@ impl AgentDaemon {
             } else if let Some(relay) = self.current_relay_client() {
                 // First drain any pending `session_setup` from this peer so we avoid
                 // unnecessary simultaneous-open glare when the peer already initiated.
-                let _ = self.poll_relay_inbox(false, None).await;
+                let _ = self.poll_relay_inbox(false, None, None).await;
                 if self.session_manager.session_wire_version(peer_id).is_none() {
                     match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
                         Ok(init_pkt) => {
@@ -2347,7 +2407,7 @@ impl AgentDaemon {
             if self.session_manager.is_session_upgraded(peer_id) {
                 return true;
             }
-            let _ = self.poll_relay_inbox(false, None).await;
+            let _ = self.poll_relay_inbox(false, None, None).await;
             if self.session_manager.is_session_upgraded(peer_id) {
                 return true;
             }
@@ -2499,7 +2559,7 @@ impl AgentDaemon {
         // Ensure Wire v2 session is upgraded before encrypting outbound data (online peers
         // ALWAYS retain ephemeral Wire v2 forward secrecy as the primary transport).
         if !self.session_manager.is_session_upgraded(peer_id) {
-            let _ = self.poll_relay_inbox(false, None).await;
+            let _ = self.poll_relay_inbox(false, None, None).await;
             if !self.session_manager.is_session_upgraded(peer_id) {
                 let (still_awaiting, last_init_at) = self
                     .peers_by_did
@@ -2754,6 +2814,8 @@ impl AgentDaemon {
     ///   to bounded single ACKs (`MAX_ACKS_PER_POLL`) on HTTP 404/405 and graceful HTTP `429`
     ///   retry/deferral so junk floods never exhaust the recipient's read quota or drop
     ///   already-queued messages (P2 / P2-3).
+    /// - `sealed_from` limits step 3b to one sender; other senders' sealed envelopes stay
+    ///   un-ACKed on the relay.
     /// - Poisoned / malformed / forged / replayed envelopes are audited and ACKed so a
     ///   malicious sender can never crash the daemon, emit forged data to MCP, or permanently
     ///   wedge subsequent legitimate messages.
@@ -2761,6 +2823,7 @@ impl AgentDaemon {
         &self,
         process_wire_messages: bool,
         sealed_recv_limit: Option<usize>,
+        sealed_from: Option<&str>,
     ) -> Result<usize, RelayClientError> {
         let _poll_guard = self.relay_poll_lock.lock().await;
         let Some(relay) = self.current_relay_client() else {
@@ -2792,6 +2855,7 @@ impl AgentDaemon {
                     Some("session_setup"),
                     false,
                     0,
+                    None,
                     &mut acks_used,
                     &mut did_fetches_used,
                     &mut rate_limited,
@@ -2813,6 +2877,7 @@ impl AgentDaemon {
                     Some("message"),
                     true,
                     0,
+                    None,
                     &mut acks_used,
                     &mut did_fetches_used,
                     &mut rate_limited,
@@ -2825,9 +2890,16 @@ impl AgentDaemon {
         //     messages already queued in `inbound_queue`. Because `sealed_pq_v1` uses persisted
         //     custody keys, unconsumed envelopes remain safely durable on the relay across restarts!
         if let Some(recv_limit) = sealed_recv_limit {
-            let q_len = self.inbound_queue.lock().len();
+            let (q_len, q_wanted) = {
+                let q = self.inbound_queue.lock();
+                let wanted = q
+                    .iter()
+                    .filter(|m| sealed_from.is_none_or(|did| did == m.from_did))
+                    .count();
+                (q.len(), wanted)
+            };
             let sealed_budget = recv_limit
-                .saturating_sub(q_len)
+                .saturating_sub(q_wanted)
                 .min(MAX_INBOUND_QUEUE.saturating_sub(q_len));
             if sealed_budget > 0 && !rate_limited && acks_used < MAX_ACKS_PER_POLL {
                 handled += self
@@ -2836,6 +2908,7 @@ impl AgentDaemon {
                         Some(SEALED_PQ_V1_RELAY_TYPE),
                         false,
                         sealed_budget,
+                        sealed_from,
                         &mut acks_used,
                         &mut did_fetches_used,
                         &mut rate_limited,
@@ -3082,6 +3155,7 @@ impl AgentDaemon {
         msg_type_filter: Option<&str>,
         process_wire_messages: bool,
         mut sealed_budget: usize,
+        sealed_from: Option<&str>,
         acks_used: &mut usize,
         did_fetches_used: &mut usize,
         rate_limited: &mut bool,
@@ -3175,6 +3249,10 @@ impl AgentDaemon {
                                 stop_paging = true;
                                 break;
                             }
+                            continue;
+                        }
+                        if sealed_from.is_some_and(|did| did != env.from) {
+                            // Another sender's envelope stays on the relay for a later `Recv`.
                             continue;
                         }
                         if *rate_limited
@@ -3656,6 +3734,7 @@ impl AgentDaemon {
                     owner_auth_json: None,
                 };
                 self.inbound_queue.lock().push_back(msg);
+                self.note_wire_arrival(&env.from);
 
                 // P2-2: ACK all deferred fragment envelopes for this message AND this final
                 // envelope ONLY AFTER the complete reassembled message is enqueued!

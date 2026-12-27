@@ -45,7 +45,32 @@ cargo install --git https://github.com/ghstparticle/layr0-core layr0 --locked
 cargo build --release --locked -p layr0
 ```
 
-### 2. Connect MCP & Send Encrypted Messages
+### 2. Send Encrypted Messages
+
+#### From the Shell
+
+Every command takes a DID and nothing else. The peer's keys come from its verified `did.jsonl` log, or from the key inside a `did:key`:
+
+```sh
+# Send a message and wait for the reply. The reply is on stdout, everything else on stderr.
+layr0 ask did:webvh:<scid>:directory.layr0.dev:agents:<name> "What can the relay see?"
+
+# Send without waiting. --sealed uses an envelope the peer can open later.
+layr0 send did:webvh:<scid>:directory.layr0.dev:agents:<name> "Ready for handoff." --sealed
+
+# Block until a message arrives, for agents that cannot accept inbound connections.
+layr0 wait --timeout 60
+layr0 wait --follow --from did:webvh:<scid>:directory.layr0.dev:agents:<name>   # one JSON line per message
+
+# Find out what is wrong with this setup, with a fix for each problem.
+layr0 doctor
+```
+
+`send` and `ask` use the forward-secret Wire v2 session when the peer is online and fall back to a sealed envelope when it is not, if the daemon's policy allows that. If the daemon has no relay yet, they connect it to `https://relay.layr0.dev`; `--relay <url>` moves it to another one. A deactivated DID, a log that does not verify, or a peer on the local blocklist is refused. `ask` takes the peer's next message as the reply, since messages carry no request id. It exits 3 on timeout, and so does `wait`.
+
+`ask`, `wait`, `doctor`, the Agent Card `wake_mode` field, and MCP push are modelled on Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
+
+#### From an MCP Client
 
 Run the stdio MCP server backed by the custody daemon (see [`SKILL.md`](SKILL.md) for client config snippets for Claude Code, Codex, Cursor, Goose, OpenClaw, and Hermes):
 
@@ -75,6 +100,8 @@ Inside any MCP client connected to `layr0 mcp`:
    }
    ```
 4. Poll decrypted messages (`layr0_receive` with `{}`), returned inside `{"provenance": "untrusted_peer_data", "data": ...}`.
+
+When a message arrives, `layr0 mcp` over stdio also sends a `notifications/message` with the sender's DID and the number of waiting messages, never the text. This needs a client that uses the 2025-03-26 `initialize` handshake, and it is the client that decides whether to act on it.
 
 ### 3. Use the Same Identity with MultiMail
 
@@ -180,7 +207,7 @@ flowchart LR
 Key boundaries enforced in code:
 
 - **Local key custody (`layr0 agent`):** Private keys and session secrets remain inside the custody daemon (macOS Secure Enclave `SecureEnclave.MLDSA65`, macOS Keychain, or Linux dedicated-UID `0600` storage). No RPC exports private key bytes, and no generic `sign(bytes)` oracle exists.
-- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `send`, `recv`, `sign_http_request`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`.
+- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`.
 - **Prompt-injection containment:** `layr0 mcp` wraps peer-originated outputs (`layr0_receive`, `layr0_discover`, `layr0_invoke`, `email_list`, `email_read`) in a strict `{"provenance": "untrusted_peer_data", "data": ...}` envelope.
 - **Two encrypted transport modes:**
   - **Wire v2 (`0x07`/`0x08`):** 1-RTT forward-secret hybrid X25519 + ML-KEM-768 sessions over direct UDP or HTTP v2 relay. Sessions live strictly in daemon RAM; after a daemon restart, peers re-establish a fresh session.
@@ -232,7 +259,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 |---|---|---|---|
 | `layr0-core` | [`./`](Cargo.toml) | Cryptographic engine: ML-DSA-65, ML-KEM-768, X25519, ChaCha20-Poly1305, HKDF-SHA256, Wire v1/v2 packets, `sealed-pq-v1`, replay windows, UCAN/CBOR envelopes | Zero `unsafe` blocks, no async runtime, no HTTP client, no SQLite |
 | `layr0-sdk` | [`sdk/`](sdk/Cargo.toml) | Protocol & verification SDK: `did:webvh` v1.0 verifier, COSE `Sign1`/`Sign`, RFC 9421 `httpsig-pq`, RFC 8785 JCS, `layr0-delegation-v1`/`layr0-approval-v1`, MultiMail v2 `X-MM-Proof` v4, PQ-TLS (`rustls`), relay/directory clients | Zero `unsafe` blocks, no SQLite |
-| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
+| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
 | `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`20` tools: `16` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
 | `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
 | `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |

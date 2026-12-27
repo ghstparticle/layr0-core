@@ -162,6 +162,32 @@ async fn assert_retires_sessions(tool: &str, status: &str) {
 }
 
 #[tokio::test]
+async fn inbound_message_is_announced_without_its_text_and_not_for_a_blocked_peer() {
+    let f = Fixture::new(1).await;
+    let (notices, mut announced) = crate::push::channel();
+    f.state.agent_state.lock().await.inbound_notices = Some(notices);
+    for expected in 1..=2 {
+        let packet = f.remote.prepare_outbound(f.peers[0], b"secret").unwrap();
+        f.deliver(packet.as_bytes(), &f.did).await;
+        let notice = announced.try_recv().unwrap();
+        assert_eq!(
+            (notice.from.as_str(), notice.pending),
+            (f.did.as_str(), expected)
+        );
+    }
+
+    f.state.agent_state.lock().await.blocklist = vec![BlocklistEntry {
+        did: f.did.clone(),
+        name: None,
+        rejected_at: String::new(),
+        reason: None,
+    }];
+    let packet = f.remote.prepare_outbound(f.peers[0], b"secret").unwrap();
+    f.deliver(packet.as_bytes(), &f.did).await;
+    assert!(announced.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn orphan_authenticated_session_cannot_deliver_under_synthetic_peer_id() {
     let f = Fixture::new(1).await;
     let peer = f.peers[0];
