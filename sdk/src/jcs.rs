@@ -11,8 +11,9 @@
 //! - Numbers formatted strictly per ECMAScript `Number::toString` (§3.2.2.3 /
 //!   ES2015 §7.1.12.1), rejecting `NaN` and `±Infinity`.
 //! - Security hardening: [`parse_json_no_duplicate_keys`] rejects duplicate JSON
-//!   object keys at any nesting level, and recursion depth is bounded by
-//!   [`MAX_JCS_DEPTH`] (`128`) during both parsing and canonical serialization.
+//!   object keys at any nesting level and keys `serde_json` reserves for itself, and
+//!   recursion depth is bounded by [`MAX_JCS_DEPTH`] (`128`) during both parsing and
+//!   canonical serialization.
 
 use std::fmt;
 
@@ -25,8 +26,19 @@ use crate::error::{Result, SdkError};
 /// Maximum JSON container nesting depth permitted during strict parsing and JCS serialization.
 pub const MAX_JCS_DEPTH: usize = 128;
 
+/// Prefix of the object keys `serde_json` uses internally for `RawValue` and `Number`.
+///
+/// With its `raw_value` feature on, which any crate in the build can cause (`axum` does),
+/// decoding a `Value` replaces `{"$serde_json::private::RawValue": "<json>"}` with the parsed
+/// `<json>`. Callers here hash or verify the strict `Value` and then decode it again into
+/// typed structs, so such a key would let the signed JSON and the decoded JSON differ.
+const SERDE_JSON_RESERVED_PREFIX: &str = "$serde_json::private::";
+
 /// Parse raw JSON text into a `serde_json::Value` while **rejecting duplicate object keys**
 /// at any nesting level, rejecting trailing bytes, and enforcing [`MAX_JCS_DEPTH`].
+///
+/// Also rejects any object key starting with `$serde_json::private::`. It is valid JSON, but
+/// `serde_json` can give it another meaning when the returned `Value` is decoded again.
 pub fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value> {
     let mut de = serde_json::Deserializer::from_str(raw);
     let value = StrictValueSeed { depth: 0 }
@@ -134,6 +146,11 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
         }
         let mut map = Map::new();
         while let Some(key) = access.next_key::<String>()? {
+            if key.starts_with(SERDE_JSON_RESERVED_PREFIX) {
+                return Err(serde::de::Error::custom(format!(
+                    "reserved JSON object key '{key}'"
+                )));
+            }
             let val = access.next_value_seed(StrictValueSeed { depth: next_depth })?;
             if map.contains_key(&key) {
                 return Err(serde::de::Error::custom(format!(
@@ -421,5 +438,31 @@ mod tests {
             v = Value::Array(vec![v]);
         }
         assert!(canonicalize_value(&v).is_err());
+    }
+
+    /// Rejected whether or not `serde_json`'s `raw_value` feature is on in this build.
+    #[test]
+    fn rejects_keys_serde_json_reserves() {
+        for raw in [
+            r#"{"$serde_json::private::RawValue":12}"#,
+            r#"{"$serde_json::private::RawValue":"{\"a\":1,\"a\":2}"}"#,
+            r#"{"\u0024serde_json::private::RawValue":"1"}"#,
+            r#"{"$serde_json::private::Number":"12"}"#,
+            // `Map` sorts its keys, so a later member can come first when decoded again.
+            r#"{"a":[{"b":1,"$serde_json::private::RawValue":"1"}]}"#,
+        ] {
+            let err = parse_json_no_duplicate_keys(raw).expect_err(raw);
+            assert!(
+                err.to_string().contains("reserved JSON object key"),
+                "{err}"
+            );
+        }
+        // Only the key is reserved, and only with the full prefix.
+        for raw in [
+            r#"{"a":"$serde_json::private::RawValue"}"#,
+            r#"{"$serde_json":1,"$ref":2}"#,
+        ] {
+            parse_json_no_duplicate_keys(raw).expect(raw);
+        }
     }
 }

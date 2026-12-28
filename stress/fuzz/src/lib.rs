@@ -379,9 +379,21 @@ fn member_count(value: &Value) -> usize {
     }
 }
 
+/// Does any object, at any level, have a key that `serde_json` keeps for its own use?
+fn has_reserved_key(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(has_reserved_key),
+        Value::Object(map) => {
+            map.iter().any(|(k, v)| k.starts_with("$serde_json::private::") || has_reserved_key(v))
+        }
+        _ => false,
+    }
+}
+
 /// Strict JSON against `serde_json`: whatever the strict parser accepts has the
 /// same value in `serde_json`, no duplicate key and bounded nesting. The other way, once `serde_json`
-/// has dropped duplicate keys the strict parser must accept the result.
+/// has dropped duplicate keys the strict parser must accept the result, unless it holds a
+/// key `serde_json` reserves, which the strict parser must reject.
 pub fn strict_json_diff(data: &[u8]) -> Result<(), String> {
     let Ok(text) = std::str::from_utf8(data) else {
         return Ok(());
@@ -401,8 +413,10 @@ pub fn strict_json_diff(data: &[u8]) -> Result<(), String> {
     }
     if let Some(reference) = reference {
         let deduplicated = reference.to_string();
+        let reserved = has_reserved_key(&reference);
         match parse_json_no_duplicate_keys(&deduplicated) {
-            Ok(v) if v == reference => {}
+            Ok(v) if v == reference && !reserved => {}
+            Err(_) if reserved => {}
             other => return Err(format!("strict parser on {deduplicated}: {other:?}")),
         }
     }

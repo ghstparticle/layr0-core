@@ -432,3 +432,29 @@ fn rejects_missing_prerotation_reused_update_key_duplicate_json_keys_and_deactiv
     );
     assert!(verify_did_log(&did_ok, &dup_key_line, None, now).is_err());
 }
+
+/// The hash and proof cover the received JSON, but the resolved document is decoded from it
+/// again. With `serde_json`'s `raw_value` feature on, that second decode would replace this
+/// `assertionMethod` with the JSON inside the string, which other resolvers never see.
+#[test]
+fn rejects_signed_log_whose_state_serde_json_would_rewrite() {
+    let k1 = PreRotatedUpdateKey::generate();
+    let k2 = PreRotatedUpdateKey::generate();
+    let hidden = json!([{
+        "id": "#hidden",
+        "type": "Multikey",
+        "publicKeyMultibase": MlDsa65KeyPair::generate().unwrap().public_key().to_multibase(),
+    }]);
+    let state = json!({
+        "id": "did:webvh:{SCID}:example.com",
+        "assertionMethod": { "$serde_json::private::RawValue": hidden.to_string() },
+    });
+    let (did, entry, _) =
+        create_initial_entry(&state, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+    let line = entry.to_json_line().unwrap();
+    let now = parse_utc_iso8601("2026-12-08T10:05:00Z").unwrap();
+    match verify_did_log(&did, &line, None, now) {
+        Ok(log) => panic!("accepted with state {}", log.latest_document()),
+        Err(e) => assert!(e.to_string().contains("reserved JSON object key"), "{e}"),
+    }
+}
