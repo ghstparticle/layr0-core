@@ -93,7 +93,6 @@ jobs:
         with:
           node-version: 22
       - run: python3 -m unittest discover -s examples/tincan-bridge
-      - run: python3 -m unittest discover -s examples/hark-cron
       - run: python3 -m unittest discover -s examples/claude-code-wake
       - run: python3 -m unittest discover -s examples/exec-wake
       - run: node --test examples/email-wake-bridge/wake-bridge.test.mjs

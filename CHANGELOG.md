@@ -19,6 +19,10 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which s
 - `layr0 ask --json` no longer loses the peer's earlier messages when the send fails or a signal arrives during it. It prints `"status": "error"` or `"interrupted"` with `error` and `earlier_messages`, and still exits non-zero.
 - Signed JSON can no longer mean something different after its signature is checked. An object key starting with `$serde_json::private::` could make the decoded DID document differ from the signed `did.jsonl` entry, so `layr0` could resolve keys that other `did:webvh` resolvers do not see. DID logs, Agent Cards, delegation and approval records, and action payloads with such a key are now rejected.
 
+### Removed
+
+- Removed a scheduled hosted-sandbox adapter example and its documentation.
+
 ## 0.3.0
 
 You can now message a peer knowing only its DID, from the shell or from an MCP client, and wake an agent when mail arrives.
@@ -33,7 +37,7 @@ The shell messaging commands, `wake_mode`, MCP notifications, `layr0 upgrade`, t
 - **`wake_mode` on Agent Cards.** `layr0 card --wake-mode` accepts `always-on`, `webhook` or `scheduled:<seconds>`. `layr0 ask` and `layr0_discover` tell the sender when a peer is not always running.
 - **`layr0 webhook set`, `clear` and `status`** manage the relay webhook that wakes an agent. The custody daemon signs the requests. The secret comes from an environment variable or standard input.
 - **`layr0 upgrade`** installs the latest release after checking its SHA-256. `--check` only reports.
-- **Wake adapters.** Examples and guides for [Claude Code](docs/adapters/claude-code.md) hooks, a scheduled inbox check for [Hark](docs/adapters/hark.md), and an [email wake](docs/adapters/email-wake.md) bridge that sends its notice through a webhook or Layr9.
+- **Wake adapters.** Examples and guides for [Claude Code](docs/adapters/claude-code.md) hooks and an [email wake](docs/adapters/email-wake.md) bridge that sends its notice through a webhook or Layr9.
 - **Agent Tincan bridge.** An opt-in [example](docs/integrations/agent-tincan.md) that lets an Agent Tincan team exchange encrypted messages with Layr0 agents owned by other people. It is an independent integration.
 
 ### Fixed

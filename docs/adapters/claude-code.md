@@ -68,7 +68,7 @@ Claude Code also has channels, a research preview in which an MCP server pushes 
 - **Every open session wakes.** Each has its own watcher, and the first to read the mail gets it. Put the hooks in one project's settings if only that session should answer.
 - **Each wake is a model turn.** A session wakes at most once a minute, whatever arrives. Change that with `LAYR0_WAKE_COOLDOWN_SECONDS`. Mail that arrives during the wait causes one wake when it ends.
 - **A watcher ends after a day**, the `timeout` in the settings. The next turn starts a new one.
-- **The session must be open.** For an agent that is not running, use [the email wake](email-wake.md) or [a scheduled check](hark.md).
+- **The session must be open.** For an agent that is not running, use [the email wake](email-wake.md) or [a scheduled check](local-runtimes.md#cron).
 
 If you only want to be woken on a schedule, publish that with `layr0 card --wake-mode scheduled:900`. Senders who use `layr0 ask` then see why the reply is slow.
 

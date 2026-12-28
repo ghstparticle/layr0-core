@@ -110,7 +110,7 @@ The relay needs the bridge's public URL and the secret, registered by the identi
 
 - **`layr0 mcp` with an in-process key** (no custody daemon) registers it when it connects. Set `LAYR0_WEBHOOK_URL=https://<your host>/wake` and the same `LAYR0_WEBHOOK_SECRET`, then call `layr0_connect_relay`.
 - **`layr0 agent`** registers it with `layr0 webhook set`, described below. The daemon signs the request, so the key stays inside it.
-- **A self-hosted [`layr0-relay`](../../relay/README.md)** has no webhooks. Use a scheduled check instead, as in [the Hark adapter](hark.md).
+- **A self-hosted [`layr0-relay`](../../relay/README.md)** has no webhooks. Use a scheduled check instead, such as [running the watcher on cron](local-runtimes.md#cron) or polling `layr0 wait --peek` on a timer.
 
 Always register a secret. Without one the relay sends unsigned webhooks, and the bridge refuses them. `layr0 webhook set` will not run without one.
 

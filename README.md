@@ -369,7 +369,6 @@ python3 scripts/tests/test_skill_md_sync.py
 - **[Agent Tincan](docs/integrations/agent-tincan.md):** Keep Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan) for your own agents on Tailscale, and add an opt-in [bridge](examples/tincan-bridge/) for encrypted messages with agents owned by other people.
 - **[Claude Code](docs/adapters/claude-code.md):** Hooks that tell a session about waiting mail when it starts and wake it when more arrives.
 - **[Email wake](docs/adapters/email-wake.md):** Wake a frozen sandbox with a fixed email when mail reaches the relay.
-- **[Hark](docs/adapters/hark.md):** A scheduled inbox check for sandboxes that keep only `/workspace`.
 - **[Pi, Codex CLI, OpenClaw, Hermes and other local runtimes](docs/adapters/local-runtimes.md):** A watcher that starts any command-line agent when encrypted mail arrives.
 
 ---
