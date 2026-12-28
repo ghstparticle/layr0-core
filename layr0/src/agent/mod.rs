@@ -61,9 +61,9 @@ use layr0_core::protocol::wire::{
 };
 use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::session_manager::{
-    select_wire_version, InboundOutcome, SessionManager, V2PeerDirectory,
+    is_session_confirmation, select_wire_version, InboundOutcome, SessionManager, V2PeerDirectory,
 };
-use layr0_core::types::{OversightMode, PacketType, VersionPinKey};
+use layr0_core::types::{OversightMode, PacketType, SessionState, VersionPinKey};
 use layr0_sdk::agent_card::AgentCard;
 use layr0_sdk::delegation_v1::{
     compute_action_digest_v1, parse_approval_v1_json_value, parse_delegation_v1_json_value,
@@ -381,6 +381,10 @@ struct PeerBookEntry {
     wire_version: u16,
     awaiting_confirm: bool,
     last_handshake_init_at: Option<Instant>,
+    /// Our latest `0x07`, kept to repeat it once if the peer's own `0x07` crosses it.
+    repeatable_init: Option<Vec<u8>>,
+    /// The peer's `0x07` we answered last. The peer may repeat it once, which is no attack.
+    answered_init: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -757,6 +761,8 @@ impl AgentDaemon {
                     },
                     awaiting_confirm: false,
                     last_handshake_init_at: None,
+                    repeatable_init: None,
+                    answered_init: None,
                 },
             );
         }
@@ -1138,9 +1144,33 @@ impl AgentDaemon {
             WIRE_VERSIONS_V1_V2,
             None,
         )?;
+        Self::note_handshake_init(entry, &init_pkt);
+        Ok(init_pkt)
+    }
+
+    /// Start a handshake so that we can send to a peer whose own handshake we answered. The
+    /// session we accepted stays able to receive.
+    fn reinitiate_peer_handshake(
+        &self,
+        peer_did: &str,
+        peer_id: PeerId,
+    ) -> Result<Vec<u8>, ProofNetError> {
+        let mut book = self.peers_by_did.lock();
+        let entry = book
+            .get_mut(peer_did)
+            .filter(|e| e.peer_id == peer_id)
+            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
+        let init_pkt = self
+            .session_manager
+            .reinitiate_v2_handshake(peer_id, WIRE_VERSIONS_V1_V2)?;
+        Self::note_handshake_init(entry, &init_pkt);
+        Ok(init_pkt)
+    }
+
+    fn note_handshake_init(entry: &mut PeerBookEntry, init_pkt: &[u8]) {
         entry.awaiting_confirm = true;
         entry.last_handshake_init_at = Some(Instant::now());
-        Ok(init_pkt)
+        entry.repeatable_init = Some(init_pkt.to_vec());
     }
 
     async fn run_session_tick(&self) {
@@ -1252,11 +1282,17 @@ impl AgentDaemon {
             Ok(PacketType::HandshakeRespPQ) => {
                 // The receiver index identifies the peer, not the source address:
                 // a peer may have roamed, or share its address with another.
-                match self.session_manager.complete_v2_handshake_resp(raw, None) {
-                    Ok(peer_id) => {
+                match self
+                    .session_manager
+                    .complete_v2_handshake_resp_confirming(raw, None)
+                {
+                    Ok((peer_id, confirmation)) => {
                         let Some(did) = self.authorize_session_peer(peer_id, src) else {
                             return;
                         };
+                        if let Some(packet) = confirmation {
+                            let _ = self.udp.send_to(packet.as_bytes(), src).await;
+                        }
                         self.session_manager.pin_peer_v2(Some(&did), None);
                         if let Some(entry) = self
                             .peers_by_did
@@ -1303,7 +1339,10 @@ impl AgentDaemon {
                         self.note_wire_arrival(&from_did);
                     }
                     Ok(InboundOutcome::FragmentBuffered(peer_id)) => {
-                        self.authorize_session_peer(peer_id, src);
+                        let did = self.authorize_session_peer(peer_id, src);
+                        if let Some(did) = did.filter(|_| is_session_confirmation(raw)) {
+                            self.note_session_confirmed(&did);
+                        }
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, %src, "dropped inbound encrypted packet");
@@ -2266,6 +2305,8 @@ impl AgentDaemon {
                             wire_version: selected,
                             awaiting_confirm: false,
                             last_handshake_init_at: None,
+                            repeatable_init: None,
+                            answered_init: None,
                         },
                     );
                     // Map the DID before admitting handshakes: a session must
@@ -2357,6 +2398,9 @@ impl AgentDaemon {
                 // First drain any pending `session_setup` from this peer so we avoid
                 // unnecessary simultaneous-open glare when the peer already initiated.
                 let _ = self.poll_relay_inbox(false, None, None).await;
+                // Held until our 0x07 is posted, so that it reaches the relay before any 0x08
+                // we send. The peer confirms a crossed session only if it has seen our 0x07.
+                let poll_guard = self.relay_poll_lock.lock().await;
                 if self.session_manager.session_wire_version(peer_id).is_none() {
                     match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
                         Ok(init_pkt) => {
@@ -2391,6 +2435,7 @@ impl AgentDaemon {
                                     message: format!("relay session_setup failed: {e}"),
                                 };
                             }
+                            drop(poll_guard);
                             self.relay_poll_notify.notify_one();
                             session_ready = self
                                 .wait_for_relay_handshake(peer_id, Duration::from_secs(3))
@@ -2401,6 +2446,12 @@ impl AgentDaemon {
                                     entry.last_handshake_init_at = None;
                                 }
                             }
+                            let _ = self.persist_peers();
+                        }
+                        // The background poller answered the peer's own 0x07 since the
+                        // check above. `Send` waits for that session to be confirmed.
+                        Err(_) if self.session_manager.session_wire_version(peer_id).is_some() => {
+                            self.relay_poll_notify.notify_one();
                             let _ = self.persist_peers();
                         }
                         Err(e) => {
@@ -2448,24 +2499,41 @@ impl AgentDaemon {
         }
     }
 
+    /// Poll the relay until the session with `peer_id` can send, or until `timeout`.
     async fn wait_for_relay_handshake(&self, peer_id: PeerId, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
-            if self.session_manager.is_session_upgraded(peer_id) {
-                return true;
-            }
-            let _ = self.poll_relay_inbox(false, None, None).await;
-            if self.session_manager.is_session_upgraded(peer_id) {
-                return true;
+        loop {
+            // The packet that confirms a session we accepted is a `message` envelope.
+            let awaiting = self.awaits_confirmation(peer_id);
+            let _ = self.poll_relay_inbox(awaiting, None, None).await;
+            {
+                // A `0x08` is handled under this lock, so once it is free our confirmation
+                // has been posted and the peer can send too.
+                let _poll_guard = self.relay_poll_lock.lock().await;
+                if self.session_manager.is_session_upgraded(peer_id)
+                    && !self.awaits_confirmation(peer_id)
+                {
+                    return true;
+                }
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                break;
+                return false;
             }
             let wait = remaining.min(Duration::from_millis(150));
             let _ = tokio::time::timeout(wait, self.handshake_notify.notified()).await;
         }
-        self.session_manager.is_session_upgraded(peer_id)
+    }
+
+    /// We answered a `0x07` from the peer and nothing has arrived under that session yet. It
+    /// is either the only session, which may not send, or due to replace the current one.
+    fn awaits_confirmation(&self, peer_id: PeerId) -> bool {
+        self.session_manager.has_replacement_candidate(peer_id)
+            || self.has_only_accepted_session(peer_id)
+    }
+
+    fn has_only_accepted_session(&self, peer_id: PeerId) -> bool {
+        self.session_manager.peer_session_state(peer_id) == Some(SessionState::ResponderUnconfirmed)
     }
 
     async fn op_send(
@@ -2605,8 +2673,24 @@ impl AgentDaemon {
 
         // Ensure Wire v2 session is upgraded before encrypting outbound data (online peers
         // ALWAYS retain ephemeral Wire v2 forward secrecy as the primary transport).
-        if !self.session_manager.is_session_upgraded(peer_id) {
+        if !self.session_manager.is_session_upgraded(peer_id) || self.awaits_confirmation(peer_id) {
             let _ = self.poll_relay_inbox(false, None, None).await;
+            if self.awaits_confirmation(peer_id) {
+                // A peer that has seen a 0x07 from us confirms as soon as it reads our 0x08.
+                // One that has not waits for its own first message, so only look for that.
+                let peer_confirms = self
+                    .peers_by_did
+                    .lock()
+                    .get(&peer_did)
+                    .is_some_and(|e| e.repeatable_init.is_some())
+                    || !self.has_only_accepted_session(peer_id);
+                let timeout = if peer_confirms {
+                    HANDSHAKE_REINIT_COOLDOWN
+                } else {
+                    Duration::ZERO
+                };
+                self.wait_for_relay_handshake(peer_id, timeout).await;
+            }
             if !self.session_manager.is_session_upgraded(peer_id) {
                 let (still_awaiting, last_init_at) = self
                     .peers_by_did
@@ -2620,9 +2704,16 @@ impl AgentDaemon {
                 // secret Wire v2 instead of staying permanently downgraded to `sealed_pq_v1`.
                 let should_reinitiate = !still_awaiting
                     || last_init_at.is_none_or(|t| t.elapsed() >= HANDSHAKE_REINIT_COOLDOWN);
-                if should_reinitiate {
-                    let _ = self.session_manager.remove_peer(peer_id);
-                    match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
+                // Held until our 0x07 is posted, as in `op_connect`.
+                let poll_guard = self.relay_poll_lock.lock().await;
+                if should_reinitiate && !self.session_manager.is_session_upgraded(peer_id) {
+                    let init = if self.has_only_accepted_session(peer_id) {
+                        self.reinitiate_peer_handshake(&peer_did, peer_id)
+                    } else {
+                        let _ = self.session_manager.remove_peer(peer_id);
+                        self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id)
+                    };
+                    match init {
                         Ok(init_pkt) => {
                             let recv_idx = self
                                 .session_manager
@@ -2672,6 +2763,7 @@ impl AgentDaemon {
                         }
                     }
                 }
+                drop(poll_guard);
                 let wait_timeout = if should_reinitiate {
                     Duration::from_secs(3)
                 } else {
@@ -3605,6 +3697,7 @@ impl AgentDaemon {
                 ) {
                     Ok(resp_pkt) => {
                         if let Some(entry) = self.peers_by_did.lock().get_mut(&env.from) {
+                            entry.answered_init = Some(raw.clone());
                             entry.awaiting_confirm = false;
                             entry.last_handshake_init_at = None;
                             entry.wire_version = WIRE_VERSION_2;
@@ -3643,14 +3736,50 @@ impl AgentDaemon {
                         // Local lower static X25519 key won simultaneous-open glare;
                         // keep our `AwaitingConfirm` session and ACK the peer's 0x07.
                         Self::push_pending_ack(pending_acks, env.id.clone());
+                        // The peer drops a 0x07 from a sender it has not added yet, and ours
+                        // may have arrived then. Its own 0x07 shows it has added us now, so
+                        // repeat ours once. A peer that did answer the first copy drops
+                        // this one.
+                        let init = self
+                            .peers_by_did
+                            .lock()
+                            .get_mut(&env.from)
+                            .and_then(|entry| entry.repeatable_init.take());
+                        if let Some(init) = init {
+                            let recv_idx = self
+                                .session_manager
+                                .receiver_index_for_peer(peer_id)
+                                .map(|r| r.0);
+                            if let Err(e) = relay
+                                .send_session_setup(
+                                    &self.identity,
+                                    &env.from,
+                                    recv_idx,
+                                    None,
+                                    &init,
+                                )
+                                .await
+                            {
+                                tracing::warn!(error = %e, to = %env.from, "failed to repeat 0x07 over relay");
+                            }
+                        }
                         false
                     }
                     Err(e) => {
-                        self.record_relay_poison(
-                            &env.id,
-                            &env.from,
-                            &format!("rejected 0x07 HandshakeInitPQ: {e}"),
-                        );
+                        let is_expected_repeat = matches!(e, ProofNetError::ReplayDetected(_))
+                            && self
+                                .peers_by_did
+                                .lock()
+                                .get_mut(&env.from)
+                                .and_then(|entry| entry.answered_init.take_if(|init| *init == raw))
+                                .is_some();
+                        if !is_expected_repeat {
+                            self.record_relay_poison(
+                                &env.id,
+                                &env.from,
+                                &format!("rejected 0x07 HandshakeInitPQ: {e}"),
+                            );
+                        }
                         Self::push_pending_ack(pending_acks, env.id.clone());
                         false
                     }
@@ -3669,9 +3798,9 @@ impl AgentDaemon {
                 }
                 match self
                     .session_manager
-                    .complete_v2_handshake_resp(&raw, Some(&env.from))
+                    .complete_v2_handshake_resp_confirming(&raw, Some(&env.from))
                 {
-                    Ok(peer_id) => {
+                    Ok((peer_id, confirmation)) => {
                         let bound_did = self.peer_did_for_id(peer_id);
                         if bound_did.as_deref() != Some(env.from.as_str()) {
                             self.record_relay_poison(
@@ -3687,6 +3816,15 @@ impl AgentDaemon {
                             entry.wire_version = WIRE_VERSION_2;
                             entry.awaiting_confirm = false;
                             entry.last_handshake_init_at = None;
+                        }
+                        if let Some(packet) = confirmation {
+                            // If this fails, our first message confirms the session instead.
+                            if let Err(e) = relay
+                                .send_encrypted_message(&self.identity, &env.from, &packet)
+                                .await
+                            {
+                                tracing::warn!(error = %e, to = %env.from, "failed to confirm session over relay");
+                            }
                         }
                         let _ = self.persist_peers();
                         self.handshake_notify.notify_waiters();
@@ -3808,6 +3946,11 @@ impl AgentDaemon {
                     );
                     Self::push_pending_ack(pending_acks, env.id.clone());
                     return false;
+                }
+                if is_session_confirmation(&raw) {
+                    self.note_session_confirmed(&env.from);
+                    Self::push_pending_ack(pending_acks, env.id.clone());
+                    return true;
                 }
                 // P2-2: Defer ACK until full reassembly succeeds and the complete plaintext is
                 // enqueued in `inbound_queue` so transient poll errors or incomplete reassembly
@@ -6051,6 +6194,9 @@ fn validate_sender_webvh_url(
         })
     }
 }
+
+#[cfg(test)]
+mod relay_handshake_tests;
 
 #[cfg(test)]
 mod tests {

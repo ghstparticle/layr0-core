@@ -15,6 +15,7 @@ use tokio::time::Instant as TokioInstant;
 
 use layr0_core::crypto::sealed::SEALED_PQ_V1_RELAY_TYPE;
 use layr0_core::protocol::wire::WIRE_VERSION_2;
+use layr0_core::types::SessionState;
 use layr0_sdk::peer_did::ValidatedPeerDid;
 
 use super::{AgentDaemon, PeerBookEntry};
@@ -217,6 +218,12 @@ impl AgentDaemon {
         self.inbox_notify.notify_waiters();
     }
 
+    /// Note a session confirmation. It proves the peer is alive and carries no message.
+    pub(super) fn note_session_confirmed(&self, from_did: &str) {
+        self.inbox_tracker.lock().confirm_session(from_did);
+        self.handshake_notify.notify_waiters();
+    }
+
     pub(super) fn invalidate_sealed_peek(&self) {
         self.inbox_tracker.lock().invalidate_sealed_peek();
     }
@@ -266,9 +273,22 @@ impl AgentDaemon {
             (known, entry.and_then(|e| e.addr))
         };
         if let Some((peer_id, wire_version)) = known {
-            if self.session_manager.is_session_upgraded(peer_id)
-                && self.inbox_tracker.lock().session_is_fresh(&peer_did)
-            {
+            let is_alive = || {
+                self.session_manager.is_session_upgraded(peer_id)
+                    && self.inbox_tracker.lock().session_is_fresh(&peer_did)
+            };
+            let mut alive = is_alive();
+            if !alive {
+                // Decrypt what the relay already holds before the old session goes away. That
+                // may include the packet that confirms it.
+                let _ = self.poll_relay_inbox(true, None, None).await;
+                alive = is_alive();
+            }
+            // We answered the peer and it has not sent anything yet. `Send` opens the way from
+            // here, and replacing the session would lose what the peer may already have sent.
+            let accepted = self.session_manager.peer_session_state(peer_id)
+                == Some(SessionState::ResponderUnconfirmed);
+            if alive || accepted {
                 let _ = self.audit.record(
                     creds.pid,
                     creds.uid,
@@ -280,11 +300,9 @@ impl AgentDaemon {
                     peer_did,
                     peer_id: peer_id.0,
                     wire_version,
-                    session_ready: true,
+                    session_ready: alive,
                 };
             }
-            // Decrypt what the relay already holds before the old session goes away.
-            let _ = self.poll_relay_inbox(true, None, None).await;
         }
 
         let resp = self

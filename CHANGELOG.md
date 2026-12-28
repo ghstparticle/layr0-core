@@ -11,6 +11,9 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which s
 
 ### Fixed
 
+- Two agents that add each other at the same time can both send at once. The side that gave way in the crossed handshake could not send until the other side did, so its `layr0_send` failed if the other agent was idle. The initiator now confirms a crossed session itself. Earlier `layr0` versions accept the confirmation and show nothing. Peers that only answer handshakes, such as the webhook bot, are never sent one.
+- An agent that adds a peer late no longer has to wait for the peer's own handshake attempt to time out. The peer repeats the attempt that arrived too early.
+- Sending or running `layr0 send` right after answering a peer's handshake no longer loses a message the peer had already sent under that session.
 - `layr0` no longer waits in silence for a macOS Keychain dialog. After three seconds it says on stderr what it is waiting for and what to do.
 - `layr0 wait --peek`, MCP notifications and the Claude Code wake hooks see mail behind a flood of sealed envelopes. Twenty of them from a sender that is blocked or not in `allowed_peers` used to hide everyone else's until the next receive.
 - `layr0 ask --json` no longer loses the peer's earlier messages when the send fails or a signal arrives during it. It prints `"status": "error"` or `"interrupted"` with `error` and `earlier_messages`, and still exits non-zero.

@@ -383,6 +383,7 @@ fn sim_2_initial_glare_all_24_interleavings_converge() {
         );
         let mut resp_to_a: Option<Vec<u8>> = None;
         let mut resp_to_b: Option<Vec<u8>> = None;
+        let mut confirmation = None;
 
         // Run priority scheduler.
         for _ in 0..8 {
@@ -428,7 +429,9 @@ fn sim_2_initial_glare_all_24_interleavings_converge() {
                 }
                 GlareEvent::DeliverRespToA => {
                     let raw = resp_to_a.take().unwrap();
-                    let _ = a.complete_v2_handshake_resp(&raw, None);
+                    if let Ok((_, packet)) = a.complete_v2_handshake_resp_confirming(&raw, None) {
+                        confirmation = packet;
+                    }
                 }
                 GlareEvent::DeliverRespToB => {
                     let raw = resp_to_b.take().unwrap();
@@ -448,6 +451,24 @@ fn sim_2_initial_glare_all_24_interleavings_converge() {
             Some(SessionState::ResponderUnconfirmed),
             "order {prio:?}: higher-key B must end ResponderUnconfirmed"
         );
+
+        // Once A has seen B's 0x07, its confirmation lets B send before A has any message of
+        // its own. Relays deliver B's 0x07 before its 0x08; without it, A may not confirm.
+        assert!(b.prepare_outbound(shared_peer_id, b"early").is_err());
+        let position = |ev| prio.iter().position(|p| *p == ev).unwrap();
+        let saw_init = position(GlareEvent::DeliverInitToA) < position(GlareEvent::DeliverRespToA);
+        assert!(confirmation.is_some() || !saw_init, "order {prio:?}");
+        if let Some(confirmation) = confirmation {
+            b.process_inbound_assembled(confirmation.as_bytes())
+                .unwrap();
+            let m0 = b
+                .prepare_outbound(shared_peer_id, b"glare-b-first")
+                .unwrap();
+            assert_eq!(
+                a.process_inbound(m0.as_bytes()).unwrap().1,
+                b"glare-b-first"
+            );
+        }
 
         // Verify bidirectional encrypted traffic succeeds!
         let m1 = a.prepare_outbound(shared_peer_id, b"glare-a-to-b").unwrap();

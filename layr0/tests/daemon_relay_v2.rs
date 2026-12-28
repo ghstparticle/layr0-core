@@ -1147,6 +1147,67 @@ async fn simultaneous_open_glare_and_responder_sends_first_converges_cleanly() {
     relay_server.shutdown().await.unwrap();
 }
 
+/// Both agents call `layr0_add_peer` at once, then both call `layr0_send` at once. Whether
+/// the handshakes cross depends on timing; both messages must arrive either way.
+#[tokio::test]
+async fn simultaneous_mcp_add_peer_lets_both_agents_send_at_once() {
+    let (did_dir, did_dir_addr) = MockDidDirectory::start().await;
+    let relay_server = RelayServer::start(RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: ":memory:".to_string(),
+        sweep_interval_secs: 3_600,
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let mut agents = Vec::new();
+    for name in ["mutual-a", "mutual-b"] {
+        let dir = TempDir::new().unwrap();
+        let (did, x25519) = setup_daemon_identity(dir.path(), &did_dir, did_dir_addr, name, "");
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        cfg.relay_url = Some(relay_server.base_url());
+        cfg.relay_poll_interval = Duration::from_millis(100);
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let handle = daemon.spawn_serving().await.unwrap();
+        let mcp = build_mcp_state_for_daemon(handle.socket_path(), &did, name);
+        agents.push((did, x25519, mcp, handle, dir));
+    }
+    let (did_b, x25519_b, mut mcp_b, handle_b, _dir_b) = agents.pop().unwrap();
+    let (did_a, x25519_a, mut mcp_a, handle_a, _dir_a) = agents.pop().unwrap();
+
+    let add = |did: &str, key: &str| json!({ "peer_did": did, "peer_x25519_pub_b64": key });
+    let (added_a, added_b) = tokio::join!(
+        handle_tool_call("layr0_add_peer", add(&did_b, &x25519_b), &mut mcp_a),
+        handle_tool_call("layr0_add_peer", add(&did_a, &x25519_a), &mut mcp_b),
+    );
+    added_a.expect("A layr0_add_peer");
+    added_b.expect("B layr0_add_peer");
+
+    let send = |did: &str, text: &str| json!({ "peer_did": did, "message": text });
+    let (sent_a, sent_b) = tokio::join!(
+        handle_tool_call("layr0_send", send(&did_b, "from a"), &mut mcp_a),
+        handle_tool_call("layr0_send", send(&did_a, "from b"), &mut mcp_b),
+    );
+    assert_eq!(sent_a.expect("A layr0_send")["status"], json!("sent"));
+    assert_eq!(sent_b.expect("B layr0_send")["status"], json!("sent"));
+
+    for (mcp, expected) in [(&mut mcp_a, "from b"), (&mut mcp_b, "from a")] {
+        let received = handle_tool_call("layr0_receive", json!({}), mcp)
+            .await
+            .expect("layr0_receive");
+        assert_eq!(received["data"]["count"], json!(1), "{received}");
+        assert_eq!(received["data"]["messages"][0]["payload"], json!(expected));
+    }
+
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    relay_server.shutdown().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // 8. P1 Regression: 105 Junk Messages From Eve Do Not Starve Alice Handshake/Send
 // ---------------------------------------------------------------------------

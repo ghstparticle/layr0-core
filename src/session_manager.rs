@@ -70,6 +70,10 @@ struct SessionEntry {
     /// Cleared under `lifecycle` when it becomes the peer's session: on the
     /// initiator's first AEAD packet, or when the session it replaces expires.
     is_candidate: AtomicBool,
+    /// True once a handshake we started ourselves replaced this accepted session
+    /// ([`SessionManager::reinitiate_v2_handshake`]). It still decrypts packets already on
+    /// their way, but never becomes the peer's session again.
+    superseded: AtomicBool,
 }
 
 impl SessionEntry {
@@ -96,6 +100,7 @@ impl SessionEntry {
             session_generation: AtomicU64::new(session_generation),
             policy_generation: AtomicU64::new(0),
             is_candidate: AtomicBool::new(is_candidate),
+            superseded: AtomicBool::new(false),
         }
     }
 
@@ -156,6 +161,9 @@ pub struct SessionManager {
     pubkey_version_pins: parking_lot::RwLock<HashMap<[u8; 32], PeerWireVersionState>>,
     /// Per-peer monotonic replay high-water mark for initial `0x07 HandshakeInitPQ`.
     last_v2_init_counter: parking_lot::RwLock<HashMap<[u8; 32], u64>>,
+    /// Static keys of peers that sent an authentic initial `0x07`. Only these can be sent a
+    /// session confirmation ([`Self::complete_v2_handshake_resp_confirming`]).
+    v2_initiators: parking_lot::RwLock<HashSet<[u8; 32]>>,
     /// Per-peer rate-limit timestamp for `HandshakeCounterRegression` warnings
     /// (at most one `warn!` per 10 s per peer public key, P2-D).
     last_counter_regression_warn: parking_lot::RwLock<HashMap<[u8; 32], Instant>>,
@@ -242,13 +250,38 @@ enum InboundEpochSlot {
 ///
 /// `Complete` carries a full application message (single-fragment packets and
 /// the final fragment of a multi-fragment message); `FragmentBuffered` means
-/// the packet authenticated and was buffered, but the message is not yet whole.
+/// the packet authenticated but completes no message: either it was buffered until the
+/// rest arrives, or it is a session confirmation ([`is_session_confirmation`]).
 #[derive(Debug)]
 pub enum InboundOutcome {
     /// A complete decrypted message, ready for delivery (subject to the action).
     Complete(PeerId, Vec<u8>, OversightAction),
-    /// A valid fragment was buffered; more fragments are still expected.
+    /// The packet was valid and there is nothing to deliver.
     FragmentBuffered(PeerId),
+}
+
+/// Message id reserved for session confirmations. Real fragmented messages count up from 0.
+const CONFIRMATION_MSG_ID: u64 = u64::MAX;
+
+/// Whether `raw` has the shape of a session confirmation: an empty Type 0x06 fragment, 0 of 2,
+/// with a reserved message id.
+///
+/// It lets a wire v2 responder send, which it may not do until it has an authenticated packet
+/// from the initiator. The packet carries no message. `layr0` versions that do not know it
+/// buffer it as the start of a message that never completes, which confirms the session all the
+/// same and delivers nothing.
+///
+/// Send it only to a peer that has sent a `0x07` itself. Responder-only peers, such as
+/// `examples/webhook-bot`, refuse every fragmented packet, and some block a peer that repeats
+/// one. [`SessionManager::complete_v2_handshake_resp_confirming`] enforces this.
+///
+/// This reads the cleartext header only. The packet is authentic once
+/// [`SessionManager::process_inbound_assembled`] accepts it.
+pub fn is_session_confirmation(raw: &[u8]) -> bool {
+    raw.first() == Some(&(PacketType::ApplicationMessage as u8))
+        && raw.len() == TYPE_SIX_HEADER_SIZE + AEAD_TAG_SIZE
+        && TypeSixHeader::decode_from(raw)
+            .is_ok_and(|h| h.msg_id == CONFIRMATION_MSG_ID && h.fragment == 0 && h.total == 2)
 }
 
 /// Protocol role of a party in the `session_setup` exchange.
@@ -513,6 +546,7 @@ impl SessionManager {
             peer_version_pins: parking_lot::RwLock::new(HashMap::new()),
             pubkey_version_pins: parking_lot::RwLock::new(HashMap::new()),
             last_v2_init_counter: parking_lot::RwLock::new(HashMap::new()),
+            v2_initiators: parking_lot::RwLock::new(HashSet::new()),
             last_counter_regression_warn: parking_lot::RwLock::new(HashMap::new()),
             counter_regression_warn_count: AtomicU64::new(0),
             pending_v2_candidates: parking_lot::RwLock::new(HashMap::new()),
@@ -1220,6 +1254,18 @@ impl SessionManager {
                     )?;
                     return Ok(InboundOutcome::Complete(peer_id, payload, action));
                 }
+                if is_session_confirmation(raw) {
+                    let (peer_id, _, _) = self.commit_inbound(
+                        &d.entry,
+                        d.header.receiver_index,
+                        d.generation,
+                        d.payload,
+                        d.action,
+                        d.promote_rekey,
+                        d.confirm_responder,
+                    )?;
+                    return Ok(InboundOutcome::FragmentBuffered(peer_id));
+                }
                 // total == 0 is structurally invalid — reject it here exactly
                 // as the assembler does, instead of silently delivering it as
                 // a complete message (round-4 hardening).
@@ -1572,7 +1618,9 @@ impl SessionManager {
         }
         if confirm_responder {
             entry.session.confirm_responder_from_initiator();
-            if entry.is_candidate.swap(false, Ordering::AcqRel) {
+            if !entry.superseded.load(Ordering::Acquire)
+                && entry.is_candidate.swap(false, Ordering::AcqRel)
+            {
                 self.install_candidate_locked(entry);
             }
         }
@@ -2129,7 +2177,75 @@ impl SessionManager {
                 "peer already exists - remove before re-adding".into(),
             ));
         }
-        if self.peers.len() >= 1024 {
+        self.initiate_v2_handshake_locked(
+            peer_public_key,
+            peer_id,
+            oversight_mode,
+            offered_versions,
+            cookie,
+        )
+    }
+
+    /// Start our own handshake with a peer whose `0x07` we answered but which has
+    /// not sent a packet since, so that we can send without waiting for one.
+    ///
+    /// The accepted session stays receive-only next to the new one. If the peer
+    /// uses it before the new handshake completes, it becomes the session after
+    /// all and the new handshake is dropped. Otherwise it only decrypts what was
+    /// already on its way.
+    ///
+    /// Errors unless the session is [`SessionState::ResponderUnconfirmed`].
+    pub fn reinitiate_v2_handshake(
+        &self,
+        peer_id: PeerId,
+        offered_versions: u16,
+    ) -> Result<Vec<u8>> {
+        let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
+        let accepted = self
+            .peers
+            .get(&peer_id.0)
+            .map(|peer| Arc::clone(&peer.session))
+            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
+        let accepted_idx = accepted.our_receiver_index();
+        let entry = self
+            .index_table
+            .lookup(accepted_idx)
+            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
+        if accepted.state() != SessionState::ResponderUnconfirmed {
+            return Err(ProofNetError::InvalidStateTransition {
+                from: format!("{:?}", accepted.state()),
+                to: "AwaitingConfirm (re-initiate)".into(),
+            });
+        }
+        let init = self.initiate_v2_handshake_locked(
+            accepted.peer_static_public(),
+            peer_id,
+            entry.oversight_mode(),
+            offered_versions,
+            None,
+        )?;
+        entry.is_candidate.store(true, Ordering::Release);
+        self.pending_v2_candidates
+            .write()
+            .insert(peer_id.0, accepted_idx);
+        Ok(init)
+    }
+
+    /// Whether a session we accepted is waiting to replace the peer's current one.
+    pub fn has_replacement_candidate(&self, peer_id: PeerId) -> bool {
+        self.pending_v2_candidates.read().contains_key(&peer_id.0)
+    }
+
+    /// Create the initiator session and install it; caller holds `lifecycle`.
+    fn initiate_v2_handshake_locked(
+        &self,
+        peer_public_key: &PublicKey,
+        peer_id: PeerId,
+        oversight_mode: OversightMode,
+        offered_versions: u16,
+        cookie: Option<[u8; COOKIE_SIZE]>,
+    ) -> Result<Vec<u8>> {
+        if !self.peers.contains_key(&peer_id.0) && self.peers.len() >= 1024 {
             return Err(ProofNetError::Config(
                 "peer session capacity exhausted (1024)".into(),
             ));
@@ -2287,6 +2403,9 @@ impl SessionManager {
         if !init.verify_mac(&hint_key) {
             return Err(ProofNetError::InvalidSetupMac(init.sender_index.0));
         }
+        self.v2_initiators
+            .write()
+            .insert(*peer_public_key.as_bytes());
 
         // P2-B: Deterministic simultaneous initial-handshake glare tiebreak.
         // While `AwaitingConfirm` for the same peer, the lower static public key
@@ -2437,7 +2556,39 @@ impl SessionManager {
     /// down the pending `AwaitingConfirm` session so an unauthenticated
     /// observer cannot DoS an in-flight handshake; abandoned handshakes expire
     /// via `upgrade_deadline` in [`Self::tick`].
+    ///
+    /// The responder cannot send until it receives a packet from us. See
+    /// [`Self::complete_v2_handshake_resp_confirming`].
     pub fn complete_v2_handshake_resp(&self, raw: &[u8], peer_did: Option<&str>) -> Result<PeerId> {
+        self.complete_v2_handshake_resp_inner(raw, peer_did, false)
+            .map(|(peer_id, _)| peer_id)
+    }
+
+    /// [`Self::complete_v2_handshake_resp`], also returning the packet that
+    /// lets the responder send ([`is_session_confirmation`]).
+    ///
+    /// It is `None` unless this peer has sent us an authentic initial `0x07`. That
+    /// is always so when both peers initiate at once, provided a transport delivers
+    /// a peer's `0x07` before its `0x08`. A peer that has only ever answered may be
+    /// one that refuses fragments, so it gets no confirmation and our first message
+    /// confirms the session instead.
+    ///
+    /// It is also `None` after a rekey, where the responder can still send under
+    /// the previous keys.
+    pub fn complete_v2_handshake_resp_confirming(
+        &self,
+        raw: &[u8],
+        peer_did: Option<&str>,
+    ) -> Result<(PeerId, Option<EncryptedPayload>)> {
+        self.complete_v2_handshake_resp_inner(raw, peer_did, true)
+    }
+
+    fn complete_v2_handshake_resp_inner(
+        &self,
+        raw: &[u8],
+        peer_did: Option<&str>,
+        confirm: bool,
+    ) -> Result<(PeerId, Option<EncryptedPayload>)> {
         let resp = HandshakeRespPQ::decode_from(raw)?;
         let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
 
@@ -2448,6 +2599,7 @@ impl SessionManager {
         let peer_id = entry.peer_id;
         let peer_pub = *entry.session.peer_static_public();
 
+        let is_rekey = entry.session.state() == SessionState::Rekeying;
         let completed = entry.session.complete_v2_initiator(&resp)?;
         if let Some(displaced_old) = completed.displaced_old_index {
             self.index_table.remove(displaced_old);
@@ -2461,7 +2613,28 @@ impl SessionManager {
             peer.their_receiver_index = completed.their_receiver_index;
         }
         self.pin_peer_v2(peer_did, Some(&peer_pub));
-        Ok(peer_id)
+        if !is_rekey {
+            // This session replaces one we had accepted, if any. The peer may have sent
+            // messages under that one, so it stays routed until its deadline.
+            let parked = self.pending_v2_candidates.write().remove(&peer_id.0);
+            if let Some(parked) = parked.and_then(|idx| self.index_table.lookup(idx)) {
+                parked.superseded.store(true, Ordering::Release);
+            }
+        }
+        let peer_initiates = self.v2_initiators.read().contains(peer_pub.as_bytes());
+        let confirmation = if confirm && !is_rekey && peer_initiates {
+            Some(Self::encrypt_type_six(
+                &entry.session,
+                completed.their_receiver_index,
+                CONFIRMATION_MSG_ID,
+                0,
+                2,
+                &[],
+            )?)
+        } else {
+            None
+        };
+        Ok((peer_id, confirmation))
     }
 
     /// Initiate a wire v2 rekey for an established peer, returning a fresh
@@ -3006,7 +3179,9 @@ impl V2PeerDirectory {
 mod tests {
     use super::*;
     use crate::identity::IdentityKeypair;
+    use crate::protocol::wire::WIRE_VERSIONS_V1_V2;
     use crate::types::Counter;
+    use std::collections::VecDeque;
     use x25519_dalek::StaticSecret;
 
     fn connect_managers(alice: &SessionManager, bob: &SessionManager) {
@@ -4111,6 +4286,267 @@ mod tests {
         alice.set_peer_receiver_index(PeerId(1), b_idx).unwrap();
         bob.set_peer_receiver_index(PeerId(0), a_idx).unwrap();
         assert_round_trip(&alice, PeerId(1), &bob, PeerId(0));
+    }
+
+    /// Crossing v1 setups, with their MACs and receiver indices, converge in every delivery
+    /// order. Each side sends one Initiator setup and answers the one it gets.
+    #[test]
+    fn crossed_v1_setups_converge_in_every_order() {
+        type Setup = (SetupRole, PublicKey, ReceiverIndex, Vec<u8>);
+        fn setup(from: &SessionManager, to: PeerId, role: SetupRole) -> Setup {
+            let idx = from.receiver_index_for_peer(to).unwrap();
+            let mac = from.session_setup_mac(to, role, idx.0).unwrap();
+            (role, payload_eph(from, to), idx, mac)
+        }
+
+        // Bit n of `order` picks who receives on turn n, if both have something waiting.
+        for order in 0..16u8 {
+            let (alice, bob, _, _) = initial_pair();
+            let mut to_alice = VecDeque::from([setup(&bob, PeerId(0), SetupRole::Initiator)]);
+            let mut to_bob = VecDeque::from([setup(&alice, PeerId(1), SetupRole::Initiator)]);
+            let mut turn = 0;
+            while !(to_alice.is_empty() && to_bob.is_empty()) {
+                let alice_receives =
+                    to_bob.is_empty() || (!to_alice.is_empty() && order >> turn & 1 == 1);
+                turn += 1;
+                let (at, peer, inbox, replies) = if alice_receives {
+                    (&alice, PeerId(1), &mut to_alice, &mut to_bob)
+                } else {
+                    (&bob, PeerId(0), &mut to_bob, &mut to_alice)
+                };
+                let (role, eph, idx, mac) = inbox.pop_front().unwrap();
+                let outcome = at.accept_peer_setup(peer, role, eph, idx, &mac).unwrap();
+                assert_ne!(outcome, EphemeralOutcome::Rebuilt, "order {order:04b}");
+                if role == SetupRole::Initiator {
+                    replies.push_back(setup(at, peer, SetupRole::Responder));
+                }
+            }
+            assert_round_trip(&alice, PeerId(1), &bob, PeerId(0));
+            assert_round_trip(&bob, PeerId(0), &alice, PeerId(1));
+        }
+    }
+
+    /// Two managers that know each other as `PeerId(0)`, lower static key first.
+    fn v2_pair() -> (SessionManager, SessionManager) {
+        let (a, b) = (IdentityKeypair::generate(), IdentityKeypair::generate());
+        let (low, high) = if a.public_key().as_bytes() < b.public_key().as_bytes() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        (SessionManager::new(low), SessionManager::new(high))
+    }
+
+    fn v2_initiate(from: &SessionManager, to: &SessionManager) -> Vec<u8> {
+        from.initiate_v2_handshake(
+            to.identity.public_key(),
+            PeerId(0),
+            OversightMode::Autonomous,
+            WIRE_VERSIONS_V1_V2,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn v2_accept(at: &SessionManager, from: &SessionManager, init: &[u8]) -> Result<Vec<u8>> {
+        at.accept_v2_handshake_init(
+            init,
+            from.identity.public_key(),
+            PeerId(0),
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+    }
+
+    /// Completes at the initiator, returning the confirmation if there is one.
+    fn v2_complete(at: &SessionManager, resp: &[u8]) -> Option<Vec<u8>> {
+        let (_, packet) = at
+            .complete_v2_handshake_resp_confirming(resp, None)
+            .unwrap();
+        packet.map(|p| p.as_bytes().to_vec())
+    }
+
+    /// Crossed handshakes up to the `0x08`: the initiator, the unconfirmed responder and the
+    /// initiator's confirmation.
+    fn v2_pair_with_confirmation() -> (SessionManager, SessionManager, Vec<u8>) {
+        let (alice, bob) = v2_pair();
+        let (from_alice, from_bob) = (v2_initiate(&alice, &bob), v2_initiate(&bob, &alice));
+        assert!(matches!(
+            v2_accept(&alice, &bob, &from_bob),
+            Err(ProofNetError::HandshakeGlareIgnored)
+        ));
+        let resp = v2_accept(&bob, &alice, &from_alice).unwrap();
+        let packet = v2_complete(&alice, &resp).unwrap();
+        (alice, bob, packet)
+    }
+
+    /// Responder-only peers refuse fragments, so a peer that has never sent an authentic
+    /// `0x07` is not sent a confirmation, however often we connect.
+    #[test]
+    fn peer_that_only_answers_is_never_sent_a_confirmation() {
+        let (alice, bob) = v2_pair();
+        for _ in 0..6 {
+            let init = v2_initiate(&alice, &bob);
+            let mut forged = v2_initiate(&v2_pair().0, &alice);
+            assert!(v2_accept(&alice, &bob, &forged).is_err());
+            forged[0] ^= 1;
+            assert!(v2_accept(&alice, &bob, &forged).is_err());
+
+            let resp = v2_accept(&bob, &alice, &init).unwrap();
+            assert_eq!(v2_complete(&alice, &resp), None);
+            assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+            assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+            alice.remove_peer(PeerId(0)).unwrap();
+        }
+    }
+
+    /// Bob answered Alice and then starts his own handshake to send. Alice's message under
+    /// the accepted session arrives before, or after, that handshake completes.
+    #[test]
+    fn reinitiating_keeps_the_accepted_session_receivable() {
+        for old_message_first in [true, false] {
+            let (alice, bob) = v2_pair();
+            let init = v2_initiate(&alice, &bob);
+            let resp = v2_accept(&bob, &alice, &init).unwrap();
+            assert_eq!(v2_complete(&alice, &resp), None);
+            let in_flight = alice.prepare_outbound(PeerId(0), b"in flight").unwrap();
+
+            let init = bob
+                .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+                .unwrap();
+            assert!(bob.has_replacement_candidate(PeerId(0)));
+            assert!(bob.prepare_outbound(PeerId(0), b"early").is_err());
+            let resp = v2_accept(&alice, &bob, &init).unwrap();
+
+            let receive = || bob.process_inbound(in_flight.as_bytes()).unwrap().1;
+            if old_message_first {
+                assert_eq!(receive(), b"in flight");
+                assert!(bob.complete_v2_handshake_resp(&resp, None).is_err());
+            } else {
+                let packet = v2_complete(&bob, &resp).expect("Alice has initiated");
+                alice.process_inbound_assembled(&packet).unwrap();
+                assert_eq!(receive(), b"in flight");
+            }
+            assert!(!bob.has_replacement_candidate(PeerId(0)));
+            assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+            assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+            assert!(matches!(
+                bob.process_inbound(in_flight.as_bytes()),
+                Err(ProofNetError::ReplayDetected(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn only_an_unconfirmed_accepted_session_can_be_reinitiated() {
+        let (alice, bob, packet) = v2_pair_with_confirmation();
+        assert!(alice
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .is_err());
+        bob.process_inbound_assembled(&packet).unwrap();
+        assert!(bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .is_err());
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+    }
+
+    #[test]
+    fn confirmation_lets_the_responder_send_and_delivers_nothing() {
+        let (alice, bob, packet) = v2_pair_with_confirmation();
+        assert!(is_session_confirmation(&packet));
+        assert!(bob.prepare_outbound(PeerId(0), b"early").is_err());
+
+        assert!(matches!(
+            bob.process_inbound_assembled(&packet).unwrap(),
+            InboundOutcome::FragmentBuffered(PeerId(0))
+        ));
+        assert_eq!(bob.assembler.lock().unwrap().pending_count(), 0);
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+
+        assert!(matches!(
+            bob.process_inbound_assembled(&packet),
+            Err(ProofNetError::ReplayDetected(_))
+        ));
+    }
+
+    /// Only an authentic packet confirms: neither a changed header or tag, nor the packet of
+    /// another session.
+    #[test]
+    fn forged_confirmation_leaves_the_responder_unable_to_send() {
+        let (_, bob, packet) = v2_pair_with_confirmation();
+        let (_, _, other_session) = v2_pair_with_confirmation();
+        let mut forgeries: Vec<Vec<u8>> = (0..packet.len())
+            .map(|i| {
+                let mut forged = packet.clone();
+                forged[i] ^= 1;
+                forged
+            })
+            .collect();
+        forgeries.push(other_session);
+        for forged in forgeries {
+            assert!(bob.process_inbound_assembled(&forged).is_err());
+            assert_eq!(
+                bob.peer_session_state(PeerId(0)),
+                Some(SessionState::ResponderUnconfirmed)
+            );
+            assert!(bob.prepare_outbound(PeerId(0), b"no").is_err());
+        }
+        bob.process_inbound_assembled(&packet).unwrap();
+        assert!(bob.is_session_upgraded(PeerId(0)));
+    }
+
+    /// Released `layr0` versions pass the packet to the fragment assembler. That confirms the session,
+    /// delivers nothing, and does not disturb a real fragmented message.
+    #[test]
+    fn confirmation_is_silent_for_a_receiver_that_does_not_know_it() {
+        let (alice, bob, packet) = v2_pair_with_confirmation();
+        let decrypted = bob.decrypt_type_six(&packet).unwrap();
+        assert!(bob.insert_decrypted(decrypted).unwrap().is_none());
+        assert!(bob.is_session_upgraded(PeerId(0)));
+
+        let message = vec![7u8; 3000];
+        let packets = alice
+            .prepare_outbound_fragmented(PeerId(0), &message, 1400)
+            .unwrap();
+        let (last, rest) = packets.split_last().unwrap();
+        for packet in rest {
+            assert!(matches!(
+                bob.process_inbound_assembled(packet.as_bytes()).unwrap(),
+                InboundOutcome::FragmentBuffered(_)
+            ));
+        }
+        match bob.process_inbound_assembled(last.as_bytes()).unwrap() {
+            InboundOutcome::Complete(_, payload, _) => assert_eq!(payload, message),
+            other => panic!("expected the whole message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rekey_needs_no_confirmation() {
+        let (alice, bob, packet) = v2_pair_with_confirmation();
+        bob.process_inbound_assembled(&packet).unwrap();
+        let alice_pub = *alice.identity.public_key();
+        let init = alice
+            .initiate_v2_rekey(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let resp = bob
+            .accept_v2_handshake_init(
+                &init,
+                &alice_pub,
+                PeerId(0),
+                None,
+                OversightMode::Autonomous,
+                None,
+            )
+            .unwrap();
+        let (_, confirmation) = alice
+            .complete_v2_handshake_resp_confirming(&resp, None)
+            .unwrap();
+        assert!(confirmation.is_none());
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
     }
 
     /// F4 regression: a restarted peer (same identity, fresh session) sends a
