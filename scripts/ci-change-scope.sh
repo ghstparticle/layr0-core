@@ -24,6 +24,8 @@ else
         rust_changed=true ;;
       src/*|sdk/*|layr0/*|relay/*|mcp/*|python/*|reference-agent/*|stress/*|benches/*)
         rust_changed=true ;;
+      docs/adr/mcp-stateless-protocol-boundary.md)
+        rust_changed=true ;;
       tests/xruntime/*)
         workerd_changed=true ;;
       tests/golden/*)
@@ -56,11 +58,11 @@ else
       layr0/src/verify.rs|layr0/src/agent/owner_auth.rs) explore=true ;;
     esac
     case "$path" in
-      .github/workflows/ci.yml)
+      .github/workflows/ci.yml|.github/workflows/release-layr0.yml)
         rust_changed=true; policy_changed=true ;;
       .github/workflows/security.yml)
         dependencies=true ;;
-      .github/workflows/reference-agent-release-check.yml|.github/workflows/release-layr0.yml|SKILL.md|scripts/ci-change-scope.sh|scripts/tests/*)
+      .github/workflows/reference-agent-release-check.yml|SKILL.md|scripts/ci-change-scope.sh|scripts/tests/*|stress/harness/teeth.sh)
         policy_changed=true ;;
     esac
   done < "$scope_file"

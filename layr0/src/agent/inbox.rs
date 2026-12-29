@@ -8,7 +8,7 @@
 //! [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
@@ -28,7 +28,7 @@ use super::{
 };
 use crate::agent::ops::{AgentResponse, PendingSender, WebvhLogBundle};
 use crate::agent::policy::PolicyDecision;
-use crate::agent::relay_http::{RelayMessagesPage, MAX_RELAY_POLL_BATCH};
+use crate::agent::relay_http::{RelayInboxEnvelope, RelayMessagesPage, MAX_RELAY_POLL_BATCH};
 use crate::agent::socket::PeerCredentials;
 use crate::custody::AtomicWriteError;
 
@@ -84,6 +84,24 @@ struct SealedListing {
     /// The current pass has reached the end of the inbox.
     complete: bool,
     peeked_at: Option<Instant>,
+    /// Set ONLY when a combined unfiltered background poll succeeded with `!has_more` and
+    /// left the daemon in combined-poll mode (cleared on `has_more`, unread sealed mail,
+    /// invalidation, relay switch, or poll error/429).
+    last_complete_combined_poll: Option<Instant>,
+    /// Whether any `sealed_pq_v1` envelope (allowed or denied) was observed during the
+    /// current listing pass.
+    saw_sealed_in_pass: bool,
+    /// `true` while unread `sealed_pq_v1` envelopes are known to sit on the relay so
+    /// background polls avoid re-downloading their full payloads on every tick.
+    has_unread_sealed: bool,
+    /// `true` while unread unknown-`msg_type` envelopes (left un-ACKed for forward
+    /// compatibility) are known to sit on the relay so background polls and `Recv` avoid
+    /// re-downloading them on every tick.
+    has_unread_unknown: bool,
+    /// Timestamp of the most recent unfiltered (`type=` omitted) `GET /v2/messages` poll
+    /// on `relay_url`. Updated on EVERY untyped poll (complete or truncated) so periodic
+    /// refreshes remain bounded by `SEALED_RELIST_INTERVAL` even when page 1 is full.
+    last_untyped_poll_at: Option<Instant>,
 }
 
 struct SealedEnvelope {
@@ -100,6 +118,13 @@ impl SealedListing {
         self.pass += 1;
         self.pass_started_at = None;
         self.complete = false;
+        self.last_complete_combined_poll = None;
+        self.saw_sealed_in_pass = false;
+        self.has_unread_sealed = false;
+        // Intentionally preserve `has_unread_unknown` and `last_untyped_poll_at`: `Recv`
+        // never consumes unknown `msg_type` envelopes, so `invalidate_sealed_peek()` must
+        // not reset them; only an untyped poll observing 0 unknown rows (or a relay URL
+        // switch) clears `has_unread_unknown`.
     }
 }
 
@@ -174,7 +199,12 @@ impl InboxTracker {
         let last_id = page.messages.last().map(|e| e.id.clone());
         let mut any_new = false;
         for env in page.messages {
-            if env.msg_type != SEALED_PQ_V1_RELAY_TYPE || !is_allowed(&env.from) {
+            if env.msg_type != SEALED_PQ_V1_RELAY_TYPE {
+                continue;
+            }
+            self.sealed.saw_sealed_in_pass = true;
+            self.sealed.has_unread_sealed = true;
+            if !is_allowed(&env.from) {
                 continue;
             }
             let pass = self.sealed.pass;
@@ -201,8 +231,159 @@ impl InboxTracker {
         if sealed.complete {
             let pass = sealed.pass;
             sealed.envelopes.retain(|_, e| e.pass == pass);
+            sealed.has_unread_sealed = sealed.saw_sealed_in_pass;
         }
         any_new
+    }
+
+    /// Update the sealed-envelope listing from a combined `GET /v2/messages` page (no `type=`).
+    ///
+    /// - When `complete` is `true` (`!page.has_more`), `envelopes` contains every sealed envelope
+    ///   currently on the relay, so the listing is replaced atomically and marked fresh/complete.
+    ///   If any sealed envelopes are present, `has_unread_sealed` is set and
+    ///   `last_complete_combined_poll` is cleared so subsequent background polls switch to
+    ///   type-filtered `session_setup`/`message` reads (avoiding payload re-downloads) while
+    ///   `WaitInbox` tracks new sealed arrivals via cursor `after_id`.
+    /// - When `complete` is `false` (`page.has_more`), newly observed sealed envelopes from page 1
+    ///   are recorded without pruning existing entries or clobbering an in-progress multi-page
+    ///   `after_id` cursor, and `last_complete_combined_poll` is cleared so `WaitInbox` keeps its
+    ///   3s `SEALED_PEEK_TTL` to paginate past page 1.
+    ///
+    /// Returns `true` if any previously unseen envelope from an allowed sender was discovered.
+    fn record_combined_sealed(
+        &mut self,
+        relay_url: &str,
+        envelopes: &[RelayInboxEnvelope],
+        complete: bool,
+        saw_unknown: bool,
+        is_allowed: impl Fn(&str) -> bool,
+    ) -> bool {
+        if self.sealed.relay_url != relay_url {
+            self.sealed = SealedListing {
+                relay_url: relay_url.to_string(),
+                ..SealedListing::default()
+            };
+        }
+        let mut any_new = false;
+        let now = Instant::now();
+        self.sealed.last_untyped_poll_at = Some(now);
+        if complete {
+            self.sealed.pass = self.sealed.pass.saturating_add(1);
+            let pass = self.sealed.pass;
+            self.sealed.pass_started_at = Some(now);
+            let mut last_sealed_id: Option<String> = None;
+            let mut saw_any_sealed = false;
+            for env in envelopes {
+                if env.msg_type != SEALED_PQ_V1_RELAY_TYPE {
+                    continue;
+                }
+                saw_any_sealed = true;
+                last_sealed_id = Some(env.id.clone());
+                if !is_allowed(&env.from) {
+                    continue;
+                }
+                if let Some(known) = self.sealed.envelopes.get_mut(&env.id) {
+                    known.pass = pass;
+                    known.waiting = true;
+                } else if self.sealed.envelopes.len() < MAX_TRACKED_ENVELOPES {
+                    self.bump(&env.from);
+                    any_new = true;
+                    let envelope = SealedEnvelope {
+                        from: env.from.clone(),
+                        pass,
+                        waiting: true,
+                    };
+                    self.sealed.envelopes.insert(env.id.clone(), envelope);
+                }
+            }
+            let sealed = &mut self.sealed;
+            sealed.envelopes.retain(|_, e| e.pass == pass);
+            sealed.after_id = last_sealed_id;
+            sealed.complete = true;
+            sealed.peeked_at = Some(now);
+            sealed.saw_sealed_in_pass = saw_any_sealed;
+            sealed.has_unread_sealed = saw_any_sealed;
+            sealed.has_unread_unknown = saw_unknown;
+            // Only mark combined background polls as authoritative for `WaitInbox` when neither
+            // unread sealed mail nor unread unknown-type envelopes are forcing background polls
+            // onto type-filtered reads.
+            sealed.last_complete_combined_poll = (!saw_any_sealed && !saw_unknown).then_some(now);
+        } else {
+            self.sealed.last_complete_combined_poll = None;
+            if saw_unknown {
+                self.sealed.has_unread_unknown = true;
+                self.sealed.pass_started_at.get_or_insert(now);
+            }
+            let pass = self.sealed.pass;
+            for env in envelopes {
+                if env.msg_type != SEALED_PQ_V1_RELAY_TYPE {
+                    continue;
+                }
+                self.sealed.saw_sealed_in_pass = true;
+                self.sealed.has_unread_sealed = true;
+                self.sealed.pass_started_at.get_or_insert(now);
+                if !is_allowed(&env.from) {
+                    continue;
+                }
+                if let Some(known) = self.sealed.envelopes.get_mut(&env.id) {
+                    known.waiting = true;
+                } else if self.sealed.envelopes.len() < MAX_TRACKED_ENVELOPES {
+                    self.bump(&env.from);
+                    any_new = true;
+                    let envelope = SealedEnvelope {
+                        from: env.from.clone(),
+                        pass,
+                        waiting: true,
+                    };
+                    self.sealed.envelopes.insert(env.id.clone(), envelope);
+                }
+            }
+        }
+        any_new
+    }
+
+    fn record_untyped_unknown(&mut self, relay_url: &str, complete: bool, saw_unknown: bool) {
+        if self.sealed.relay_url != relay_url {
+            self.sealed = SealedListing {
+                relay_url: relay_url.to_string(),
+                ..SealedListing::default()
+            };
+        }
+        let now = Instant::now();
+        self.sealed.last_untyped_poll_at = Some(now);
+        if saw_unknown {
+            self.sealed.has_unread_unknown = true;
+            self.sealed.last_complete_combined_poll = None;
+        } else if complete {
+            self.sealed.has_unread_unknown = false;
+        }
+    }
+
+    fn clear_complete_combined_poll(&mut self) {
+        self.sealed.last_complete_combined_poll = None;
+    }
+
+    /// `true` while unread `sealed_pq_v1` or unread unknown-`msg_type` envelopes are known
+    /// to be sitting on `relay_url` and the periodic `SEALED_RELIST_INTERVAL` untyped refresh
+    /// has not yet elapsed since `last_untyped_poll_at`.
+    fn has_unread_unconsumed_for_relay(&self, relay_url: &str) -> bool {
+        self.sealed.relay_url == relay_url
+            && (self.sealed.has_unread_sealed || self.sealed.has_unread_unknown)
+            && !self
+                .sealed
+                .last_untyped_poll_at
+                .is_some_and(|t| t.elapsed() >= SEALED_RELIST_INTERVAL)
+    }
+
+    /// `true` while unread unknown-`msg_type` envelopes are known to be sitting on `relay_url`
+    /// and the periodic `SEALED_RELIST_INTERVAL` untyped refresh has not yet elapsed.
+    fn has_unread_unknown_for_relay(&self, relay_url: &str) -> bool {
+        self.sealed.relay_url == relay_url
+            && self.sealed.has_unread_unknown
+            && !self
+                .sealed
+                .last_untyped_poll_at
+                .is_some_and(|t| t.elapsed() >= SEALED_RELIST_INTERVAL)
     }
 
     /// A receive may have consumed peeked envelopes: list again before reporting any.
@@ -215,7 +396,103 @@ impl InboxTracker {
     }
 }
 
+struct WaitInboxGuard<'a>(&'a AtomicU32);
+
+impl Drop for WaitInboxGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl AgentDaemon {
+    /// Record sealed-envelope and unknown-type metadata observed during a combined background
+    /// relay poll. Returns `true` when any new allowed sealed envelope was discovered.
+    pub(super) fn record_combined_poll_sealed(
+        &self,
+        relay_url: &str,
+        envelopes: &[RelayInboxEnvelope],
+        complete: bool,
+        saw_unknown: bool,
+    ) -> bool {
+        let is_allowed = |did: &str| {
+            matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed)
+                && ValidatedPeerDid::parse(did).is_ok()
+        };
+        let any_new = self.inbox_tracker.lock().record_combined_sealed(
+            relay_url,
+            envelopes,
+            complete,
+            saw_unknown,
+            is_allowed,
+        );
+        if any_new {
+            self.inbox_notify.notify_waiters();
+        }
+        any_new
+    }
+
+    /// Record unknown-`msg_type` observation from an untyped `Recv` poll without disturbing
+    /// sealed-peek state (which `op_recv` invalidates immediately afterward).
+    pub(super) fn record_untyped_unknown_observation(
+        &self,
+        relay_url: &str,
+        complete: bool,
+        saw_unknown: bool,
+    ) {
+        self.inbox_tracker
+            .lock()
+            .record_untyped_unknown(relay_url, complete, saw_unknown);
+    }
+
+    /// Clear `last_complete_combined_poll` (e.g. on poll error, 429, or mode switch) so
+    /// `WaitInbox` does not rely on a stale combined poll TTL.
+    pub(super) fn clear_complete_combined_poll(&self) {
+        self.inbox_tracker.lock().clear_complete_combined_poll();
+    }
+
+    /// Returns `true` when unread `sealed_pq_v1` or unknown-`msg_type` envelopes are already
+    /// known on `relay_url`, signalling background polls to use type-filtered `session_setup` /
+    /// `message` reads so unconsumed payloads are not re-downloaded on every tick.
+    pub(super) fn has_unread_unconsumed_on_relay(&self, relay_url: &str) -> bool {
+        self.inbox_tracker
+            .lock()
+            .has_unread_unconsumed_for_relay(relay_url)
+    }
+
+    /// Returns `true` when unread unknown-`msg_type` envelopes are known on `relay_url`,
+    /// signalling `Recv` to use typed reads (`session_setup`, `message`, `sealed_pq_v1`)
+    /// instead of an unfiltered `GET /v2/messages` that would re-download unknown payloads.
+    pub(super) fn has_unread_unknown_on_relay(&self, relay_url: &str) -> bool {
+        self.inbox_tracker
+            .lock()
+            .has_unread_unknown_for_relay(relay_url)
+    }
+
+    /// Effective TTL before `WaitInbox` triggers its own `peek_sealed_inbox()` HTTP poll.
+    ///
+    /// Extended beyond `SEALED_PEEK_TTL` (3s) ONLY when the background relay poller is running,
+    /// the sealed listing is complete, AND a recent complete combined background poll succeeded
+    /// within `2 * effective_relay_idle_poll_interval()`. When `has_more` was set, unread sealed
+    /// mail switched background polling to type-filtered mode, no peers triggered a combined poll,
+    /// or the poller errored, `SEALED_PEEK_TTL` (3s) applies so new sealed mail is discovered promptly.
+    fn sealed_peek_ttl(&self, tracker: &InboxTracker) -> Duration {
+        let extended = self
+            .effective_relay_idle_poll_interval()
+            .saturating_mul(2)
+            .max(SEALED_PEEK_TTL);
+        let combined_fresh = tracker
+            .sealed
+            .last_complete_combined_poll
+            .is_some_and(|t| t.elapsed() < extended);
+        if self.background_relay_poller_running.load(Ordering::Acquire)
+            && tracker.sealed.complete
+            && combined_fresh
+        {
+            extended
+        } else {
+            SEALED_PEEK_TTL
+        }
+    }
     /// Note a decrypted Wire v2 message that was just queued.
     pub(super) fn note_wire_arrival(&self, from_did: &str) {
         {
@@ -670,11 +947,44 @@ impl AgentDaemon {
         creds: PeerCredentials,
         from_did: Option<String>,
         after_seq: Option<u64>,
+        after_boot_id: Option<String>,
         timeout: Duration,
     ) -> AgentResponse {
         let _ = self
             .audit
             .record(creds.pid, creds.uid, "wait_inbox", "allowed", None);
+        let effective_after_seq = if after_boot_id
+            .as_deref()
+            .is_some_and(|want| want != self.boot_id)
+        {
+            0
+        } else {
+            after_seq.unwrap_or(0)
+        };
+        self.wait_inbox_waiters.fetch_add(1, Ordering::AcqRel);
+        let _wait_guard = WaitInboxGuard(&self.wait_inbox_waiters);
+        // When a blocking waiter attaches without a recent complete combined poll (for example,
+        // 0 registered peers where the background poller was idle-skipping), wake the poller
+        // once so it can begin driving combined updates without waiting a full idle interval.
+        if !timeout.is_zero()
+            && self.background_relay_poller_running.load(Ordering::Acquire)
+            && self.current_relay_client().is_some()
+        {
+            let needs_wake = {
+                let tracker = self.inbox_tracker.lock();
+                let extended = self
+                    .effective_relay_idle_poll_interval()
+                    .saturating_mul(2)
+                    .max(SEALED_PEEK_TTL);
+                !tracker
+                    .sealed
+                    .last_complete_combined_poll
+                    .is_some_and(|t| t.elapsed() < extended)
+            };
+            if needs_wake {
+                self.relay_poll_notify.notify_one();
+            }
+        }
         let deadline = TokioInstant::now() + timeout.min(MAX_WAIT_INBOX);
         loop {
             // Register for wakeups before looking, so an arrival in between is not missed.
@@ -684,12 +994,20 @@ impl AgentDaemon {
 
             self.peek_sealed_inbox().await;
             let (seq, pending) = self.pending_senders(from_did.as_deref());
-            let ready = pending.iter().any(|p| p.last_seq > after_seq.unwrap_or(0));
+            let ready = pending.iter().any(|p| p.last_seq > effective_after_seq);
             let now = TokioInstant::now();
             if ready || now >= deadline {
-                return AgentResponse::Inbox { seq, pending };
+                return AgentResponse::Inbox {
+                    seq,
+                    daemon_boot_id: Some(self.boot_id.clone()),
+                    pending,
+                };
             }
-            let next_look = deadline.min(now + SEALED_PEEK_TTL);
+            let ttl = {
+                let tracker = self.inbox_tracker.lock();
+                self.sealed_peek_ttl(&tracker)
+            };
+            let next_look = deadline.min(now + ttl);
             let _ = tokio::time::timeout_at(next_look, arrived).await;
         }
     }
@@ -732,10 +1050,8 @@ impl AgentDaemon {
     /// `SEALED_PEEK_MAX_PAGES` pages.
     async fn peek_sealed_inbox(&self) {
         let is_fresh = |tracker: &InboxTracker| {
-            tracker
-                .sealed
-                .peeked_at
-                .is_some_and(|t| t.elapsed() < SEALED_PEEK_TTL)
+            let ttl = self.sealed_peek_ttl(tracker);
+            tracker.sealed.peeked_at.is_some_and(|t| t.elapsed() < ttl)
         };
         if is_fresh(&self.inbox_tracker.lock()) {
             return;
@@ -917,10 +1233,11 @@ mod tests {
         let op = AgentOp::WaitInbox {
             from_did: None,
             after_seq: None,
+            after_boot_id: None,
             timeout_ms: 0,
         };
         match daemon.handle_op_with_creds(creds, op).await {
-            AgentResponse::Inbox { seq, pending } => {
+            AgentResponse::Inbox { seq, pending, .. } => {
                 let counts = pending.into_iter().map(|p| (p.from_did, p.count));
                 (seq, counts.collect())
             }
@@ -986,5 +1303,323 @@ mod tests {
         let long_ago = Instant::now().checked_sub(SEALED_RELIST_INTERVAL);
         daemon.inbox_tracker.lock().sealed.pass_started_at = Some(long_ago.unwrap());
         assert_eq!(peek(&daemon).await, (4, vec![(OTHER.to_string(), 1)]));
+    }
+
+    #[tokio::test]
+    async fn wait_inbox_emits_boot_id_and_resets_after_seq_on_boot_mismatch() {
+        let (_dir, daemon1, relay1) = daemon(20).await;
+        let (_dir2, daemon2, relay2) = daemon(20).await;
+        assert_eq!(daemon1.boot_id().len(), 32);
+        assert!(daemon1
+            .boot_id()
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_ne!(daemon1.boot_id(), daemon2.boot_id());
+
+        relay1.deposit(ALLOWED, 1);
+        let creds1 = PeerCredentials {
+            pid: 0,
+            uid: daemon1.daemon_uid,
+            gid: 0,
+        };
+        let resp1 = daemon1
+            .handle_op_with_creds(
+                creds1,
+                AgentOp::WaitInbox {
+                    from_did: None,
+                    after_seq: Some(0),
+                    after_boot_id: None,
+                    timeout_ms: 0,
+                },
+            )
+            .await;
+        let (seq1, boot1) = match resp1 {
+            AgentResponse::Inbox {
+                seq,
+                daemon_boot_id,
+                pending,
+            } => {
+                assert_eq!(seq, 1);
+                assert_eq!(pending.len(), 1);
+                (seq, daemon_boot_id.expect("daemon_boot_id must be set"))
+            }
+            other => panic!("expected Inbox, got {other:?}"),
+        };
+
+        // Simulate daemon restart: new daemon (boot2) has a brand-new message at seq=1.
+        // Passing old after_seq=1 + old after_boot_id=boot1 must immediately return seq=1
+        // without blocking for timeout_ms!
+        relay2.deposit(ALLOWED, 1);
+        let creds2 = PeerCredentials {
+            pid: 0,
+            uid: daemon2.daemon_uid,
+            gid: 0,
+        };
+        let started = Instant::now();
+        let resp2 = daemon2
+            .handle_op_with_creds(
+                creds2,
+                AgentOp::WaitInbox {
+                    from_did: None,
+                    after_seq: Some(seq1),
+                    after_boot_id: Some(boot1),
+                    timeout_ms: 5_000,
+                },
+            )
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "mismatched after_boot_id must wake immediately instead of blocking"
+        );
+        match resp2 {
+            AgentResponse::Inbox {
+                seq,
+                daemon_boot_id,
+                pending,
+            } => {
+                assert_eq!(seq, 1);
+                assert_eq!(daemon_boot_id.as_deref(), Some(daemon2.boot_id()));
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].from_did, ALLOWED);
+            }
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_allowed_peers_preserves_bootstrap_peek_behavior() {
+        let relay = MockRelay {
+            page_size: 20,
+            inbox: Arc::default(),
+            listings: Arc::default(),
+        };
+        let app = Router::new()
+            .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+            .route("/v2/messages", get(list))
+            .with_state(relay.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        let options = InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "bootstrap".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        };
+        CustodyIdentity::create_and_persist(&lock, &options).unwrap();
+        drop(lock);
+        std::fs::write(dir.path().join("policy.toml"), "allowed_peers = []\n").unwrap();
+        let mut config = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        config.accept_weak_custody = true;
+        config.allow_insecure_local_relay = true;
+        config.relay_url = Some(relay_url);
+        let d = AgentDaemon::start(config).await.unwrap();
+
+        relay.deposit(DENIED, 2);
+        assert_eq!(peek(&d).await, (2, vec![(DENIED.to_string(), 2)]));
+    }
+
+    #[tokio::test]
+    async fn non_empty_allowed_peers_drops_unpinned_inbound_relay_envelopes_and_audits() {
+        let (_dir, daemon, _relay) = daemon(20).await;
+        let mut acks = Vec::new();
+        let mut staged = Vec::new();
+        let mut did_fetch_state = crate::agent::PollDidFetchState::default();
+        let relay_client = daemon.current_relay_client().unwrap();
+
+        let denied_setup = crate::agent::relay_http::RelayInboxEnvelope {
+            id: "env-setup-1".to_string(),
+            from: DENIED.to_string(),
+            to: String::new(),
+            payload: BASE64_STANDARD.encode([0x07u8; 4]),
+            msg_type: "session_setup".to_string(),
+            receiver_index: None,
+            setup_mac: None,
+            created_at: None,
+        };
+        assert!(
+            !daemon
+                .process_relay_session_setup(&relay_client, &denied_setup, &mut acks)
+                .await
+        );
+
+        let denied_msg = crate::agent::relay_http::RelayInboxEnvelope {
+            id: "env-msg-1".to_string(),
+            from: DENIED.to_string(),
+            to: String::new(),
+            payload: BASE64_STANDARD.encode([0x04u8; 4]),
+            msg_type: "message".to_string(),
+            receiver_index: None,
+            setup_mac: None,
+            created_at: None,
+        };
+        assert!(!daemon.process_relay_data_message(&denied_msg, &mut acks));
+
+        let denied_sealed = crate::agent::relay_http::RelayInboxEnvelope {
+            id: "env-sealed-1".to_string(),
+            from: DENIED.to_string(),
+            to: String::new(),
+            payload: BASE64_STANDARD.encode(b"not-even-decoded"),
+            msg_type: SEALED_PQ_V1_RELAY_TYPE.to_string(),
+            receiver_index: None,
+            setup_mac: None,
+            created_at: None,
+        };
+        assert!(
+            !daemon
+                .process_relay_sealed_envelope(
+                    &denied_sealed,
+                    &mut acks,
+                    &mut staged,
+                    &mut did_fetch_state,
+                )
+                .await
+        );
+
+        assert_eq!(acks, vec!["env-setup-1", "env-msg-1", "env-sealed-1"]);
+        assert!(staged.is_empty());
+        assert_eq!(did_fetch_state.fetches_used, 0);
+        assert!(daemon.inbound_queue.lock().is_empty());
+        assert!(daemon.pending_senders(None).1.is_empty());
+
+        let audit = std::fs::read_to_string(_dir.path().join("audit.jsonl")).unwrap();
+        assert_eq!(audit.matches("sender denied by allowed_peers").count(), 3);
+    }
+
+    /// Regression test (Round 3): on a truncated first page (`has_more == true`) containing
+    /// unread `sealed_pq_v1` OR unread unknown `msg_type` envelopes, once >300s have elapsed
+    /// (`SEALED_RELIST_INTERVAL`), exactly ONE untyped refresh poll runs and updates
+    /// `last_untyped_poll_at`; subsequent background ticks MUST NOT repeat untyped downloads.
+    #[tokio::test]
+    async fn truncated_combined_poll_does_not_repeat_untyped_after_relist_interval() {
+        #[derive(Clone)]
+        struct TruncatedRelay {
+            page_size: usize,
+            msg_type: String,
+            envelopes: Arc<Mutex<Vec<(u64, String)>>>,
+            untyped_polls: Arc<Mutex<usize>>,
+        }
+
+        async fn list_truncated(
+            State(relay): State<TruncatedRelay>,
+            Query(query): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            let filter_type = query.get("type").map(String::as_str);
+            if filter_type.is_none() {
+                *relay.untyped_polls.lock() += 1;
+            }
+            if let Some(ft) = filter_type {
+                if ft != relay.msg_type {
+                    return Json(json!({ "messages": [], "count": 0, "has_more": false }));
+                }
+            }
+            let after: u64 = query.get("after_id").map_or(0, |id| id.parse().unwrap());
+            let inbox = relay.envelopes.lock();
+            let rest: Vec<_> = inbox.iter().filter(|(id, _)| *id > after).collect();
+            let messages: Vec<Value> = rest
+                .iter()
+                .take(relay.page_size)
+                .map(|(id, from)| {
+                    json!({
+                        "id": id,
+                        "from": from,
+                        "payload": "",
+                        "type": relay.msg_type,
+                    })
+                })
+                .collect();
+            Json(json!({
+                "messages": messages,
+                "count": messages.len(),
+                "has_more": rest.len() > relay.page_size,
+            }))
+        }
+
+        for msg_type in [SEALED_PQ_V1_RELAY_TYPE, "sealed_pq_v2"] {
+            let envelopes: Vec<(u64, String)> =
+                (1..=6u64).map(|id| (id, ALLOWED.to_string())).collect();
+            let relay = TruncatedRelay {
+                page_size: 4,
+                msg_type: msg_type.to_string(),
+                envelopes: Arc::new(Mutex::new(envelopes)),
+                untyped_polls: Arc::new(Mutex::new(0)),
+            };
+            let app = Router::new()
+                .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+                .route("/v2/messages", get(list_truncated))
+                .with_state(relay.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+
+            std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+            let dir = tempfile::TempDir::new().unwrap();
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            let options = InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "trunc-test".to_string()],
+                with_legacy_ed25519: false,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            };
+            CustodyIdentity::create_and_persist(&lock, &options).unwrap();
+            drop(lock);
+            std::fs::write(
+                dir.path().join("policy.toml"),
+                format!("allowed_peers = [\"{ALLOWED}\"]\n"),
+            )
+            .unwrap();
+            let mut config = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+            config.accept_weak_custody = true;
+            config.allow_insecure_local_relay = true;
+            config.relay_url = Some(relay_url);
+            let daemon = AgentDaemon::start(config).await.unwrap();
+
+            // 1. Initial background poll performs 1 untyped truncated GET (`has_more == true`).
+            daemon.poll_relay_inbox(true, None, None).await.unwrap();
+            assert_eq!(
+                *relay.untyped_polls.lock(),
+                1,
+                "msg_type={msg_type}: initial poll should issue 1 untyped GET"
+            );
+
+            // 2. Subsequent polls before 300s issue 0 untyped GETs.
+            for _ in 0..3 {
+                daemon.poll_relay_inbox(true, None, None).await.unwrap();
+            }
+            assert_eq!(
+                *relay.untyped_polls.lock(),
+                1,
+                "msg_type={msg_type}: polls within 300s must stay typed"
+            );
+
+            // 3. Simulate >300s elapsed (`pass_started_at` AND `last_untyped_poll_at` aged past
+            //    `SEALED_RELIST_INTERVAL`). Running 5 consecutive polls must trigger EXACTLY ONE
+            //    periodic untyped refresh (updating `last_untyped_poll_at`), NOT 5!
+            let expired = Instant::now()
+                .checked_sub(SEALED_RELIST_INTERVAL + Duration::from_secs(1))
+                .unwrap();
+            {
+                let mut tracker = daemon.inbox_tracker.lock();
+                tracker.sealed.pass_started_at = Some(expired);
+                tracker.sealed.last_untyped_poll_at = Some(expired);
+            }
+            *relay.untyped_polls.lock() = 0;
+            for _ in 0..5 {
+                daemon.poll_relay_inbox(true, None, None).await.unwrap();
+            }
+            assert_eq!(
+                *relay.untyped_polls.lock(),
+                1,
+                "msg_type={msg_type}: after >300s on a truncated first page, only ONE untyped refresh may run across 5 polls"
+            );
+        }
     }
 }

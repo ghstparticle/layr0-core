@@ -61,6 +61,7 @@ class ScopeTests(unittest.TestCase):
         #               workerd_changed, adapters_changed, policy_changed)
         cases = [
             (["docs/guide.md"], (False, False, False, False, False, False, False)),
+            (["docs/adr/mcp-stateless-protocol-boundary.md"], (True, False, False, False, False, False, False)),
             (["CHANGELOG.md"], (False, False, False, False, False, False, False)),
             (["docs/name with\na newline.md"], (False, False, False, False, False, False, False)),
             ([".github/workflows/pr-title.yml"], (False, False, False, False, False, False, False)),
@@ -69,11 +70,13 @@ class ScopeTests(unittest.TestCase):
             ([".github/workflows/fuzz-weekly.yml"], (False, False, False, False, False, False, False)),
             ([".github/workflows/security.yml"], (False, True, False, False, False, False, False)),
             ([".github/workflows/ci.yml"], (True, False, False, False, False, False, True)),
-            ([".github/workflows/release-layr0.yml"], (False, False, False, False, False, False, True)),
+            ([".github/workflows/release-layr0.yml"], (True, False, False, False, False, False, True)),
             ([".github/workflows/reference-agent-release-check.yml"], (False, False, False, False, False, False, True)),
             (["SKILL.md"], (False, False, False, False, False, False, True)),
             (["scripts/ci-change-scope.sh"], (False, False, False, False, False, False, True)),
             (["scripts/tests/test_ci_change_scope.py"], (False, False, False, False, False, False, True)),
+            (["scripts/tests/test_teeth_dirty_guard.sh"], (False, False, False, False, False, False, True)),
+            (["stress/harness/teeth.sh"], (True, False, True, True, False, False, True)),
             (["examples/exec-wake/test_wake.py"], (False, False, False, False, False, True, False)),
             (["examples/attestation_demo.rs"], (True, False, False, False, False, True, False)),
             (["tests/xruntime/worker.js"], (False, False, False, False, True, False, False)),

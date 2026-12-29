@@ -16,9 +16,10 @@ use base64::prelude::*;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use layr0_mcp::aliases::{alias_for_did_in_dir, resolve_peer_in_dir, ALIASES_FILE_NAME};
 use layr0_mcp::tools::{
     config_dir, load_blocklist_at, resolve_directory_url, resolve_peer_keys_with_evidence,
-    same_peer, stored_trust_level, wrap_untrusted_peer_data,
+    same_peer, stored_trust_level_in, wrap_untrusted_peer_data,
 };
 use layr0_sdk::directory::DirectoryClient;
 use layr0_sdk::peer_did::ValidatedPeerDid;
@@ -58,12 +59,15 @@ pub(crate) struct Daemon {
     client: AgentClient,
     /// Directories whose `blocklist.json` applies.
     blocklist_dirs: Vec<PathBuf>,
+    /// Directory holding `aliases.toml` for peer alias resolution and annotation.
+    aliases_dir: PathBuf,
 }
 
 impl Daemon {
     fn new(args: &DaemonArgs) -> CliResult<Self> {
         let socket =
             AgentClient::resolve_socket_path(args.socket.as_deref(), args.state_dir.as_deref())?;
+        let aliases_dir = resolve_aliases_dir(args.state_dir.as_deref(), &socket)?;
         let mut blocklist_dirs = vec![config_dir()?];
         blocklist_dirs.extend(args.state_dir.clone());
         blocklist_dirs.extend(socket.parent().map(PathBuf::from));
@@ -72,15 +76,29 @@ impl Daemon {
         Ok(Self {
             client: AgentClient::new(socket),
             blocklist_dirs,
+            aliases_dir,
         })
     }
 
     /// Connect to `operator.sock` instead, for operations that exchange no messages.
     pub(crate) fn operator(socket: PathBuf) -> Self {
+        let aliases_dir = socket
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
         Self {
             client: AgentClient::new(socket),
             blocklist_dirs: Vec::new(),
+            aliases_dir,
         }
+    }
+
+    fn resolve_peer(&self, raw: &str) -> CliResult<ValidatedPeerDid> {
+        Ok(resolve_peer_in_dir(raw, &self.aliases_dir)?)
+    }
+
+    fn alias_for_did(&self, did: &str) -> Option<String> {
+        alias_for_did_in_dir(did, &self.aliases_dir)
     }
 
     /// Read from disk on every call, so a block takes effect in a running `wait --follow`.
@@ -206,6 +224,7 @@ impl Daemon {
             let op = AgentOp::WaitInbox {
                 from_did: from.map(str::to_string),
                 after_seq: None,
+                after_boot_id: None,
                 timeout_ms: slice.as_millis() as u64,
             };
             let wait_started = Instant::now();
@@ -245,7 +264,7 @@ struct OpenPeer {
 }
 
 async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
-    let peer = ValidatedPeerDid::parse(&args.peer_did)?;
+    let peer = daemon.resolve_peer(&args.peer_did)?;
     daemon.refuse_blocked(peer.as_str())?;
     let mut relay_url = daemon.select_relay(args.daemon.relay.as_deref()).await?;
 
@@ -318,14 +337,20 @@ async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -> CliResult
             wire_version,
             sealed,
             ..
-        } => Ok(json!({
-            "status": "sent",
-            "to": peer.did,
-            "bytes_sent": bytes_sent,
-            "mode": if sealed { "sealed-pq-v1".to_string() } else { format!("wire-v{wire_version}") },
-            "relay_url": peer.relay_url,
-            "peer_keys": peer.key_sources,
-        })),
+        } => {
+            let mut receipt = json!({
+                "status": "sent",
+                "to": peer.did,
+                "bytes_sent": bytes_sent,
+                "mode": if sealed { "sealed-pq-v1".to_string() } else { format!("wire-v{wire_version}") },
+                "relay_url": peer.relay_url,
+                "peer_keys": peer.key_sources,
+            });
+            if let Some(alias) = daemon.alias_for_did(&peer.did) {
+                receipt["peer_alias"] = json!(alias);
+            }
+            Ok(receipt)
+        }
         other => Err(unexpected(&other)),
     }
 }
@@ -439,7 +464,7 @@ pub async fn run_ask(args: AskArgs) -> CliResult<i32> {
     let earlier = daemon.receive(Some(&peer.did), 100).await?;
     if !as_json {
         for msg in &earlier {
-            eprintln!("{}", describe_message("earlier message", msg));
+            eprintln!("{}", describe_message("earlier message", msg, &daemon));
             eprintln!("{}", printable_body(&msg.payload));
         }
     }
@@ -449,7 +474,7 @@ pub async fn run_ask(args: AskArgs) -> CliResult<i32> {
     let unconfirmed = progress.sent.is_null();
     if as_json {
         let (status, reply) = match &result {
-            Ok(Next::Message(msg)) => ("replied", message_json(msg)),
+            Ok(Next::Message(msg)) => ("replied", message_json(msg, &daemon)),
             Ok(Next::TimedOut) => ("timeout", Value::Null),
             Ok(Next::Interrupted) => ("interrupted", Value::Null),
             Err(_) => ("error", Value::Null),
@@ -458,7 +483,10 @@ pub async fn run_ask(args: AskArgs) -> CliResult<i32> {
             "status": status,
             "sent": progress.sent,
             "reply": reply,
-            "earlier_messages": earlier.iter().map(message_json).collect::<Vec<_>>(),
+            "earlier_messages": earlier
+                .iter()
+                .map(|m| message_json(m, &daemon))
+                .collect::<Vec<_>>(),
             "wake_hint": progress.wake_hint,
         });
         match &result {
@@ -471,7 +499,7 @@ pub async fn run_ask(args: AskArgs) -> CliResult<i32> {
     match result? {
         Next::Message(msg) => {
             if !as_json {
-                print_message("reply", &msg)?;
+                print_message("reply", &msg, &daemon)?;
             }
             Ok(0)
         }
@@ -495,20 +523,22 @@ pub async fn run_ask(args: AskArgs) -> CliResult<i32> {
 }
 
 /// `layr0 wait --peek`: report that mail is waiting, without its text and without taking it.
-async fn run_peek(daemon: &Daemon, args: &WaitArgs) -> CliResult<i32> {
+async fn run_peek(daemon: &Daemon, args: &WaitArgs, resolved_from: Option<&str>) -> CliResult<i32> {
     let mut shutdown = ShutdownWaiter::register()?;
     let deadline = args
         .timeout
         .map(|secs| Instant::now() + Duration::from_secs(secs));
     let mut after = args.after_seq;
+    let mut after_boot_id = args.after_boot_id.clone();
     loop {
         let slice = match deadline {
             Some(d) => PEEK_SLICE.min(d.saturating_duration_since(Instant::now())),
             None => PEEK_SLICE,
         };
         let op = AgentOp::WaitInbox {
-            from_did: args.from.clone(),
+            from_did: resolved_from.map(str::to_string),
             after_seq: Some(after),
+            after_boot_id: after_boot_id.clone(),
             timeout_ms: slice.as_millis() as u64,
         };
         let answer = tokio::select! {
@@ -518,10 +548,21 @@ async fn run_peek(daemon: &Daemon, args: &WaitArgs) -> CliResult<i32> {
             }
             answer = daemon.call(&op) => answer?,
         };
-        let AgentResponse::Inbox { seq, pending } = answer else {
+        let AgentResponse::Inbox {
+            seq,
+            daemon_boot_id,
+            pending,
+        } = answer
+        else {
             return Err(unexpected(&answer));
         };
-        if seq < after {
+        let boot_changed = after_boot_id
+            .as_deref()
+            .is_some_and(|want| daemon_boot_id.as_deref() != Some(want));
+        if boot_changed {
+            after = 0;
+            after_boot_id = daemon_boot_id.clone();
+        } else if seq < after {
             // The daemon restarted and counts from zero again.
             after = 0;
             continue;
@@ -539,14 +580,27 @@ async fn run_peek(daemon: &Daemon, args: &WaitArgs) -> CliResult<i32> {
         let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
         if fresh.is_empty() && !timed_out {
             after = seq;
+            if daemon_boot_id.is_some() {
+                after_boot_id = daemon_boot_id;
+            }
             continue;
         }
         if args.daemon.json {
             let pending: Vec<Value> = fresh
                 .iter()
-                .map(|p| json!({ "from": p.from_did, "count": p.count }))
+                .map(|p| {
+                    let mut entry = json!({ "from": p.from_did, "count": p.count });
+                    if let Some(alias) = daemon.alias_for_did(&p.from_did) {
+                        entry["peer_alias"] = json!(alias);
+                    }
+                    entry
+                })
                 .collect();
-            print_line(&json!({ "seq": seq, "pending": pending }).to_string())?;
+            let mut out = json!({ "seq": seq, "pending": pending });
+            if let Some(boot_id) = daemon_boot_id {
+                out["daemon_boot_id"] = json!(boot_id);
+            }
+            print_line(&out.to_string())?;
         } else {
             for sender in &fresh {
                 print_line(&format!(
@@ -565,9 +619,14 @@ async fn run_peek(daemon: &Daemon, args: &WaitArgs) -> CliResult<i32> {
 
 pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
     let daemon = Daemon::new(&args.daemon)?;
-    if let Some(from) = &args.from {
-        daemon.refuse_blocked(ValidatedPeerDid::parse(from)?.as_str())?;
-    }
+    let resolved_from = match &args.from {
+        Some(from) => {
+            let did = daemon.resolve_peer(from)?.as_str().to_string();
+            daemon.refuse_blocked(&did)?;
+            Some(did)
+        }
+        None => None,
+    };
     if daemon
         .select_relay(args.daemon.relay.as_deref())
         .await?
@@ -577,7 +636,7 @@ pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
     }
 
     if args.peek {
-        return run_peek(&daemon, &args).await;
+        return run_peek(&daemon, &args, resolved_from.as_deref()).await;
     }
 
     let mut shutdown = ShutdownWaiter::register()?;
@@ -587,7 +646,7 @@ pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
     let mut received = false;
     loop {
         let next = daemon
-            .next_message(args.from.as_deref(), deadline, &mut shutdown)
+            .next_message(resolved_from.as_deref(), deadline, &mut shutdown)
             .await?;
         match next {
             Next::Interrupted => return Ok(0),
@@ -599,9 +658,9 @@ pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
             Next::Message(msg) => {
                 received = true;
                 if args.follow || args.daemon.json {
-                    print_line(&message_json(&msg).to_string())?;
+                    print_line(&message_json(&msg, &daemon).to_string())?;
                 } else {
-                    print_message("message", &msg)?;
+                    print_message("message", &msg, &daemon)?;
                 }
                 if !args.follow {
                     return Ok(0);
@@ -612,12 +671,12 @@ pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
 }
 
 /// `from` is authenticated by the daemon. Only `message` holds content the peer chose.
-fn message_json(msg: &DaemonInboxMessage) -> Value {
+fn message_json(msg: &DaemonInboxMessage, daemon: &Daemon) -> Value {
     let content = match std::str::from_utf8(&msg.payload) {
         Ok(text) => json!({ "text": text }),
         Err(_) => json!({ "payload_b64": BASE64_STANDARD.encode(&msg.payload) }),
     };
-    let trust = stored_trust_level(&msg.from_did);
+    let trust = stored_trust_level_in(&daemon.aliases_dir, &msg.from_did);
     let mut out = json!({
         "from": msg.from_did,
         "received_at": msg.received_at,
@@ -626,6 +685,9 @@ fn message_json(msg: &DaemonInboxMessage) -> Value {
         "trust_level": trust,
         "message": wrap_untrusted_peer_data(content),
     });
+    if let Some(alias) = daemon.alias_for_did(&msg.from_did) {
+        out["peer_alias"] = json!(alias);
+    }
     if trust != "trusted" {
         out["notice"] = json!(UNTRUSTED_NOTICE);
     }
@@ -635,8 +697,46 @@ fn message_json(msg: &DaemonInboxMessage) -> Value {
     out
 }
 
-fn describe_message(kind: &str, msg: &DaemonInboxMessage) -> String {
-    let trust = stored_trust_level(&msg.from_did);
+fn resolve_aliases_dir(
+    explicit_state_dir: Option<&std::path::Path>,
+    socket: &std::path::Path,
+) -> CliResult<PathBuf> {
+    let env_state = std::env::var("LAYR0_STATE_DIR").ok();
+    let env_config = std::env::var("LAYR0_CONFIG_DIR").ok();
+    resolve_aliases_dir_with_env(
+        explicit_state_dir,
+        socket,
+        env_state.as_deref(),
+        env_config.as_deref(),
+        config_dir,
+    )
+}
+
+fn resolve_aliases_dir_with_env(
+    explicit_state_dir: Option<&std::path::Path>,
+    socket: &std::path::Path,
+    env_state_dir: Option<&str>,
+    env_config_dir: Option<&str>,
+    default_config_dir: impl FnOnce() -> Result<PathBuf, String>,
+) -> CliResult<PathBuf> {
+    if let Some(dir) = explicit_state_dir {
+        return Ok(dir.to_path_buf());
+    }
+    let has_env_dir = env_state_dir.is_some_and(|v| !v.trim().is_empty())
+        || env_config_dir.is_some_and(|v| !v.trim().is_empty());
+    if has_env_dir {
+        return Ok(default_config_dir()?);
+    }
+    if let Some(parent) = socket.parent() {
+        if parent.join(ALIASES_FILE_NAME).exists() || parent.join("identity.cbor").exists() {
+            return Ok(parent.to_path_buf());
+        }
+    }
+    Ok(default_config_dir()?)
+}
+
+fn describe_message(kind: &str, msg: &DaemonInboxMessage, daemon: &Daemon) -> String {
+    let trust = stored_trust_level_in(&daemon.aliases_dir, &msg.from_did);
     let from = sanitize_terminal_str(&msg.from_did);
     let mut out = format!("--- {kind} from {from} ({trust}) ---");
     if trust != "trusted" {
@@ -646,8 +746,8 @@ fn describe_message(kind: &str, msg: &DaemonInboxMessage) -> String {
     out
 }
 
-fn print_message(kind: &str, msg: &DaemonInboxMessage) -> CliResult<()> {
-    eprintln!("{}", describe_message(kind, msg));
+fn print_message(kind: &str, msg: &DaemonInboxMessage, daemon: &Daemon) -> CliResult<()> {
+    eprintln!("{}", describe_message(kind, msg, daemon));
     print_line(&printable_body(&msg.payload))
 }
 
@@ -701,5 +801,29 @@ mod tests {
         assert_eq!(printable_body(b"a\tb\r\nc"), "a\tb\nc");
         assert_eq!(printable_body(b"\x1b[2J\x07"), "\\x1b[2J\\x07");
         assert_eq!(printable_body("x\u{202e}y".as_bytes()), "x\\u{202e}y");
+    }
+
+    #[test]
+    fn resolve_aliases_dir_uses_socket_parent_when_identity_cbor_present() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let default_dir = dir.path().join("default-config");
+        let bot_dir = dir.path().join("bot");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(bot_dir.join("identity.cbor"), b"stub").unwrap();
+        let sock = bot_dir.join("agent.sock");
+        // Without LAYR0_STATE_DIR / LAYR0_CONFIG_DIR, pointing --socket at an identity dir
+        // must select that dir (never silently falling back to ~/.config/layr0/aliases.toml).
+        let resolved =
+            resolve_aliases_dir_with_env(None, &sock, None, None, || Ok(default_dir.clone()))
+                .unwrap();
+        assert_eq!(resolved, bot_dir);
+
+        // When LAYR0_STATE_DIR is set, defer to config_dir() instead of socket parent.
+        let env_resolved =
+            resolve_aliases_dir_with_env(None, &sock, Some("/custom/state"), None, || {
+                Ok(default_dir.clone())
+            })
+            .unwrap();
+        assert_eq!(env_resolved, default_dir);
     }
 }

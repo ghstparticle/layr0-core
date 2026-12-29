@@ -48,6 +48,14 @@ pub enum Command {
         /// Optional Layr0 Wire v2 HTTP relay origin URL (e.g. https://relay.layr0.dev)
         #[arg(long, env = "LAYR0_RELAY_URL")]
         relay_url: Option<String>,
+        /// Maximum idle interval in seconds between background relay polls (1..=300; values >2 may miss a peer's 3s Wire v2 handshake wait and fall back to sealed_pq_v1)
+        #[arg(
+            long = "relay-idle-poll-secs",
+            env = "LAYR0_RELAY_IDLE_POLL_SECS",
+            default_value_t = crate::agent::DEFAULT_RELAY_IDLE_POLL_SECS,
+            value_parser = clap::value_parser!(u64).range(1..=crate::agent::MAX_RELAY_IDLE_POLL_SECS)
+        )]
+        relay_idle_poll_secs: u64,
         /// Allow plaintext http:// relay URLs strictly on loopback (127.0.0.1 / [::1]) for local dev/tests ONLY
         #[arg(
             long,
@@ -133,9 +141,12 @@ pub enum Command {
         /// Protocol operating mode ("dual" or "stateless")
         #[arg(long)]
         mcp_protocol: Option<String>,
-        /// Explicit layr0 agent Unix socket (defaults to $LAYR0_AGENT_SOCKET if set)
+        /// Explicit layr0 agent Unix socket (defaults to <state_dir>/agent.sock or $LAYR0_AGENT_SOCKET)
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// State directory holding agent.sock and aliases.toml (defaults --socket to <state_dir>/agent.sock)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
 
     /// Run the RFC 9421 outbound signing forward proxy (CONNECT tunnels pass through unsigned)
@@ -160,7 +171,7 @@ pub enum Command {
         auth_token: Option<String>,
     },
 
-    /// Send one end-to-end encrypted message to a peer, by DID
+    /// Send one end-to-end encrypted message to a peer, by DID or alias
     Send(Box<SendArgs>),
 
     /// Send one message to a peer and print its reply (exit 3 if none arrives in time)
@@ -168,6 +179,12 @@ pub enum Command {
 
     /// Block until a message arrives, then print it (exit 3 if --timeout passes first)
     Wait(WaitArgs),
+
+    /// Manage local peer nicknames in `<state_dir>/aliases.toml`
+    Alias {
+        #[command(subcommand)]
+        action: AliasSubcommand,
+    },
 
     /// Check identity files, daemon, published keys, relay, directory card, and MCP binary
     Doctor(DoctorArgs),
@@ -254,7 +271,7 @@ pub struct DaemonArgs {
     /// Relay origin URL. Switches the daemon to this relay if it is on another one
     #[arg(long)]
     pub relay: Option<String>,
-    /// Explicit `layr0 agent` Unix socket (default: $LAYR0_AGENT_SOCKET, then <state_dir>/agent.sock)
+    /// Explicit `layr0 agent` Unix socket (default: <state_dir>/agent.sock when --state-dir is set, else $LAYR0_AGENT_SOCKET, else <default_state_dir>/agent.sock)
     #[arg(long)]
     pub socket: Option<PathBuf>,
     /// State directory used to locate agent.sock and blocklist.json
@@ -268,7 +285,7 @@ pub struct DaemonArgs {
 /// Shared arguments of `send` and `ask`.
 #[derive(Args, Debug)]
 pub struct SendArgs {
-    /// Peer DID (`did:webvh:...` or `did:key:...`)
+    /// Peer DID (`did:webvh:...` or `did:key:...`) or configured alias from aliases.toml
     pub peer_did: String,
     /// Message text
     pub message: String,
@@ -302,7 +319,7 @@ pub struct AskArgs {
 
 #[derive(Args, Debug)]
 pub struct WaitArgs {
-    /// Only accept messages from this peer; others stay queued
+    /// Only accept messages from this peer (DID or alias); others stay queued
     #[arg(long)]
     pub from: Option<String>,
     /// Give up after this many seconds (default: wait forever)
@@ -320,8 +337,48 @@ pub struct WaitArgs {
     /// With --peek, ignore mail up to this `seq` from an earlier `--peek --json`
     #[arg(long, default_value_t = 0, requires = "peek")]
     pub after_seq: u64,
+    /// With --peek, reset `--after-seq` to 0 when the daemon's `daemon_boot_id` differs from this value
+    #[arg(long, requires = "peek")]
+    pub after_boot_id: Option<String>,
     #[command(flatten)]
     pub daemon: DaemonArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AliasSubcommand {
+    /// Bind a peer nickname to a `did:webvh:...` or `did:key:z...` in `<state_dir>/aliases.toml`
+    Set {
+        /// Peer nickname (`^[a-z0-9][a-z0-9_-]{0,63}$`, no dots, must not start with `did:`)
+        name: String,
+        /// Target peer DID (`did:webvh:...` or `did:key:z...`)
+        did: String,
+        /// State directory holding aliases.toml (default: $LAYR0_STATE_DIR / $LAYR0_CONFIG_DIR / ~/.config/layr0)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Print machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List configured peer aliases from `<state_dir>/aliases.toml`
+    List {
+        /// State directory holding aliases.toml (default: $LAYR0_STATE_DIR / $LAYR0_CONFIG_DIR / ~/.config/layr0)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Print machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Remove a peer alias from `<state_dir>/aliases.toml`
+    Rm {
+        /// Peer nickname to remove
+        name: String,
+        /// State directory holding aliases.toml (default: $LAYR0_STATE_DIR / $LAYR0_CONFIG_DIR / ~/.config/layr0)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Print machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Debug)]

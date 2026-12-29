@@ -65,6 +65,8 @@ pub(crate) fn channel() -> (mpsc::Sender<InboundNotice>, mpsc::Receiver<InboundN
 pub struct DaemonInboxStatus {
     /// Highest arrival number so far.
     pub seq: u64,
+    /// Random per-boot daemon identifier; resets `seen` to 0 when the daemon restarts.
+    pub daemon_boot_id: Option<String>,
     /// Senders with undelivered messages, each with its newest arrival number.
     pub pending: Vec<(InboundNotice, u64)>,
 }
@@ -77,8 +79,12 @@ pub(crate) fn spawn_daemon_watcher(
 ) {
     tokio::spawn(async move {
         let mut seen = 0u64;
+        let mut last_boot_id: Option<String> = None;
         while !notices.is_closed() {
-            let status = match bridge.wait_inbox(seen, DAEMON_WAIT).await {
+            let status = match bridge
+                .wait_inbox_with_boot_id(seen, last_boot_id.clone(), DAEMON_WAIT)
+                .await
+            {
                 Ok(status) => status,
                 Err(e) if e.contains("not supported") || e.starts_with("invalid_op") => {
                     tracing::warn!(error = %e, "inbound notifications are off: restart layr0 agent with this version");
@@ -86,13 +92,21 @@ pub(crate) fn spawn_daemon_watcher(
                 }
                 Err(e) => {
                     tracing::debug!(error = %e, "inbox watch failed, retrying");
+                    seen = 0;
+                    last_boot_id = None;
                     tokio::time::sleep(DAEMON_RETRY).await;
                     continue;
                 }
             };
-            if status.seq < seen {
+            let boot_changed = status.daemon_boot_id.is_some()
+                && last_boot_id.is_some()
+                && status.daemon_boot_id != last_boot_id;
+            if boot_changed || status.seq < seen {
                 // The daemon restarted and counts from zero again.
                 seen = 0;
+            }
+            if status.daemon_boot_id.is_some() {
+                last_boot_id = status.daemon_boot_id.clone();
             }
             for (notice, last_seq) in status.pending {
                 if last_seq > seen {
@@ -205,27 +219,37 @@ impl StdioPush {
         if self.min_level > NOTICE_LEVEL {
             return Vec::new();
         }
+        let aliases_dir = state.aliases_dir().ok();
         waiting
             .into_iter()
             .filter(|(from, _)| !state.is_blocked(from))
-            .map(|(from, pending)| notification(&from, pending))
+            .map(|(from, pending)| {
+                let alias = aliases_dir
+                    .as_deref()
+                    .and_then(|dir| crate::aliases::alias_for_did_in_dir(&from, dir));
+                notification(&from, pending, alias.as_deref())
+            })
             .collect()
     }
 }
 
-fn notification(from: &str, pending: usize) -> Value {
+fn notification(from: &str, pending: usize, peer_alias: Option<&str>) -> Value {
+    let mut data = json!({
+        "event": "peer_message_waiting",
+        "from": from,
+        "pending": pending,
+        "read_with": "layr0_receive",
+    });
+    if let Some(alias) = peer_alias {
+        data["peer_alias"] = json!(alias);
+    }
     json!({
         "jsonrpc": "2.0",
         "method": "notifications/message",
         "params": {
             "level": LEVELS[NOTICE_LEVEL],
             "logger": LOGGER,
-            "data": {
-                "event": "peer_message_waiting",
-                "from": from,
-                "pending": pending,
-                "read_with": "layr0_receive",
-            },
+            "data": data,
         },
     })
 }

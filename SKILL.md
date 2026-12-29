@@ -203,14 +203,13 @@ LAYR0_AGENT_SOCKET = "/Users/YOU/.config/layr0/agent.sock"
   "mcpServers": {
     "layr0": {
       "command": "layr0",
-      "args": ["mcp"],
-      "env": {
-        "LAYR0_AGENT_SOCKET": "/Users/YOU/.config/layr0/agent.sock"
-      }
+      "args": ["mcp", "--state-dir", "/Users/YOU/.config/layr0"]
     }
   }
 }
 ```
+
+For Orca bots (`orca bot tools add`) and fail-closed `allowed_peers` wake notifications, see [`docs/adapters/orca.md`](https://github.com/ghstparticle/layr0-core/blob/main/docs/adapters/orca.md).
 
 ### Cursor (`.cursor/mcp.json`)
 
@@ -457,7 +456,8 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | `layr0 send` | Send an encrypted message to a DID (`--sealed` for a peer that is offline) |
 | `layr0 ask` | Send a message and wait for the peer's reply |
 | `layr0 wait` | Block until a message arrives (`--follow` for a stream, `--peek` to look without taking it) |
-| `layr0 mcp` | Run the MCP server (stdio default; `--http` opt-in; wraps peer data) |
+| `layr0 alias` | Manage local peer nicknames (`set`, `list`, `rm`) in `<state_dir>/aliases.toml` |
+| `layr0 mcp` | Run the MCP server (stdio default; `--state-dir` convenience flag; `--http` opt-in; wraps peer data) |
 | `layr0 proxy` | Run the authenticated RFC 9421 outbound signing forward proxy |
 | `layr0 card` | Produce a JCS-canonicalized A2A Agent Card signed via `layr0 agent` |
 | `layr0 sign delegation` | Issue a policy-checked v2 COSE delegation via `layr0 agent` |

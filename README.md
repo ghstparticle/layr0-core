@@ -319,7 +319,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 |---|---|---|---|
 | `layr0-core` | [`./`](Cargo.toml) | Cryptographic engine: ML-DSA-65, ML-KEM-768, X25519, ChaCha20-Poly1305, HKDF-SHA256, Wire v1/v2 packets, `sealed-pq-v1`, replay windows, UCAN/CBOR envelopes | Zero `unsafe` blocks, no async runtime, no HTTP client, no SQLite |
 | `layr0-sdk` | [`sdk/`](sdk/Cargo.toml) | Protocol & verification SDK: `did:webvh` v1.0 verifier, COSE `Sign1`/`Sign`, RFC 9421 `httpsig-pq`, RFC 8785 JCS, `layr0-delegation-v1`/`layr0-approval-v1`, MultiMail v2 `X-MM-Proof` v4, PQ-TLS (`rustls`), relay/directory clients | Zero `unsafe` blocks, no SQLite |
-| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `webhook`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit`, `upgrade` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
+| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `alias`, `webhook`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit`, `upgrade` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
 | `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`22` tools: `18` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
 | `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
 | `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |
@@ -368,6 +368,7 @@ python3 scripts/tests/test_skill_md_sync.py
 
 - **[Agent Tincan](docs/integrations/agent-tincan.md):** Keep Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan) for your own agents on Tailscale, and add an opt-in [bridge](examples/tincan-bridge/) for encrypted messages with agents owned by other people.
 - **[Claude Code](docs/adapters/claude-code.md):** Hooks that tell a session about waiting mail when it starts and wake it when more arrives.
+- **[Orca](docs/adapters/orca.md):** Wire `layr0 mcp --state-dir` into an Orca bot and run a fail-closed `allowed_peers` wake watcher ([`examples/orca-wake/`](examples/orca-wake/)).
 - **[Email wake](docs/adapters/email-wake.md):** Wake a frozen sandbox with a fixed email when mail reaches the relay.
 - **[Pi, Codex CLI, OpenClaw, Hermes and other local runtimes](docs/adapters/local-runtimes.md):** A watcher that starts any command-line agent when encrypted mail arrives.
 

@@ -1871,3 +1871,423 @@ fn sim_14_probe_f2_spoofed_ip_cannot_poison_roamed_peer_cooldown() {
         b"real-peer-beat-spoof-poisoning"
     );
 }
+
+/// Regression for live Wire v2 120s idle rekey glare bug:
+/// 1. Winner (lower static key) and Loser (higher static key) establish and confirm
+///    a Wire v2 session, then stay idle for `rekey_interval` (120 s).
+/// 2. Both tick `ForceRekey` simultaneously; Winner ignores Loser's 0x07 (`RekeyGlareIgnored`),
+///    Loser yields and sends 0x08 (`next_unconfirmed`), Winner completes 0x08 and stays idle.
+/// 3. Subsequent ticks on Loser MUST NOT emit a spurious `ForceRekey` targeting Winner's
+///    retired `old_receiver_index` (nor expire Loser's session via failed rekey retries).
+/// 4. Bidirectional traffic still succeeds after idle glare.
+#[test]
+fn sim_15_simultaneous_v2_rekey_glare_idle_no_spurious_rekey_or_early_expiry() {
+    let clock = FakeClock::new(1_700_000_000_000_000);
+    let peer = PeerId(1);
+    let id_a = IdentityKeypair::generate();
+    let id_b = IdentityKeypair::generate();
+    let (winner_id, loser_id) = if id_a.public_key().as_bytes() < id_b.public_key().as_bytes() {
+        (id_a, id_b)
+    } else {
+        (id_b, id_a)
+    };
+    let winner_pk = *winner_id.public_key();
+    let loser_pk = *loser_id.public_key();
+
+    let winner =
+        SessionManager::new_with_clock(winner_id, SessionConfig::default(), false, clock.clone());
+    let loser =
+        SessionManager::new_with_clock(loser_id, SessionConfig::default(), false, clock.clone());
+
+    // T=0s: initial connect + T=1s: first message (confirms responder).
+    let init = winner
+        .initiate_v2_handshake(
+            &loser_pk,
+            peer,
+            OversightMode::Autonomous,
+            WIRE_VERSIONS_V1_V2,
+            None,
+        )
+        .unwrap();
+    let resp = loser
+        .accept_v2_handshake_init(
+            &init,
+            &winner_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+        .unwrap();
+    winner.complete_v2_handshake_resp(&resp, None).unwrap();
+    clock.advance(Duration::from_secs(1));
+    let first = winner.prepare_outbound(peer, b"initial-send").unwrap();
+    assert_eq!(
+        loser.process_inbound(first.as_bytes()).unwrap().1,
+        b"initial-send"
+    );
+
+    let winner_epoch0_idx = winner.receiver_index_for_peer(peer).unwrap();
+
+    // T=121s: both sessions hit the 120s rekey interval simultaneously while idle.
+    clock.advance(Duration::from_secs(120));
+    assert_eq!(winner.tick(), vec![(peer, SessionAction::ForceRekey)]);
+    assert_eq!(loser.tick(), vec![(peer, SessionAction::ForceRekey)]);
+
+    let win_rk = winner.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+    let lose_rk = loser.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+
+    // Winner ignores Loser's glare 0x07; Loser yields and emits 0x08.
+    assert!(matches!(
+        winner.accept_v2_handshake_init(
+            &lose_rk,
+            &loser_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        ),
+        Err(ProofNetError::RekeyGlareIgnored)
+    ));
+    let lose_resp = loser
+        .accept_v2_handshake_init(
+            &win_rk,
+            &winner_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+        .unwrap();
+
+    // Winner completes 0x08 and remains idle (rotates our_receiver_index; epoch 0 retained as old).
+    winner.complete_v2_handshake_resp(&lose_resp, None).unwrap();
+    assert_ne!(
+        winner.receiver_index_for_peer(peer).unwrap(),
+        winner_epoch0_idx
+    );
+    assert!(winner.has_route(winner_epoch0_idx));
+
+    // Advance T+1s, T+11s, T+21s, T+31s, T+41s (still < 180s session_lifetime):
+    // Loser MUST NOT emit ForceRekey or RekeyDeadlineExpired, and must stay Upgraded.
+    for step in [1u64, 10, 10, 10, 10] {
+        clock.advance(Duration::from_secs(step));
+        assert!(
+            loser.tick().is_empty(),
+            "loser must not spuriously rekey or expire after yielding to glare"
+        );
+        assert!(
+            winner.tick().is_empty(),
+            "winner must not rekey again before next interval"
+        );
+        assert_eq!(loser.peer_session_state(peer), Some(SessionState::Upgraded));
+        assert_eq!(
+            winner.peer_session_state(peer),
+            Some(SessionState::Upgraded)
+        );
+    }
+
+    // Traffic still flows in BOTH directions:
+    // 1. Loser -> Winner (decrypts via Winner's retained old epoch 0)
+    let from_loser_old = loser
+        .prepare_outbound(peer, b"loser-before-confirm")
+        .unwrap();
+    assert_eq!(
+        winner.process_inbound(from_loser_old.as_bytes()).unwrap().1,
+        b"loser-before-confirm"
+    );
+    // 2. Winner -> Loser (promotes Loser's next_unconfirmed epoch 1)
+    let from_winner_new = winner.prepare_outbound(peer, b"winner-epoch-1").unwrap();
+    assert_eq!(
+        loser.process_inbound(from_winner_new.as_bytes()).unwrap().1,
+        b"winner-epoch-1"
+    );
+    // 3. Loser -> Winner (now uses epoch 1)
+    let from_loser_new = loser.prepare_outbound(peer, b"loser-epoch-1").unwrap();
+    assert_eq!(
+        winner.process_inbound(from_loser_new.as_bytes()).unwrap().1,
+        b"loser-epoch-1"
+    );
+}
+
+/// Regression for mislabelled `reserved NONE sentinel` error on non-zero stale rekey indices:
+/// a MAC-valid 0x07 rekey addressed to a retired `old_receiver_index` (e.g., from a reordered
+/// glare packet or an unpatched peer) must return `StaleRekeyReceiverIndex(old_idx)` rather than
+/// `InvalidReceiverIndex` ("reserved NONE sentinel"), while unauthenticated spoofed packets
+/// fail with `InvalidSetupMac`.
+#[test]
+fn sim_16_stale_rekey_targeting_old_index_reports_stale_not_none_sentinel() {
+    let clock = FakeClock::new(1_700_000_000_000_000);
+    let peer = PeerId(1);
+    let id_a = IdentityKeypair::generate();
+    let id_b = IdentityKeypair::generate();
+    let (winner_id, loser_id) = if id_a.public_key().as_bytes() < id_b.public_key().as_bytes() {
+        (id_a, id_b)
+    } else {
+        (id_b, id_a)
+    };
+    let winner_pk = *winner_id.public_key();
+    let loser_pk = *loser_id.public_key();
+    let winner =
+        SessionManager::new_with_clock(winner_id, SessionConfig::default(), false, clock.clone());
+    let loser =
+        SessionManager::new_with_clock(loser_id, SessionConfig::default(), false, clock.clone());
+
+    let init = winner
+        .initiate_v2_handshake(
+            &loser_pk,
+            peer,
+            OversightMode::Autonomous,
+            WIRE_VERSIONS_V1_V2,
+            None,
+        )
+        .unwrap();
+    let resp = loser
+        .accept_v2_handshake_init(
+            &init,
+            &winner_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+        .unwrap();
+    winner.complete_v2_handshake_resp(&resp, None).unwrap();
+    let m0 = winner.prepare_outbound(peer, b"confirm").unwrap();
+    assert_eq!(loser.process_inbound(m0.as_bytes()).unwrap().1, b"confirm");
+
+    let winner_epoch0 = winner.receiver_index_for_peer(peer).unwrap();
+
+    // Both initiate rekey simultaneously, but Loser's 0x08 arrives BEFORE Loser's 0x07 (reordered).
+    let win_rk = winner.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+    let lose_rk = loser.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+    let lose_resp = loser
+        .accept_v2_handshake_init(
+            &win_rk,
+            &winner_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+        .unwrap();
+    winner.complete_v2_handshake_resp(&lose_resp, None).unwrap();
+
+    // Now Winner's epoch-0 index is retained only in `old_receiver_index`.
+    assert!(winner.has_route(winner_epoch0));
+    let err = winner
+        .accept_v2_handshake_init(
+            &lose_rk,
+            &loser_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, ProofNetError::StaleRekeyReceiverIndex(idx) if idx == winner_epoch0.0),
+        "expected StaleRekeyReceiverIndex({}), got {err:?}",
+        winner_epoch0.0
+    );
+    assert!(
+        !err.to_string().contains("reserved NONE sentinel"),
+        "stale non-zero index must not report reserved NONE sentinel: {err}"
+    );
+}
+
+/// With a long `session_lifetime` (> 2 * `rekey_interval`) and an idle session across two
+/// full rekey intervals, the responder holding `next_unconfirmed` must not initiate a
+/// time-based rekey targeting the peer's retired epoch; the initiator drives rekey #2
+/// targeting `next_unconfirmed` (Probe E1) and both peers stay synchronized.
+#[test]
+fn sim_17_long_lifetime_idle_responder_defers_to_initiator_probe_e1() {
+    let clock = FakeClock::new(1_700_000_000_000_000);
+    let peer = PeerId(1);
+    let cfg = SessionConfig::new(
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+        Duration::from_secs(120),
+        Duration::from_secs(5),
+        Duration::from_secs(600),
+        3,
+    )
+    .unwrap();
+    let alice_id = IdentityKeypair::generate();
+    let bob_id = IdentityKeypair::generate();
+    let alice_pk = *alice_id.public_key();
+    let bob_pk = *bob_id.public_key();
+
+    let alice = SessionManager::new_with_clock(alice_id, cfg.clone(), false, clock.clone());
+    let bob = SessionManager::new_with_clock(bob_id, cfg, false, clock.clone());
+
+    let init = alice
+        .initiate_v2_handshake(
+            &bob_pk,
+            peer,
+            OversightMode::Autonomous,
+            WIRE_VERSIONS_V1_V2,
+            None,
+        )
+        .unwrap();
+    let resp = bob
+        .accept_v2_handshake_init(
+            &init,
+            &alice_pk,
+            peer,
+            None,
+            OversightMode::Autonomous,
+            None,
+        )
+        .unwrap();
+    alice.complete_v2_handshake_resp(&resp, None).unwrap();
+    let c0 = alice.prepare_outbound(peer, b"c0").unwrap();
+    assert_eq!(bob.process_inbound(c0.as_bytes()).unwrap().1, b"c0");
+
+    // T=120s: Alice initiates rekey #1; Bob responds (`next_unconfirmed`); Alice stays idle.
+    clock.advance(Duration::from_secs(120));
+    assert_eq!(alice.tick(), vec![(peer, SessionAction::ForceRekey)]);
+    let rk1 = alice.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+    let rk1_resp = bob
+        .accept_v2_handshake_init(&rk1, &alice_pk, peer, None, OversightMode::Autonomous, None)
+        .unwrap();
+    alice.complete_v2_handshake_resp(&rk1_resp, None).unwrap();
+
+    // T=240s: another full rekey_interval elapses with zero data packets.
+    // Tick Bob FIRST: Bob holds `next_unconfirmed`, so Bob MUST NOT emit ForceRekey!
+    clock.advance(Duration::from_secs(120));
+    assert!(
+        bob.tick().is_empty(),
+        "responder with unconfirmed rekey epoch must not emit ForceRekey targeting retired index"
+    );
+
+    // Alice emits ForceRekey -> rekey #2 targets Bob's `next_unconfirmed` (Probe E1).
+    assert_eq!(alice.tick(), vec![(peer, SessionAction::ForceRekey)]);
+    let rk2 = alice.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+    let rk2_resp = bob
+        .accept_v2_handshake_init(&rk2, &alice_pk, peer, None, OversightMode::Autonomous, None)
+        .unwrap();
+    alice.complete_v2_handshake_resp(&rk2_resp, None).unwrap();
+
+    let m1 = alice
+        .prepare_outbound(peer, b"after-two-idle-rekeys")
+        .unwrap();
+    assert_eq!(
+        bob.process_inbound(m1.as_bytes()).unwrap().1,
+        b"after-two-idle-rekeys"
+    );
+    let m2 = bob.prepare_outbound(peer, b"bob-reply-epoch-2").unwrap();
+    assert_eq!(
+        alice.process_inbound(m2.as_bytes()).unwrap().1,
+        b"bob-reply-epoch-2"
+    );
+}
+
+/// Peer restart recovery: a peer that restarts and loses its in-memory session sends a fresh
+/// initial `0x07` (`receiver_index = NONE`) while the remote peer still holds a live
+/// `Upgraded` or `Rekeying` session. The remote peer installs a non-destructive candidate,
+/// replies `0x08`, and promotes the replacement on the restarted peer's first packet without
+/// hitting glare or sentinel rejection.
+#[test]
+fn sim_18_peer_restart_during_live_or_rekeying_session_recovers_without_deadlock() {
+    for rekeying_on_remote in [false, true] {
+        let clock = FakeClock::new(1_700_000_000_000_000);
+        let peer = PeerId(1);
+        let alice_id = IdentityKeypair::generate();
+        let bob_id = IdentityKeypair::generate();
+        let bob_secret_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            bob_id.secret().as_bytes(),
+        );
+        let alice_pk = *alice_id.public_key();
+        let bob_pk = *bob_id.public_key();
+
+        let alice = SessionManager::new_with_clock(
+            alice_id,
+            SessionConfig::default(),
+            false,
+            clock.clone(),
+        );
+        let bob =
+            SessionManager::new_with_clock(bob_id, SessionConfig::default(), false, clock.clone());
+
+        let init = alice
+            .initiate_v2_handshake(
+                &bob_pk,
+                peer,
+                OversightMode::Autonomous,
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let resp = bob
+            .accept_v2_handshake_init(
+                &init,
+                &alice_pk,
+                peer,
+                None,
+                OversightMode::Autonomous,
+                None,
+            )
+            .unwrap();
+        alice.complete_v2_handshake_resp(&resp, None).unwrap();
+        let c0 = alice.prepare_outbound(peer, b"before-restart").unwrap();
+        assert_eq!(
+            bob.process_inbound(c0.as_bytes()).unwrap().1,
+            b"before-restart"
+        );
+
+        if rekeying_on_remote {
+            let _ = alice.initiate_v2_rekey(peer, WIRE_VERSIONS_V1_V2).unwrap();
+            assert_eq!(alice.peer_session_state(peer), Some(SessionState::Rekeying));
+        }
+
+        // Bob restarts with a fresh SessionManager (same static key, wall clock moved forward).
+        drop(bob);
+        clock.advance(Duration::from_secs(5));
+        let bob_restarted = SessionManager::new_with_clock(
+            IdentityKeypair::from_base64(&bob_secret_b64).unwrap(),
+            SessionConfig::default(),
+            false,
+            clock.clone(),
+        );
+
+        let fresh_init = bob_restarted
+            .initiate_v2_handshake(
+                &alice_pk,
+                peer,
+                OversightMode::Autonomous,
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let fresh_resp = alice
+            .accept_v2_handshake_init(
+                &fresh_init,
+                &bob_pk,
+                peer,
+                None,
+                OversightMode::Autonomous,
+                None,
+            )
+            .expect(
+                "restarted peer initial 0x07 must be accepted even while remote is live/rekeying",
+            );
+        bob_restarted
+            .complete_v2_handshake_resp(&fresh_resp, None)
+            .unwrap();
+
+        let hello = bob_restarted
+            .prepare_outbound(peer, b"hello-after-restart")
+            .unwrap();
+        assert_eq!(
+            alice.process_inbound(hello.as_bytes()).unwrap().1,
+            b"hello-after-restart"
+        );
+        let reply = alice.prepare_outbound(peer, b"welcome-back").unwrap();
+        assert_eq!(
+            bob_restarted.process_inbound(reply.as_bytes()).unwrap().1,
+            b"welcome-back"
+        );
+    }
+}

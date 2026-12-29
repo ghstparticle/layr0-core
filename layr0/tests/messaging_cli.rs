@@ -304,19 +304,39 @@ async fn peek_reports_mail_without_taking_or_showing_it() {
     let out = peek(&["0"]).output().await.unwrap();
     assert_eq!(code(&out), 3, "{}", stderr(&out));
     let empty: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(empty, json!({ "seq": 0, "pending": [] }));
+    assert_eq!(empty["seq"], json!(0));
+    assert_eq!(empty["pending"], json!([]));
+    let boot_id = empty["daemon_boot_id"]
+        .as_str()
+        .expect("daemon_boot_id must be emitted in wait --peek --json");
+    assert_eq!(boot_id.len(), 32);
 
     mallory.send(&alice.did, "blocked text").await;
     let mut waiting = Running::start(peek(&["20"]));
     bob.send(&alice.did, "secret text").await;
     let seen = waiting.next(20).await.expect("no line");
     assert_eq!(seen["pending"], json!([{ "from": bob.did, "count": 1 }]));
+    assert_eq!(seen["daemon_boot_id"], json!(boot_id));
     assert!(!seen.to_string().contains("text"));
 
-    // Known mail is skipped, and a number from before a daemon restart starts over.
+    // Known mail is skipped, and a number or boot_id from before a daemon restart starts over.
     let seq = seen["seq"].to_string();
-    let out = peek(&["1", "--after-seq", &seq]).output().await.unwrap();
+    let out = peek(&["1", "--after-seq", &seq, "--after-boot-id", boot_id])
+        .output()
+        .await
+        .unwrap();
     assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let out = peek(&[
+        "1",
+        "--after-seq",
+        &seq,
+        "--after-boot-id",
+        "00000000000000000000000000000000",
+    ])
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
     let out = peek(&["1", "--after-seq", "9999"]).output().await.unwrap();
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
@@ -1262,4 +1282,171 @@ async fn cli_send_commits_mldsa_withdrawal_rejects_stale_sealed_mail_and_recover
     assert_eq!(delivered[0].payload, b"cli-fresh-v3-signed");
 
     alice_daemon2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alias_cli_roundtrip_and_messaging_resolution() {
+    let net = Net::start().await;
+    let (alice, bob) = (net.agent("alice").await, net.agent("bob").await);
+
+    // 1. Set two aliases for Bob (verify 0600 permissions + deterministic reverse lookup).
+    let set1 = layr0(
+        alice.dir.path(),
+        &["alias", "set", "z-bob", &bob.did, "--json"],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&set1), 0, "{}", stderr(&set1));
+    let set2 = layr0(
+        alice.dir.path(),
+        &["alias", "set", "a-bob", &bob.did, "--json"],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&set2), 0, "{}", stderr(&set2));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(alice.dir.path().join("aliases.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Also bind alice alias on Bob's side for peek/wait annotation checks.
+    let set_alice = layr0(
+        bob.dir.path(),
+        &["alias", "set", "alice-peer", &alice.did, "--json"],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&set_alice), 0, "{}", stderr(&set_alice));
+
+    // Reject invalid alias names (`did:` prefix, uppercase, whitespace).
+    for bad in [
+        "did:key:z6MkInvalid",
+        "DID:webvh:x",
+        "BadUpper",
+        "has space",
+    ] {
+        let out = layr0(alice.dir.path(), &["alias", "set", bad, &bob.did])
+            .output()
+            .await
+            .unwrap();
+        assert_ne!(code(&out), 0, "must reject alias {bad:?}");
+    }
+
+    // List aliases as JSON.
+    let list = layr0(alice.dir.path(), &["alias", "list", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(code(&list), 0, "{}", stderr(&list));
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["count"], 2);
+    assert_eq!(list_json["aliases"]["a-bob"], bob.did);
+    assert_eq!(list_json["aliases"]["z-bob"], bob.did);
+
+    // Unknown alias fails closed on send and wait --from.
+    let unknown_send = layr0(alice.dir.path(), &["send", "no-such-peer", "hi", LOCAL_DID])
+        .output()
+        .await
+        .unwrap();
+    assert_ne!(code(&unknown_send), 0);
+    assert!(
+        stderr(&unknown_send).contains("unknown peer alias 'no-such-peer'"),
+        "{}",
+        stderr(&unknown_send)
+    );
+
+    let unknown_wait = layr0(
+        bob.dir.path(),
+        &["wait", "--from", "no-such-peer", "--timeout", "1"],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_ne!(code(&unknown_wait), 0);
+    assert!(
+        stderr(&unknown_wait).contains("unknown peer alias 'no-such-peer'"),
+        "{}",
+        stderr(&unknown_wait)
+    );
+
+    // 2. Send using alias -> receipt preserves canonical `to` DID and annotates `peer_alias`.
+    let sent = layr0(
+        alice.dir.path(),
+        &[
+            "send",
+            "z-bob",
+            "hello via alias",
+            "--sealed",
+            "--json",
+            LOCAL_DID,
+        ],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&sent), 0, "{}", stderr(&sent));
+    let sent_json: Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(sent_json["to"], bob.did);
+    assert_eq!(sent_json["peer_alias"], "a-bob");
+
+    // 3. Peek on Bob -> emits `daemon_boot_id` + canonical `from` + `peer_alias`.
+    let peek = layr0(
+        bob.dir.path(),
+        &[
+            "wait",
+            "--peek",
+            "--from",
+            "alice-peer",
+            "--timeout",
+            "10",
+            "--json",
+        ],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&peek), 0, "{}", stderr(&peek));
+    let peek_json: Value = serde_json::from_slice(&peek.stdout).unwrap();
+    let boot_id = peek_json["daemon_boot_id"]
+        .as_str()
+        .expect("daemon_boot_id must be present in wait --peek --json");
+    assert_eq!(boot_id.len(), 32);
+    assert_eq!(peek_json["pending"][0]["from"], alice.did);
+    assert_eq!(peek_json["pending"][0]["peer_alias"], "alice-peer");
+
+    // 4. Wait using `--from alice-peer --json` -> preserves canonical `from` + `peer_alias`.
+    let waited = layr0(
+        bob.dir.path(),
+        &["wait", "--from", "alice-peer", "--timeout", "10", "--json"],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&waited), 0, "{}", stderr(&waited));
+    let waited_json: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(waited_json["from"], alice.did);
+    assert_eq!(waited_json["peer_alias"], "alice-peer");
+    assert_eq!(waited_json["message"]["data"]["text"], "hello via alias");
+
+    // 5. Remove alias and verify removal fails closed on second rm.
+    let rm = layr0(alice.dir.path(), &["alias", "rm", "a-bob", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(code(&rm), 0, "{}", stderr(&rm));
+    let rm_again = layr0(alice.dir.path(), &["alias", "rm", "a-bob"])
+        .output()
+        .await
+        .unwrap();
+    assert_ne!(code(&rm_again), 0);
 }

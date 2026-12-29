@@ -147,7 +147,8 @@ impl AgentClient {
         }
     }
 
-    /// Resolve socket path from explicit override, `$LAYR0_AGENT_SOCKET`, or `<state_dir>/agent.sock`.
+    /// Resolve socket path from explicit `--socket`, explicit `--state-dir` (`<state_dir>/agent.sock`),
+    /// `$LAYR0_AGENT_SOCKET`, or `<default_state_dir>/agent.sock`.
     pub fn resolve_socket_path(
         explicit: Option<&Path>,
         state_dir: Option<&Path>,
@@ -155,17 +156,16 @@ impl AgentClient {
         if let Some(p) = explicit {
             return Ok(p.to_path_buf());
         }
+        if let Some(d) = state_dir {
+            return Ok(d.join("agent.sock"));
+        }
         if let Some(env_val) = std::env::var_os("LAYR0_AGENT_SOCKET") {
             if !env_val.is_empty() {
                 return Ok(PathBuf::from(env_val));
             }
         }
-        let dir = match state_dir {
-            Some(d) => d.to_path_buf(),
-            None => {
-                crate::custody::CustodyIdentity::default_state_dir().map_err(|e| e.to_string())?
-            }
-        };
+        let dir =
+            crate::custody::CustodyIdentity::default_state_dir().map_err(|e| e.to_string())?;
         Ok(dir.join("agent.sock"))
     }
 

@@ -283,6 +283,10 @@ impl Deref for KeysGuard {
 pub enum SessionAction {
     None,
     UpgradeDeadlineExpired,
+    /// A rekey attempt timed out while retries remain; caller should emit a
+    /// fresh rekey retry. `retries_remaining` is the number of additional
+    /// retries left after this retry (`0` on the final retry attempt). Once
+    /// that final retry also times out, [`Self::SessionExpired`] is returned.
     RekeyDeadlineExpired {
         retries_remaining: u32,
     },
@@ -333,6 +337,9 @@ pub struct PromoteNextUnconfirmedResult {
     /// Previously retained `old_receiver_index` displaced by a back-to-back
     /// promotion; caller MUST remove it from `index_table` (P2-H).
     pub displaced_old_index: Option<ReceiverIndex>,
+    /// Any aborted outgoing `pending_receiver_index` cleared when promotion
+    /// superseded an in-flight local rekey; caller MUST remove it from `index_table`.
+    pub aborted_pending_index: Option<ReceiverIndex>,
 }
 
 /// Result of [`Session::respond_v2_rekey`].
@@ -655,9 +662,8 @@ impl Session {
                     };
                 } else {
                     *state = SessionState::Expired;
-                    return SessionAction::RekeyDeadlineExpired {
-                        retries_remaining: 0,
-                    };
+                    *self.rekey_deadline.write() = None;
+                    return SessionAction::SessionExpired;
                 }
             }
         }
@@ -685,9 +691,16 @@ impl Session {
             return SessionAction::ForceRekey;
         }
 
-        // Time-based rekey
+        // Time-based rekey: suppress while an inbound v2 rekey epoch is
+        // awaiting initiator confirmation (`next_unconfirmed`), because our
+        // peer already owns the active epoch index and our `their_receiver_index`
+        // still points to the previous epoch until confirmation promotes it
+        // (or the peer drives a subsequent rekey targeting `next_unconfirmed`).
         if let Some(rekey_time) = *self.rekey_at.read() {
-            if now >= rekey_time && *state == SessionState::Upgraded {
+            if now >= rekey_time
+                && *state == SessionState::Upgraded
+                && self.next_unconfirmed.read().is_none()
+            {
                 return SessionAction::ForceRekey;
             }
         }
@@ -1816,7 +1829,9 @@ impl Session {
                 "0x07 rekey does not offer wire version 2".into(),
             ));
         }
-        if init.sender_index == ReceiverIndex::NONE || new_our_receiver_index == ReceiverIndex::NONE
+        if init.receiver_index == ReceiverIndex::NONE
+            || init.sender_index == ReceiverIndex::NONE
+            || new_our_receiver_index == ReceiverIndex::NONE
         {
             return Err(ProofNetError::InvalidReceiverIndex(0));
         }
@@ -1828,15 +1843,17 @@ impl Session {
                 to: "Upgraded (v2 rekey respond)".into(),
             });
         }
+        if !init.verify_mac(&self.hint_key) {
+            return Err(ProofNetError::InvalidSetupMac(init.sender_index.0));
+        }
+
         let targets_current = init.receiver_index == *self.our_receiver_index.read();
         let targets_next_unconfirmed =
             !targets_current && self.is_next_unconfirmed_index(init.receiver_index);
         if !targets_current && !targets_next_unconfirmed {
-            return Err(ProofNetError::InvalidReceiverIndex(init.receiver_index.0));
-        }
-
-        if !init.verify_mac(&self.hint_key) {
-            return Err(ProofNetError::InvalidSetupMac(init.sender_index.0));
+            return Err(ProofNetError::StaleRekeyReceiverIndex(
+                init.receiver_index.0,
+            ));
         }
 
         // Strictly monotonic inbound peer rekey counter check BEFORE DH + ML-KEM work.
@@ -1952,18 +1969,21 @@ impl Session {
         // rekey 2), promote `next_unconfirmed` to `current` first so `current`
         // and `KeyPhase` stay synchronized with the initiator before deriving
         // rekey 2 keys.
-        let (promoted_their_receiver_index, displaced_old_index) = if targets_next_unconfirmed {
-            if let Some(promoted) = self.promote_next_unconfirmed_locked(&mut state, now) {
-                (
-                    Some(promoted.their_receiver_index),
-                    promoted.displaced_old_index,
-                )
+        let (promoted_their_receiver_index, displaced_old_index, promoted_aborted_pending) =
+            if targets_next_unconfirmed {
+                if let Some(promoted) = self.promote_next_unconfirmed_locked(&mut state, now) {
+                    (
+                        Some(promoted.their_receiver_index),
+                        promoted.displaced_old_index,
+                        promoted.aborted_pending_index,
+                    )
+                } else {
+                    (None, None, None)
+                }
             } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+                (None, None, None)
+            };
+        let aborted_pending_index = aborted_pending_index.or(promoted_aborted_pending);
 
         let current_phase = self.current.read().phase;
         let (new_keys, new_phase) =
@@ -1983,6 +2003,11 @@ impl Session {
             .map(|prev| prev.our_receiver_index);
 
         *self.last_received.write() = now;
+        // Advance `rekey_at` so a responder that just answered an inbound rekey
+        // (including after losing simultaneous rekey glare when `rekey_at` is
+        // already in the past) does not immediately fire a spurious `ForceRekey`
+        // targeting the initiator's retired receiver index on the next tick.
+        *self.rekey_at.write() = Some(now + self.config.rekey_interval);
 
         Ok(RespondV2RekeyResult {
             resp,
@@ -2077,7 +2102,7 @@ impl Session {
             self.push_recent_ephemeral(prev_eph);
         }
         *self.pending_v2.write() = None;
-        *self.pending_receiver_index.write() = None;
+        let aborted_pending_index = self.pending_receiver_index.write().take();
         *self.rekey_deadline.write() = None;
         *self.rekey_retries.write() = 0;
         *self.last_received.write() = now;
@@ -2086,6 +2111,7 @@ impl Session {
         Some(PromoteNextUnconfirmedResult {
             their_receiver_index: pending.their_receiver_index,
             displaced_old_index,
+            aborted_pending_index,
         })
     }
 
@@ -2702,13 +2728,12 @@ mod tests {
             next(),
             (
                 SessionAction::None,
-                SessionAction::RekeyDeadlineExpired {
-                    retries_remaining: 0
-                },
+                SessionAction::SessionExpired,
                 SessionState::Expired,
             )
         );
         assert_eq!(*session.rekey_retries.read(), MAX_REKEY_RETRIES);
+        assert!(session.rekey_deadline.read().is_none());
     }
 
     /// The final rekey timeout moves the session to `Expired`, so it needs
@@ -3270,5 +3295,194 @@ mod tests {
             result,
             Err(ProofNetError::InvalidSessionConfig(_))
         ));
+    }
+
+    #[test]
+    fn respond_v2_rekey_advances_rekey_at_and_rejects_stale_index_accurately() {
+        use crate::protocol::wire::WIRE_VERSIONS_V1_V2;
+        struct StepClock {
+            base: Instant,
+            offset_secs: AtomicU64,
+            unix_us: AtomicU64,
+        }
+        impl SessionClock for StepClock {
+            fn monotonic_now(&self) -> Instant {
+                self.base + Duration::from_secs(self.offset_secs.load(Ordering::Acquire))
+            }
+            fn unix_micros(&self) -> u64 {
+                self.unix_us.fetch_add(1, Ordering::AcqRel)
+            }
+        }
+
+        let clock = Arc::new(StepClock {
+            base: Instant::now(),
+            offset_secs: AtomicU64::new(0),
+            unix_us: AtomicU64::new(1_700_000_000_000_000),
+        });
+        let (a_sk, a_pk) = alice();
+        let (b_sk, b_pk) = bob();
+        let (win_sk, win_pk, lose_sk, lose_pk) = if a_pk.as_bytes() < b_pk.as_bytes() {
+            (a_sk, a_pk, b_sk, b_pk)
+        } else {
+            (b_sk, b_pk, a_sk, a_pk)
+        };
+        let cfg = SessionConfig::default();
+
+        // Initial handshake: winner initiates, loser responds and confirms.
+        let (winner, init) = Session::new_v2_initiator_with_clock(
+            &win_sk,
+            win_pk,
+            lose_pk,
+            ReceiverIndex(100),
+            WIRE_VERSIONS_V1_V2,
+            None,
+            Counter(1),
+            &cfg,
+            clock.clone(),
+        )
+        .unwrap();
+        let (loser, resp) = Session::new_v2_responder_with_clock(
+            &lose_sk,
+            lose_pk,
+            win_pk,
+            ReceiverIndex(200),
+            &init,
+            &cfg,
+            clock.clone(),
+        )
+        .unwrap();
+        winner.complete_v2_initiator(&resp).unwrap();
+        assert!(loser.confirm_responder_from_initiator());
+
+        // Advance to 120s rekey interval: both trigger ForceRekey simultaneously.
+        clock.offset_secs.store(120, Ordering::Release);
+        assert_eq!(winner.check_deadlines(), SessionAction::ForceRekey);
+        assert_eq!(loser.check_deadlines(), SessionAction::ForceRekey);
+
+        let win_rk = winner
+            .initiate_v2_rekey(
+                ReceiverIndex(101),
+                ReceiverIndex(200),
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let lose_rk = loser
+            .initiate_v2_rekey(
+                ReceiverIndex(201),
+                ReceiverIndex(100),
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+
+        // Winner ignores loser's concurrent rekey 0x07.
+        assert!(matches!(
+            winner.respond_v2_rekey(&lose_rk, ReceiverIndex(102)),
+            Err(ProofNetError::RekeyGlareIgnored)
+        ));
+
+        // Loser yields to winner's rekey 0x07: `rekey_at` must advance by rekey_interval
+        // (from t=120s to t=240s) and immediate ticks must NOT re-emit ForceRekey.
+        assert_eq!(
+            *loser.rekey_at.read(),
+            Some(clock.base + Duration::from_secs(120))
+        );
+        let lose_res = loser.respond_v2_rekey(&win_rk, ReceiverIndex(202)).unwrap();
+        assert_eq!(lose_res.aborted_pending_index, Some(ReceiverIndex(201)));
+        assert_eq!(loser.state(), SessionState::Upgraded);
+        assert_eq!(
+            *loser.rekey_at.read(),
+            Some(clock.base + Duration::from_secs(240)),
+            "respond_v2_rekey at t=120s must directly advance rekey_at to t=240s"
+        );
+        assert_eq!(loser.check_deadlines(), SessionAction::None);
+
+        clock.offset_secs.store(125, Ordering::Release);
+        assert_eq!(loser.check_deadlines(), SessionAction::None);
+
+        // Winner completes 0x08 -> ReceiverIndex(100) is now retired (`old_receiver_index`).
+        winner.complete_v2_initiator(&lose_res.resp).unwrap();
+
+        // A MAC-valid rekey 0x07 targeting retired ReceiverIndex(100) must report
+        // `StaleRekeyReceiverIndex(100)`, NOT `InvalidReceiverIndex` ("reserved NONE sentinel").
+        let stale_err = winner
+            .respond_v2_rekey(&lose_rk, ReceiverIndex(103))
+            .err()
+            .expect("stale rekey index must fail");
+        assert!(
+            matches!(stale_err, ProofNetError::StaleRekeyReceiverIndex(100)),
+            "expected StaleRekeyReceiverIndex(100), got {stale_err:?}"
+        );
+        assert!(
+            !stale_err.to_string().contains("reserved NONE sentinel"),
+            "non-zero stale receiver index error must not claim reserved NONE sentinel: {stale_err}"
+        );
+
+        // Tampered MAC targeting retired ReceiverIndex(100) must fail with InvalidSetupMac
+        // (does not leak epoch state to unauthenticated senders).
+        let mut forged = lose_rk.clone();
+        forged.sender_mac[0] ^= 0xFF;
+        assert!(matches!(
+            winner.respond_v2_rekey(&forged, ReceiverIndex(103)),
+            Err(ProofNetError::InvalidSetupMac(_))
+        ));
+
+        // Reserved ReceiverIndex::NONE (0) still returns InvalidReceiverIndex(0).
+        let mut zero_idx = lose_rk;
+        zero_idx.receiver_index = ReceiverIndex::NONE;
+        let zero_err = winner
+            .respond_v2_rekey(&zero_idx, ReceiverIndex(103))
+            .err()
+            .expect("NONE sentinel must fail");
+        assert!(matches!(zero_err, ProofNetError::InvalidReceiverIndex(0)));
+        assert!(zero_err.to_string().contains("reserved NONE sentinel"));
+    }
+
+    #[test]
+    fn promote_next_unconfirmed_returns_aborted_pending_receiver_index() {
+        use crate::protocol::wire::WIRE_VERSIONS_V1_V2;
+        let (a_sk, a_pk) = alice();
+        let (b_sk, b_pk) = bob();
+        let cfg = SessionConfig::default();
+
+        let (init_sess, init) = Session::new_v2_initiator(
+            &a_sk,
+            a_pk,
+            b_pk,
+            ReceiverIndex(300),
+            WIRE_VERSIONS_V1_V2,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        let (resp_sess, resp) =
+            Session::new_v2_responder(&b_sk, b_pk, a_pk, ReceiverIndex(400), &init, &cfg).unwrap();
+        init_sess.complete_v2_initiator(&resp).unwrap();
+        assert!(resp_sess.confirm_responder_from_initiator());
+
+        let rk = init_sess
+            .initiate_v2_rekey(
+                ReceiverIndex(301),
+                ReceiverIndex(400),
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let rk_res = resp_sess.respond_v2_rekey(&rk, ReceiverIndex(401)).unwrap();
+        init_sess.complete_v2_initiator(&rk_res.resp).unwrap();
+
+        // Simulate a manual local rekey initiated while `next_unconfirmed` is pending.
+        let _ = resp_sess
+            .initiate_v2_rekey(
+                ReceiverIndex(402),
+                ReceiverIndex(300),
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let promoted = resp_sess.promote_next_unconfirmed().unwrap();
+        assert_eq!(promoted.aborted_pending_index, Some(ReceiverIndex(402)));
+        assert_eq!(promoted.their_receiver_index, ReceiverIndex(301));
     }
 }

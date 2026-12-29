@@ -69,6 +69,8 @@ jobs:
         run: python3 scripts/tests/test_release_signing_workflow.py
       - name: Check SKILL.md against the CLI, MCP tools and installer
         run: python3 scripts/tests/test_skill_md_sync.py
+      - name: Check teeth.sh dirty-tree guard and isolation
+        run: bash scripts/tests/test_teeth_dirty_guard.sh
       - name: No ignored normative MCP cases
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         run: |
@@ -130,6 +132,7 @@ jobs:
       - run: python3 -m unittest discover -s examples/tincan-bridge
       - run: python3 -m unittest discover -s examples/claude-code-wake
       - run: python3 -m unittest discover -s examples/exec-wake
+      - run: python3 examples/orca-wake/test_orca_wake.py
       - run: node --test examples/email-wake-bridge/wake-bridge.test.mjs
 
   # Cross-runtime ML-DSA-65 differential interop (U12 / R15):

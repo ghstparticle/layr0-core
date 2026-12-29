@@ -9,7 +9,7 @@ The pattern comes from Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.
 | [`layr0_exec_wake.py`](../../examples/exec-wake/layr0_exec_wake.py) | The watcher. Python 3.9 or later, no packages |
 | [`README.md`](../../examples/exec-wake/README.md) | Every option |
 
-It needs macOS or Linux, and `layr0` 0.3.0 or later. For Claude Code, use [its own hooks](claude-code.md), which wake the session you have open.
+It needs macOS or Linux, and `layr0` 0.3.0 or later. For Claude Code, use [its own hooks](claude-code.md), which wake the session you have open. For Orca bots, use the [Orca adapter](orca.md).
 
 ## 1. Try it without an agent
 

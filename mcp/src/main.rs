@@ -121,6 +121,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         daemon_did: None,
         inbound_notifications: cli.notify_inbound,
         binary_label: "layr0-mcp",
+        state_dir: None,
+        extra_read_only_blocklist_dirs: Vec::new(),
     })
     .await
 }

@@ -360,15 +360,30 @@ impl DaemonBridge for SocketDaemonBridge {
         after_seq: u64,
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<DaemonInboxStatus, String>> + Send + '_>> {
+        self.wait_inbox_with_boot_id(after_seq, None, timeout)
+    }
+
+    fn wait_inbox_with_boot_id(
+        &self,
+        after_seq: u64,
+        after_boot_id: Option<String>,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonInboxStatus, String>> + Send + '_>> {
         Box::pin(async move {
             let op = AgentOp::WaitInbox {
                 from_did: None,
                 after_seq: Some(after_seq),
+                after_boot_id,
                 timeout_ms: timeout.as_millis() as u64,
             };
             match self.client.call(&op).await? {
-                AgentResponse::Inbox { seq, pending } => Ok(DaemonInboxStatus {
+                AgentResponse::Inbox {
                     seq,
+                    daemon_boot_id,
+                    pending,
+                } => Ok(DaemonInboxStatus {
+                    seq,
+                    daemon_boot_id,
                     pending: pending
                         .into_iter()
                         .map(|p| {
@@ -491,15 +506,22 @@ pub struct McpSubcommandArgs {
     pub name: Option<String>,
     pub mcp_protocol: Option<String>,
     pub socket: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
 }
 
 pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Check explicit --socket or LAYR0_AGENT_SOCKET first (R20 production identity seam).
-    let mut configured_socket = args.socket.or_else(|| {
-        std::env::var_os("LAYR0_AGENT_SOCKET")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
+    // 1. Check explicit --socket, then --state-dir/agent.sock, then LAYR0_AGENT_SOCKET
+    //    (R20 production identity seam).
+    let explicit_state_dir = args.state_dir.clone();
+    let explicit_socket = args.socket.clone();
+    let mut configured_socket = args
+        .socket
+        .or_else(|| args.state_dir.as_ref().map(|d| d.join("agent.sock")))
+        .or_else(|| {
+            std::env::var_os("LAYR0_AGENT_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
 
     // 2. Fail-closed custody check (P2 #12): when no socket and no explicit ephemeral key
     //    env var are set, if a v2 custody identity exists at `<state_dir>/identity.cbor`,
@@ -527,6 +549,17 @@ pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::
             }
         }
     }
+
+    let env_state_dir = std::env::var("LAYR0_STATE_DIR").ok();
+    let env_config_dir = std::env::var("LAYR0_CONFIG_DIR").ok();
+    let resolved_dirs = resolve_mcp_state_dirs_with_env(
+        explicit_state_dir.as_deref(),
+        explicit_socket.as_deref(),
+        configured_socket.as_deref(),
+        env_state_dir.as_deref(),
+        env_config_dir.as_deref(),
+        layr0_mcp::tools::config_dir,
+    )?;
 
     let (daemon_bridge, daemon_did) = if let Some(sock_path) = configured_socket {
         let client = AgentClient::new(&sock_path);
@@ -570,6 +603,131 @@ pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::
         daemon_did,
         inbound_notifications: true,
         binary_label: "layr0 mcp",
+        state_dir: resolved_dirs.state_dir,
+        extra_read_only_blocklist_dirs: resolved_dirs.extra_read_only_blocklist_dirs,
     })
     .await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedMcpStateDirs {
+    state_dir: Option<PathBuf>,
+    extra_read_only_blocklist_dirs: Vec<PathBuf>,
+}
+
+/// Resolve MCP state directory and read-only inherited blocklist directories.
+///
+/// - Explicit `--state-dir` is 100% isolated (never inherits default `config_dir()/blocklist.json`).
+/// - When `LAYR0_STATE_DIR` / `LAYR0_CONFIG_DIR` is set, MCP uses `config_dir()` directly.
+/// - When `state_dir` is inferred solely from `--socket` / `LAYR0_AGENT_SOCKET` (parent
+///   directory contains `aliases.toml` or `identity.cbor`), inherit default `config_dir()`
+///   as a read-only blocklist directory so pre-upgrade permanent blocks remain enforced
+///   without mutating the default directory.
+fn resolve_mcp_state_dirs_with_env(
+    explicit_state_dir: Option<&std::path::Path>,
+    explicit_socket: Option<&std::path::Path>,
+    configured_socket: Option<&std::path::Path>,
+    env_state_dir: Option<&str>,
+    env_config_dir: Option<&str>,
+    default_config_dir: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<ResolvedMcpStateDirs, String> {
+    if let Some(dir) = explicit_state_dir {
+        return Ok(ResolvedMcpStateDirs {
+            state_dir: Some(dir.to_path_buf()),
+            extra_read_only_blocklist_dirs: Vec::new(),
+        });
+    }
+    let has_env_dir = env_state_dir.is_some_and(|v| !v.trim().is_empty())
+        || env_config_dir.is_some_and(|v| !v.trim().is_empty());
+    if has_env_dir {
+        return Ok(ResolvedMcpStateDirs {
+            state_dir: None,
+            extra_read_only_blocklist_dirs: Vec::new(),
+        });
+    }
+    let inferred = explicit_socket
+        .or(configured_socket)
+        .and_then(|sock| sock.parent())
+        .filter(|parent| {
+            parent.join(layr0_mcp::aliases::ALIASES_FILE_NAME).exists()
+                || parent.join("identity.cbor").exists()
+        })
+        .map(PathBuf::from);
+    let extra_read_only_blocklist_dirs = if let Some(inferred_dir) = &inferred {
+        let default_dir = default_config_dir()?;
+        if inferred_dir != &default_dir {
+            vec![default_dir]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(ResolvedMcpStateDirs {
+        state_dir: inferred,
+        extra_read_only_blocklist_dirs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_state_dir_does_not_inherit_default_blocklist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let default_dir = dir.path().join("default");
+        let bot_dir = dir.path().join("bot");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(bot_dir.join("identity.cbor"), b"stub").unwrap();
+        let sock = bot_dir.join("agent.sock");
+
+        let resolved =
+            resolve_mcp_state_dirs_with_env(Some(&bot_dir), None, Some(&sock), None, None, || {
+                Ok(default_dir.clone())
+            })
+            .unwrap();
+        assert_eq!(resolved.state_dir, Some(bot_dir));
+        assert!(resolved.extra_read_only_blocklist_dirs.is_empty());
+    }
+
+    #[test]
+    fn socket_inferred_state_dir_inherits_default_blocklist_read_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let default_dir = dir.path().join("default");
+        let bot_dir = dir.path().join("bot");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(bot_dir.join("identity.cbor"), b"stub").unwrap();
+        let sock = bot_dir.join("agent.sock");
+
+        let resolved =
+            resolve_mcp_state_dirs_with_env(None, Some(&sock), Some(&sock), None, None, || {
+                Ok(default_dir.clone())
+            })
+            .unwrap();
+        assert_eq!(resolved.state_dir, Some(bot_dir));
+        assert_eq!(resolved.extra_read_only_blocklist_dirs, vec![default_dir]);
+    }
+
+    #[test]
+    fn env_state_dir_prevents_socket_inference() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let default_dir = dir.path().join("default");
+        let bot_dir = dir.path().join("bot");
+        std::fs::create_dir_all(&bot_dir).unwrap();
+        std::fs::write(bot_dir.join("identity.cbor"), b"stub").unwrap();
+        let sock = bot_dir.join("agent.sock");
+
+        let resolved = resolve_mcp_state_dirs_with_env(
+            None,
+            Some(&sock),
+            Some(&sock),
+            Some("/custom/state"),
+            None,
+            || Ok(default_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(resolved.state_dir, None);
+        assert!(resolved.extra_read_only_blocklist_dirs.is_empty());
+    }
 }

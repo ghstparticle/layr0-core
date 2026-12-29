@@ -4773,3 +4773,2275 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
     alice_handle.shutdown().await;
     relay_server.shutdown().await.unwrap();
 }
+
+/// Regression test for the idle polling storm:
+/// - A daemon with a persisted relay peer (no active Wire v2 session) AND a continuous
+///   `AgentOp::WaitInbox` (`layr0 wait --peek`) attached MUST back off exponentially to
+///   `relay_idle_poll_interval` and issue ONE combined `GET /v2/messages` (no `type=`) per tick,
+///   with ZERO redundant `type=session_setup`, `type=message`, or `type=sealed_pq_v1` requests.
+/// - When a `sealed_pq_v1` envelope arrives, the combined background poll wakes `WaitInbox`
+///   without issuing a separate `type=sealed_pq_v1` peek and without ACKing the envelope.
+/// - While an unread `sealed_pq_v1` envelope remains on the relay, the daemon STILL backs off
+///   instead of spinning.
+#[tokio::test]
+async fn idle_agent_with_persisted_peer_and_wait_peek_uses_single_combined_get_and_backs_off() {
+    use axum::extract::{Query as AxumQuery, State as AxumState};
+    use axum::routing::get as axum_get;
+    use axum::{Json as AxumJson, Router as AxumRouter};
+
+    #[derive(Clone, Default)]
+    struct CountingMockRelay {
+        envelopes: Arc<parking_lot::Mutex<Vec<Value>>>,
+        /// Every `GET /v2/messages` query's optional `type` parameter.
+        poll_types: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+        /// Total envelopes returned across `GET /v2/messages` responses.
+        envelopes_served: Arc<AtomicUsize>,
+    }
+
+    async fn handle_messages(
+        AxumState(state): AxumState<CountingMockRelay>,
+        AxumQuery(params): AxumQuery<std::collections::HashMap<String, String>>,
+    ) -> AxumJson<Value> {
+        let msg_type = params.get("type").cloned();
+        let after_id: u64 = params
+            .get("after_id")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        state.poll_types.lock().push(msg_type.clone());
+        let msgs: Vec<Value> = state
+            .envelopes
+            .lock()
+            .iter()
+            .filter(|e| {
+                let id_ok = e.get("id").and_then(|v| v.as_u64()).unwrap_or(0) > after_id;
+                let type_ok = msg_type
+                    .as_deref()
+                    .is_none_or(|want| e.get("type").and_then(|v| v.as_str()) == Some(want));
+                id_ok && type_ok
+            })
+            .cloned()
+            .collect();
+        state
+            .envelopes_served
+            .fetch_add(msgs.len(), Ordering::SeqCst);
+        AxumJson(json!({
+            "messages": msgs,
+            "count": msgs.len(),
+            "has_more": false
+        }))
+    }
+
+    let mock_relay = CountingMockRelay::default();
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            axum_get(|| async { AxumJson(json!({ "status": "ok" })) }),
+        )
+        .route("/v2/messages", axum_get(handle_messages))
+        .with_state(mock_relay.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let peer_did = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    let peer_x25519_b64 = BASE64_STANDARD.encode([0x42u8; 32]);
+
+    // 1. Initialize daemon state and persist a relay peer in peers.cbor, then restart so the
+    //    peer is restored with addr=None and NO active Wire v2 session (the exact idle state
+    //    that previously pinned `has_pending_relay_peers()` at 500ms forever).
+    let dir = TempDir::new().unwrap();
+    {
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "idle-test".to_string()],
+                with_legacy_ed25519: false,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+        std::fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+
+        let mut seed_cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        seed_cfg.accept_weak_custody = true;
+        let seed_handle = AgentDaemon::start(seed_cfg)
+            .await
+            .unwrap()
+            .spawn_serving()
+            .await
+            .unwrap();
+        let seed_client = AgentClient::new(seed_handle.socket_path());
+        match seed_client
+            .call(&AgentOp::Connect {
+                peer_did: peer_did.to_string(),
+                peer_x25519_pub_b64: peer_x25519_b64,
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Connected { .. } => {}
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        seed_handle.shutdown().await;
+    }
+
+    // 2. Restart daemon connected to the counting mock relay with deterministic backoff timings.
+    let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+    cfg.accept_weak_custody = true;
+    cfg.allow_insecure_local_relay = true;
+    cfg.relay_url = Some(relay_url);
+    cfg.relay_poll_interval = Duration::from_millis(25);
+    cfg.relay_active_window = Duration::from_millis(50);
+    cfg.relay_idle_poll_interval = Duration::from_millis(400);
+    let handle = AgentDaemon::start(cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let client = AgentClient::new(handle.socket_path());
+
+    // Wait for initial backoff ramp (50ms + 100ms + 200ms + 400ms = 750ms) to settle at 400ms ceiling.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    mock_relay.poll_types.lock().clear();
+
+    // 3. Attach a continuous `WaitInbox` (simulating `layr0 wait --peek --timeout 300`) for 1.2s
+    //    while the inbox stays completely empty.
+    let wait_client = client.clone();
+    let wait_task = tokio::spawn(async move {
+        wait_client
+            .call(&AgentOp::WaitInbox {
+                from_did: None,
+                after_seq: Some(0),
+                after_boot_id: None,
+                timeout_ms: 1200,
+            })
+            .await
+            .unwrap()
+    });
+    let wait_resp = wait_task.await.unwrap();
+    match wait_resp {
+        AgentResponse::Inbox { pending, .. } => assert!(pending.is_empty()),
+        other => panic!("expected empty Inbox, got {other:?}"),
+    }
+
+    let idle_polls = std::mem::take(&mut *mock_relay.poll_types.lock());
+    assert!(
+        idle_polls.len() >= 2 && idle_polls.len() <= 5,
+        "expected 2..=5 steady-state idle polls over 1.2s at 400ms ceiling (no 25ms tight loop!), got {}: {:?}",
+        idle_polls.len(),
+        idle_polls
+    );
+    assert!(
+        idle_polls.iter().all(|t| t.is_none()),
+        "every steady-state idle poll with WaitInbox attached must be a single combined GET without type=, got {:?}",
+        idle_polls
+    );
+
+    // 4. Deposit a `sealed_pq_v1` envelope while a fresh `WaitInbox` is blocked and verify it
+    //    wakes promptly via the combined background poll WITHOUT a separate `type=sealed_pq_v1` GET.
+    mock_relay.poll_types.lock().clear();
+    let wait_client2 = client.clone();
+    let wait_task2 = tokio::spawn(async move {
+        wait_client2
+            .call(&AgentOp::WaitInbox {
+                from_did: None,
+                after_seq: Some(0),
+                after_boot_id: None,
+                timeout_ms: 3000,
+            })
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    mock_relay.envelopes.lock().push(json!({
+        "id": 101,
+        "from": peer_did,
+        "payload": "",
+        "type": "sealed_pq_v1"
+    }));
+    let wake_resp = wait_task2.await.unwrap();
+    let wake_seq = match wake_resp {
+        AgentResponse::Inbox { seq, pending, .. } => {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].from_did, peer_did);
+            assert_eq!(pending[0].count, 1);
+            seq
+        }
+        other => panic!("expected Inbox wake for sealed_pq_v1, got {other:?}"),
+    };
+    let wake_polls = std::mem::take(&mut *mock_relay.poll_types.lock());
+    assert!(
+        wake_polls.iter().all(|t| t.is_none()),
+        "WaitInbox must wake from the combined background poll without issuing separate type=sealed_pq_v1 GETs: {:?}",
+        wake_polls
+    );
+
+    // 5. While that unread `sealed_pq_v1` envelope remains on the relay, WaitInbox(after_seq=wake_seq)
+    //    must STILL back off cleanly AND must NOT re-download the unread sealed payload on every tick.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    mock_relay.poll_types.lock().clear();
+    mock_relay.envelopes_served.store(0, Ordering::SeqCst);
+    let _ = client
+        .call(&AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: Some(wake_seq),
+            after_boot_id: None,
+            timeout_ms: 1200,
+        })
+        .await
+        .unwrap();
+    let unread_idle_polls = std::mem::take(&mut *mock_relay.poll_types.lock());
+    assert!(
+        unread_idle_polls.len() >= 2 && unread_idle_polls.len() <= 10,
+        "already-seen unread sealed_pq_v1 envelope must not prevent idle backoff, got {}: {:?}",
+        unread_idle_polls.len(),
+        unread_idle_polls
+    );
+    assert_eq!(
+        mock_relay.envelopes_served.load(Ordering::SeqCst),
+        0,
+        "already-seen unread sealed_pq_v1 envelope must NOT be re-downloaded on subsequent idle ticks"
+    );
+
+    handle.shutdown().await;
+}
+
+/// Verifies that an agent settled into idle backoff wakes immediately on `Connect`/`Send`
+/// activity and converges a Wire v2 handshake + message delivery well under the idle ceiling.
+#[tokio::test]
+async fn idle_agent_activity_resets_backoff_for_fast_interactive_handshake_and_send() {
+    let (did_dir, did_dir_addr) = MockDidDirectory::start().await;
+    let relay_cfg = RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: ":memory:".to_string(),
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    };
+    let relay_server = RelayServer::start(relay_cfg).await.unwrap();
+    let relay_url = relay_server.base_url();
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let (alice_did, alice_x25519) = setup_daemon_identity(
+        alice_dir.path(),
+        &did_dir,
+        did_dir_addr,
+        "backoff-alice",
+        "",
+    );
+    let (bob_did, bob_x25519) =
+        setup_daemon_identity(bob_dir.path(), &did_dir, did_dir_addr, "backoff-bob", "");
+
+    let mut alice_cfg = AgentDaemonConfig::for_state_dir(alice_dir.path().to_path_buf());
+    alice_cfg.accept_weak_custody = true;
+    alice_cfg.allow_insecure_local_relay = true;
+    alice_cfg.relay_url = Some(relay_url.clone());
+    alice_cfg.relay_poll_interval = Duration::from_millis(50);
+    alice_cfg.relay_active_window = Duration::from_millis(100);
+    alice_cfg.relay_idle_poll_interval = Duration::from_secs(10);
+    let alice_handle = AgentDaemon::start(alice_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+
+    let mut bob_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+    bob_cfg.accept_weak_custody = true;
+    bob_cfg.allow_insecure_local_relay = true;
+    bob_cfg.relay_url = Some(relay_url.clone());
+    bob_cfg.relay_poll_interval = Duration::from_millis(50);
+    bob_cfg.relay_active_window = Duration::from_millis(500);
+    bob_cfg.relay_idle_poll_interval = Duration::from_secs(10);
+    let bob_handle = AgentDaemon::start(bob_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+
+    let alice_client = AgentClient::new(alice_handle.socket_path());
+    let bob_client = AgentClient::new(bob_handle.socket_path());
+
+    // Let Alice enter deep idle backoff before initiating.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let started = std::time::Instant::now();
+    let alice_connect_op = AgentOp::Connect {
+        peer_did: bob_did.clone(),
+        peer_x25519_pub_b64: bob_x25519,
+        peer_wire_versions: vec![2],
+        peer_addr: None,
+        peer_mlkem768_pub_b64: None,
+        peer_mldsa65_pub_b64: None,
+        peer_webvh_log: None,
+    };
+    let (a_conn, b_conn) = tokio::join!(alice_client.call(&alice_connect_op), async {
+        wait_for_session_setup(&relay_server, &alice_did, &bob_did).await;
+        bob_client
+            .call(&AgentOp::Connect {
+                peer_did: alice_did.clone(),
+                peer_x25519_pub_b64: alice_x25519,
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
+            })
+            .await
+    });
+    assert!(matches!(
+        a_conn.unwrap(),
+        AgentResponse::Connected {
+            session_ready: true,
+            ..
+        }
+    ));
+    assert!(matches!(b_conn.unwrap(), AgentResponse::Connected { .. }));
+
+    match alice_client
+        .call(&AgentOp::Send {
+            peer_did: bob_did.clone(),
+            payload: b"fast-after-idle".to_vec(),
+            sealed: Some(false),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent { sealed: false, .. } => {}
+        other => panic!("expected Sent(sealed=false), got {other:?}"),
+    }
+    let received = match bob_client
+        .call(&AgentOp::Recv {
+            max_messages: Some(5),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Received { messages } => messages,
+        other => panic!("expected Received, got {other:?}"),
+    };
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].payload, b"fast-after-idle");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "handshake + message after idle must converge well under the 10s idle ceiling, took {:?}",
+        started.elapsed()
+    );
+
+    bob_handle.shutdown().await;
+    alice_handle.shutdown().await;
+    relay_server.shutdown().await.unwrap();
+}
+
+/// P1-1 regression test: with 100% DEFAULT daemon settings (`relay_idle_poll_interval = 2s`),
+/// a PASSIVE idle responder (persisted peer in `peers.cbor`, NO active session, NEVER calls
+/// `Connect`) MUST answer a peer's `0x07` handshake inside the sender's 3s wait so the first
+/// forward-secret `Send { sealed: Some(false) }` succeeds without downgrading or failing.
+#[tokio::test]
+async fn idle_passive_responder_answers_forward_secret_wire_v2_on_first_send_with_defaults() {
+    let (did_dir, did_dir_addr) = MockDidDirectory::start().await;
+    let relay_cfg = RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: ":memory:".to_string(),
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    };
+    let relay_server = RelayServer::start(relay_cfg).await.unwrap();
+    let relay_url = relay_server.base_url();
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let (alice_did, alice_x25519) =
+        setup_daemon_identity(alice_dir.path(), &did_dir, did_dir_addr, "p1-alice", "");
+    let (bob_did, bob_x25519) =
+        setup_daemon_identity(bob_dir.path(), &did_dir, did_dir_addr, "p1-bob", "");
+
+    // Seed Bob's peers.cbor with Alice (no relay yet), then shut down so Bob restarts with
+    // Alice persisted and NO active Wire v2 session or recent relay activity.
+    {
+        let mut seed_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+        seed_cfg.accept_weak_custody = true;
+        let seed_handle = AgentDaemon::start(seed_cfg)
+            .await
+            .unwrap()
+            .spawn_serving()
+            .await
+            .unwrap();
+        let seed_client = AgentClient::new(seed_handle.socket_path());
+        match seed_client
+            .call(&AgentOp::Connect {
+                peer_did: alice_did.clone(),
+                peer_x25519_pub_b64: alice_x25519,
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Connected { .. } => {}
+            other => panic!("expected Connected while seeding Bob, got {other:?}"),
+        }
+        seed_handle.shutdown().await;
+    }
+
+    // Start Bob with 100% DEFAULT polling config and let Bob settle cleanly into idle ceiling (2s).
+    let mut bob_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+    bob_cfg.accept_weak_custody = true;
+    bob_cfg.allow_insecure_local_relay = true;
+    bob_cfg.relay_url = Some(relay_url.clone());
+    let bob_handle = AgentDaemon::start(bob_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let bob_client = AgentClient::new(bob_handle.socket_path());
+
+    // Start Alice with 100% DEFAULT polling config.
+    let mut alice_cfg = AgentDaemonConfig::for_state_dir(alice_dir.path().to_path_buf());
+    alice_cfg.accept_weak_custody = true;
+    alice_cfg.allow_insecure_local_relay = true;
+    alice_cfg.relay_url = Some(relay_url.clone());
+    let alice_handle = AgentDaemon::start(alice_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let alice_client = AgentClient::new(alice_handle.socket_path());
+
+    // Let Bob complete initial 1s -> 2s ramp and sit strictly at the 2s idle ceiling.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+
+    // Alice connects while Bob remains completely passive (never calls Connect).
+    match alice_client
+        .call(&AgentOp::Connect {
+            peer_did: bob_did.clone(),
+            peer_x25519_pub_b64: bob_x25519,
+            peer_wire_versions: vec![2],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Connected {
+            session_ready: true,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!(
+            "passive idle responder with default settings MUST complete Wire v2 handshake inside Connect's 3s wait, got {other:?}"
+        ),
+    }
+
+    // Alice sends strictly forward-secret Wire v2 (`sealed: Some(false)`): MUST succeed on first try!
+    match alice_client
+        .call(&AgentOp::Send {
+            peer_did: bob_did.clone(),
+            payload: b"forward-secret-first-try".to_vec(),
+            sealed: Some(false),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent {
+            sealed: false,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!(
+            "strict forward-secret Send to passive idle responder MUST succeed on first attempt, got {other:?}"
+        ),
+    }
+
+    let msgs = match bob_client
+        .call(&AgentOp::Recv {
+            max_messages: Some(5),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Received { messages } => messages,
+        other => panic!("expected Received, got {other:?}"),
+    };
+    assert_eq!(msgs.len(), 1);
+    assert!(!msgs[0].sealed);
+    assert_eq!(msgs[0].payload, b"forward-secret-first-try");
+
+    bob_handle.shutdown().await;
+    alice_handle.shutdown().await;
+    relay_server.shutdown().await.unwrap();
+}
+
+/// P2-1 regression test: when page 1 is full (`has_more == true`), `last_complete_combined_poll`
+/// MUST be cleared so `WaitInbox` keeps its 3s `SEALED_PEEK_TTL` and discovers new sealed mail
+/// behind page 1 promptly (~3s) instead of waiting `2 * relay_idle_poll_interval` (e.g. 60s).
+#[tokio::test]
+async fn wait_inbox_finds_new_sealed_mail_behind_full_first_page_without_stale_ttl() {
+    use axum::extract::{Query as AxumQuery, State as AxumState};
+    use axum::routing::get as axum_get;
+    use axum::{Json as AxumJson, Router as AxumRouter};
+
+    #[derive(Clone)]
+    struct PagedMockRelay {
+        page_size: usize,
+        envelopes: Arc<parking_lot::Mutex<Vec<Value>>>,
+    }
+
+    async fn handle_messages(
+        AxumState(state): AxumState<PagedMockRelay>,
+        AxumQuery(params): AxumQuery<std::collections::HashMap<String, String>>,
+    ) -> AxumJson<Value> {
+        let msg_type = params.get("type").cloned();
+        let after_id: u64 = params
+            .get("after_id")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let matching: Vec<Value> = state
+            .envelopes
+            .lock()
+            .iter()
+            .filter(|e| {
+                let id_ok = e.get("id").and_then(|v| v.as_u64()).unwrap_or(0) > after_id;
+                let type_ok = msg_type
+                    .as_deref()
+                    .is_none_or(|want| e.get("type").and_then(|v| v.as_str()) == Some(want));
+                id_ok && type_ok
+            })
+            .cloned()
+            .collect();
+        let has_more = matching.len() > state.page_size;
+        let page: Vec<Value> = matching.into_iter().take(state.page_size).collect();
+        AxumJson(json!({
+            "messages": page,
+            "count": page.len(),
+            "has_more": has_more
+        }))
+    }
+
+    let allowed_peer = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    let denied_peer = "did:key:z6MkCCCCCCCCCCCCCCCC";
+    let envelopes: Vec<Value> = (1..=6u64)
+        .map(|id| {
+            json!({
+                "id": id,
+                "from": denied_peer,
+                "payload": "",
+                "type": "sealed_pq_v1"
+            })
+        })
+        .collect();
+    let relay = PagedMockRelay {
+        page_size: 4,
+        envelopes: Arc::new(parking_lot::Mutex::new(envelopes)),
+    };
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            axum_get(|| async { AxumJson(json!({ "status": "ok" })) }),
+        )
+        .route("/v2/messages", axum_get(handle_messages))
+        .with_state(relay.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    CustodyIdentity::create_and_persist(
+        &lock,
+        &InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "p2-1-test".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        },
+    )
+    .unwrap();
+    drop(lock);
+    std::fs::write(
+        dir.path().join("policy.toml"),
+        format!("allowed_peers = [\"{allowed_peer}\"]\n"),
+    )
+    .unwrap();
+
+    // Large 30s idle ceiling (would yield 60s stale TTL if `has_more` did not clear combined freshness).
+    let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+    cfg.accept_weak_custody = true;
+    cfg.allow_insecure_local_relay = true;
+    cfg.relay_url = Some(relay_url);
+    cfg.relay_poll_interval = Duration::from_millis(200);
+    cfg.relay_idle_poll_interval = Duration::from_secs(30);
+    let handle = AgentDaemon::start(cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let client = AgentClient::new(handle.socket_path());
+
+    // Initial zero-timeout peek lists pages 1..2 (all denied) and reaches end of listing.
+    match client
+        .call(&AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: Some(0),
+            after_boot_id: None,
+            timeout_ms: 0,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Inbox { pending, .. } => assert!(pending.is_empty()),
+        other => panic!("expected empty Inbox, got {other:?}"),
+    }
+
+    // Hold WaitInbox open, deposit allowed mail behind page 1 (id=7), and verify prompt wake (~3s).
+    let wait_client = client.clone();
+    let started = std::time::Instant::now();
+    let wait_task = tokio::spawn(async move {
+        wait_client
+            .call(&AgentOp::WaitInbox {
+                from_did: None,
+                after_seq: Some(0),
+                after_boot_id: None,
+                timeout_ms: 8000,
+            })
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    relay.envelopes.lock().push(json!({
+        "id": 7,
+        "from": allowed_peer,
+        "payload": "",
+        "type": "sealed_pq_v1"
+    }));
+    match wait_task.await.unwrap() {
+        AgentResponse::Inbox { pending, .. } => {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].from_did, allowed_peer);
+            assert_eq!(pending[0].count, 1);
+        }
+        other => panic!("expected Inbox wake for mail behind page 1, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "new sealed mail behind full page 1 must wake WaitInbox in ~3s, not 60s; took {:?}",
+        started.elapsed()
+    );
+
+    handle.shutdown().await;
+}
+
+/// P2-2 regression test: with 0 registered peers and a large idle ceiling (30s), repeated
+/// zero-timeout `WaitInbox` peeks MUST still discover new sealed mail within ~3s (`SEALED_PEEK_TTL`)
+/// rather than returning stale cached empty answers for 60s.
+#[tokio::test]
+async fn wait_inbox_short_zero_timeout_peeks_with_no_peers_find_new_sealed_mail_promptly() {
+    use axum::extract::{Query as AxumQuery, State as AxumState};
+    use axum::routing::get as axum_get;
+    use axum::{Json as AxumJson, Router as AxumRouter};
+
+    #[derive(Clone, Default)]
+    struct SimpleRelay {
+        envelopes: Arc<parking_lot::Mutex<Vec<Value>>>,
+    }
+
+    async fn handle_messages(
+        AxumState(state): AxumState<SimpleRelay>,
+        AxumQuery(params): AxumQuery<std::collections::HashMap<String, String>>,
+    ) -> AxumJson<Value> {
+        let after_id: u64 = params
+            .get("after_id")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let msg_type = params.get("type").cloned();
+        let msgs: Vec<Value> = state
+            .envelopes
+            .lock()
+            .iter()
+            .filter(|e| {
+                e.get("id").and_then(|v| v.as_u64()).unwrap_or(0) > after_id
+                    && msg_type
+                        .as_deref()
+                        .is_none_or(|want| e.get("type").and_then(|v| v.as_str()) == Some(want))
+            })
+            .cloned()
+            .collect();
+        AxumJson(json!({
+            "messages": msgs,
+            "count": msgs.len(),
+            "has_more": false
+        }))
+    }
+
+    let allowed_peer = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    let relay = SimpleRelay::default();
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            axum_get(|| async { AxumJson(json!({ "status": "ok" })) }),
+        )
+        .route("/v2/messages", axum_get(handle_messages))
+        .with_state(relay.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    CustodyIdentity::create_and_persist(
+        &lock,
+        &InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "p2-2-test".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        },
+    )
+    .unwrap();
+    drop(lock);
+    std::fs::write(
+        dir.path().join("policy.toml"),
+        format!("allowed_peers = [\"{allowed_peer}\"]\n"),
+    )
+    .unwrap();
+
+    // 0 registered peers + large 30s idle ceiling.
+    let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+    cfg.accept_weak_custody = true;
+    cfg.allow_insecure_local_relay = true;
+    cfg.relay_url = Some(relay_url);
+    cfg.relay_idle_poll_interval = Duration::from_secs(30);
+    let handle = AgentDaemon::start(cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let client = AgentClient::new(handle.socket_path());
+
+    // First zero-timeout peek sees empty inbox.
+    match client
+        .call(&AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: Some(0),
+            after_boot_id: None,
+            timeout_ms: 0,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Inbox { pending, .. } => assert!(pending.is_empty()),
+        other => panic!("expected empty Inbox, got {other:?}"),
+    }
+
+    // Deposit sealed mail from allowed sender and poll with zero-timeout peeks every 500ms.
+    relay.envelopes.lock().push(json!({
+        "id": 1,
+        "from": allowed_peer,
+        "payload": "",
+        "type": "sealed_pq_v1"
+    }));
+    let started = std::time::Instant::now();
+    let mut found = false;
+    while started.elapsed() < Duration::from_secs(6) {
+        match client
+            .call(&AgentOp::WaitInbox {
+                from_did: None,
+                after_seq: Some(0),
+                after_boot_id: None,
+                timeout_ms: 0,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Inbox { pending, .. } if !pending.is_empty() => {
+                assert_eq!(pending[0].from_did, allowed_peer);
+                assert_eq!(pending[0].count, 1);
+                found = true;
+                break;
+            }
+            AgentResponse::Inbox { .. } => {}
+            other => panic!("expected Inbox, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        found,
+        "0-peer zero-timeout peeks must discover new sealed mail within ~3s (not 60s)"
+    );
+
+    handle.shutdown().await;
+}
+
+/// P2-3 regression test: unknown relay `msg_type` envelopes (e.g. a future `sealed_pq_v2`)
+/// MUST be left un-ACKed and NOT recorded as poison during background polls.
+#[tokio::test]
+async fn background_poll_leaves_unknown_relay_msg_type_unacked_and_unpoisoned() {
+    use axum::extract::State as AxumState;
+    use axum::routing::{get as axum_get, post as axum_post};
+    use axum::{Json as AxumJson, Router as AxumRouter};
+
+    #[derive(Clone, Default)]
+    struct UnknownTypeRelay {
+        poll_count: Arc<AtomicUsize>,
+        ack_count: Arc<AtomicUsize>,
+    }
+
+    async fn handle_messages(AxumState(state): AxumState<UnknownTypeRelay>) -> AxumJson<Value> {
+        state.poll_count.fetch_add(1, Ordering::SeqCst);
+        AxumJson(json!({
+            "messages": [{
+                "id": 42,
+                "from": "did:key:z6MkAAAAAAAAAAAAAAAA",
+                "payload": "Zm9yd2FyZC1jb21wYXQtcGF5bG9hZA==",
+                "type": "sealed_pq_v2"
+            }],
+            "count": 1,
+            "has_more": false
+        }))
+    }
+
+    async fn handle_ack(AxumState(state): AxumState<UnknownTypeRelay>) -> AxumJson<Value> {
+        state.ack_count.fetch_add(1, Ordering::SeqCst);
+        AxumJson(json!({ "ok": true, "acked": 1 }))
+    }
+
+    let relay = UnknownTypeRelay::default();
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            axum_get(|| async { AxumJson(json!({ "status": "ok" })) }),
+        )
+        .route("/v2/messages", axum_get(handle_messages))
+        .route("/v2/messages/ack-batch", axum_post(handle_ack))
+        .route("/v2/messages/{id}/ack", axum_post(handle_ack))
+        .with_state(relay.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let peer_did = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    CustodyIdentity::create_and_persist(
+        &lock,
+        &InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "p2-3-test".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        },
+    )
+    .unwrap();
+    drop(lock);
+    std::fs::write(
+        dir.path().join("policy.toml"),
+        format!("allowed_peers = [\"{peer_did}\"]\n"),
+    )
+    .unwrap();
+
+    let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+    cfg.accept_weak_custody = true;
+    cfg.allow_insecure_local_relay = true;
+    cfg.relay_url = Some(relay_url);
+    cfg.relay_poll_interval = Duration::from_millis(50);
+    cfg.relay_idle_poll_interval = Duration::from_millis(150);
+    let handle = AgentDaemon::start(cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let client = AgentClient::new(handle.socket_path());
+
+    // Register a peer so background polling runs.
+    let _ = client
+        .call(&AgentOp::Connect {
+            peer_did: peer_did.to_string(),
+            peer_x25519_pub_b64: BASE64_STANDARD.encode([0x55u8; 32]),
+            peer_wire_versions: vec![2],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        relay.poll_count.load(Ordering::SeqCst) >= 2,
+        "background poller must have polled the inbox"
+    );
+    assert_eq!(
+        relay.ack_count.load(Ordering::SeqCst),
+        0,
+        "unknown relay msg_type must NEVER be ACKed/deleted"
+    );
+    let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+    assert!(
+        !audit.contains("relay_poison_dropped"),
+        "unknown relay msg_type must NOT be marked poison: {audit}"
+    );
+
+    handle.shutdown().await;
+}
+
+/// P2-4 regression test: 50 unread `sealed_pq_v1` envelopes MUST be served ONCE (not 50*N times
+/// across every background poll tick), while newer sealed arrivals (#51) are still discovered via
+/// `after_id` cursor without re-downloading #1..#50.
+#[tokio::test]
+async fn unread_sealed_envelopes_are_not_redownloaded_on_every_background_poll() {
+    use axum::extract::{Query as AxumQuery, State as AxumState};
+    use axum::routing::get as axum_get;
+    use axum::{Json as AxumJson, Router as AxumRouter};
+
+    #[derive(Clone, Default)]
+    struct BandwidthTrackingRelay {
+        envelopes: Arc<parking_lot::Mutex<Vec<Value>>>,
+        envelopes_served: Arc<AtomicUsize>,
+        poll_count: Arc<AtomicUsize>,
+    }
+
+    async fn handle_messages(
+        AxumState(state): AxumState<BandwidthTrackingRelay>,
+        AxumQuery(params): AxumQuery<std::collections::HashMap<String, String>>,
+    ) -> AxumJson<Value> {
+        state.poll_count.fetch_add(1, Ordering::SeqCst);
+        let msg_type = params.get("type").cloned();
+        let after_id: u64 = params
+            .get("after_id")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let msgs: Vec<Value> = state
+            .envelopes
+            .lock()
+            .iter()
+            .filter(|e| {
+                e.get("id").and_then(|v| v.as_u64()).unwrap_or(0) > after_id
+                    && msg_type
+                        .as_deref()
+                        .is_none_or(|want| e.get("type").and_then(|v| v.as_str()) == Some(want))
+            })
+            .cloned()
+            .collect();
+        state
+            .envelopes_served
+            .fetch_add(msgs.len(), Ordering::SeqCst);
+        AxumJson(json!({
+            "messages": msgs,
+            "count": msgs.len(),
+            "has_more": false
+        }))
+    }
+
+    let peer_did = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    let initial_envelopes: Vec<Value> = (1..=50u64)
+        .map(|id| {
+            json!({
+                "id": id,
+                "from": peer_did,
+                "payload": "c2VhbGVkLWJvZHk=",
+                "type": "sealed_pq_v1"
+            })
+        })
+        .collect();
+    let relay = BandwidthTrackingRelay {
+        envelopes: Arc::new(parking_lot::Mutex::new(initial_envelopes)),
+        envelopes_served: Arc::new(AtomicUsize::new(0)),
+        poll_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            axum_get(|| async { AxumJson(json!({ "status": "ok" })) }),
+        )
+        .route("/v2/messages", axum_get(handle_messages))
+        .with_state(relay.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    CustodyIdentity::create_and_persist(
+        &lock,
+        &InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "p2-4-test".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        },
+    )
+    .unwrap();
+    drop(lock);
+    std::fs::write(
+        dir.path().join("policy.toml"),
+        format!("allowed_peers = [\"{peer_did}\"]\n"),
+    )
+    .unwrap();
+
+    // Persist a peer so background polling runs immediately after restart.
+    {
+        let mut seed_cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        seed_cfg.accept_weak_custody = true;
+        let seed_handle = AgentDaemon::start(seed_cfg)
+            .await
+            .unwrap()
+            .spawn_serving()
+            .await
+            .unwrap();
+        let seed_client = AgentClient::new(seed_handle.socket_path());
+        let _ = seed_client
+            .call(&AgentOp::Connect {
+                peer_did: peer_did.to_string(),
+                peer_x25519_pub_b64: BASE64_STANDARD.encode([0x77u8; 32]),
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
+            })
+            .await
+            .unwrap();
+        seed_handle.shutdown().await;
+    }
+
+    let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+    cfg.accept_weak_custody = true;
+    cfg.allow_insecure_local_relay = true;
+    cfg.relay_url = Some(relay_url);
+    cfg.relay_poll_interval = Duration::from_millis(50);
+    cfg.relay_active_window = Duration::from_millis(100);
+    cfg.relay_idle_poll_interval = Duration::from_millis(200);
+    let handle = AgentDaemon::start(cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let client = AgentClient::new(handle.socket_path());
+
+    // Wait through many background poll cycles (~1.2s -> ~10+ GETs).
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        relay.poll_count.load(Ordering::SeqCst) >= 6,
+        "expected multiple background polls to have run, got {}",
+        relay.poll_count.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        relay.envelopes_served.load(Ordering::SeqCst),
+        50,
+        "50 unread sealed envelopes must be downloaded ONCE, not re-downloaded on every poll tick"
+    );
+
+    // WaitInbox sees all 50 immediately without re-downloading them, and discovers #51 via cursor.
+    let seq50 = match client
+        .call(&AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: Some(0),
+            after_boot_id: None,
+            timeout_ms: 0,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Inbox { seq, pending, .. } => {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].count, 50);
+            seq
+        }
+        other => panic!("expected 50 pending sealed envelopes, got {other:?}"),
+    };
+    assert_eq!(relay.envelopes_served.load(Ordering::SeqCst), 50);
+
+    relay.envelopes.lock().push(json!({
+        "id": 51,
+        "from": peer_did,
+        "payload": "bmV3LXNlYWxlZA==",
+        "type": "sealed_pq_v1"
+    }));
+    match client
+        .call(&AgentOp::WaitInbox {
+            from_did: None,
+            after_seq: Some(seq50),
+            after_boot_id: None,
+            timeout_ms: 5000,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Inbox { pending, .. } => {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].count, 51);
+        }
+        other => panic!("expected 51 pending sealed envelopes, got {other:?}"),
+    }
+    assert_eq!(
+        relay.envelopes_served.load(Ordering::SeqCst),
+        51,
+        "discovering envelope #51 via after_id=50 must serve ONLY 1 additional envelope"
+    );
+
+    handle.shutdown().await;
+}
+
+/// P3-1 regression test: repeated HTTP 429 on `GET /v2/messages` MUST propagate into
+/// `RelayPollBackoff::on_poll_error(true)` so the background poller backs off instead of
+/// staying at its active/fast interval.
+#[tokio::test]
+async fn background_poll_backs_off_on_repeated_http_429() {
+    use axum::extract::State as AxumState;
+    use axum::http::StatusCode as AxumStatusCode;
+    use axum::routing::get as axum_get;
+    use axum::{Json as AxumJson, Router as AxumRouter};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = AxumRouter::new()
+        .route(
+            "/health",
+            axum_get(|| async { AxumJson(json!({ "status": "ok" })) }),
+        )
+        .route(
+            "/v2/messages",
+            axum_get(
+                |AxumState(counter): AxumState<Arc<AtomicUsize>>| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        AxumStatusCode::TOO_MANY_REQUESTS,
+                        AxumJson(json!({ "error": "rate_limited" })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&hits));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let peer_did = "did:key:z6MkAAAAAAAAAAAAAAAA";
+    let dir = TempDir::new().unwrap();
+    std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    CustodyIdentity::create_and_persist(
+        &lock,
+        &InitIdentityOptions {
+            host: "example.test".to_string(),
+            path_segments: vec!["agents".to_string(), "p3-1-test".to_string()],
+            with_legacy_ed25519: false,
+            accept_weak_custody: true,
+            force: true,
+            allowed_client_uids: Vec::new(),
+        },
+    )
+    .unwrap();
+    drop(lock);
+    std::fs::write(
+        dir.path().join("policy.toml"),
+        format!("allowed_peers = [\"{peer_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"),
+    )
+    .unwrap();
+
+    // Seed a peer and connect relay so active window (30s) is live when 429s start!
+    let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+    cfg.accept_weak_custody = true;
+    cfg.allow_insecure_local_relay = true;
+    cfg.relay_poll_interval = Duration::from_millis(50);
+    cfg.relay_active_window = Duration::from_secs(30);
+    cfg.relay_idle_poll_interval = Duration::from_secs(2);
+    let handle = AgentDaemon::start(cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let client = AgentClient::new(handle.socket_path());
+
+    match client
+        .call(&AgentOp::Connect {
+            peer_did: peer_did.to_string(),
+            peer_x25519_pub_b64: BASE64_STANDARD.encode([0x88u8; 32]),
+            peer_wire_versions: vec![2],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Connected { .. } => {}
+        other => panic!("expected Connected, got {other:?}"),
+    }
+
+    // Connect relay (activates 30s window + wakes poller).
+    match client
+        .call(&AgentOp::ConnectRelay { relay_url })
+        .await
+        .unwrap()
+    {
+        AgentResponse::RelayConnected { .. } => {}
+        other => panic!("expected RelayConnected, got {other:?}"),
+    }
+
+    // Over 2.5s inside the 30s active window:
+    // - Without 429 backoff (100ms active interval * 2 attempts/tick), we'd see ~34-50 hits.
+    // - With gentle 429 ramp (100ms -> 200ms -> 400ms -> 800ms -> 1600ms, 2 attempts/tick), <= 12 hits!
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let total_hits = hits.load(Ordering::SeqCst);
+    assert!(
+        (2..=12).contains(&total_hits),
+        "429 backoff must reduce poll hits during active window to <= 12 over 2.5s, got {total_hits}"
+    );
+
+    handle.shutdown().await;
+}
+
+/// P2-A regression test: after >10 consecutive empty idle polls, a SINGLE transient HTTP 503
+/// (or a single repeated HTTP 429 without Retry-After) MUST back off at the initial error step
+/// (<= 1s, NOT jumping to the 30s cap via `consecutive_idle_polls`), and a strict forward-secret
+/// `Send { sealed: Some(false) }` 1s after the single 503 MUST still establish Wire v2!
+#[tokio::test]
+async fn idle_single_503_and_429_recover_gently_and_preserve_forward_secret_wire_v2() {
+    use axum::body::Body as AxumBody;
+    use axum::extract::State as AxumState;
+    use axum::http::{
+        Request as AxumRequest, Response as AxumResponse, StatusCode as AxumStatusCode,
+    };
+    use axum::routing::any as axum_any;
+    use axum::Router as AxumRouter;
+
+    #[derive(Clone)]
+    struct FaultProxyState {
+        upstream: String,
+        http: reqwest::Client,
+        bob_did: String,
+        bob_get_polls: Arc<AtomicUsize>,
+        inject_503_remaining: Arc<AtomicUsize>,
+        inject_429_remaining: Arc<AtomicUsize>,
+        last_fault_at: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+        recovery_gap: Arc<parking_lot::Mutex<Option<Duration>>>,
+    }
+
+    async fn proxy_handler(
+        AxumState(st): AxumState<FaultProxyState>,
+        req: AxumRequest<AxumBody>,
+    ) -> AxumResponse<AxumBody> {
+        let method = req.method().clone();
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let is_bob_get_messages = method == axum::http::Method::GET
+            && path_and_query.starts_with("/v2/messages")
+            && req.headers().get("layr0-did").and_then(|v| v.to_str().ok())
+                == Some(st.bob_did.as_str());
+
+        if is_bob_get_messages {
+            if st
+                .inject_503_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                *st.last_fault_at.lock() = Some(std::time::Instant::now());
+                *st.recovery_gap.lock() = None;
+                return AxumResponse::builder()
+                    .status(AxumStatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/json")
+                    .body(AxumBody::from(r#"{"error":"transient_503"}"#))
+                    .unwrap();
+            }
+            if st
+                .inject_429_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                *st.last_fault_at.lock() = Some(std::time::Instant::now());
+                *st.recovery_gap.lock() = None;
+                return AxumResponse::builder()
+                    .status(AxumStatusCode::TOO_MANY_REQUESTS)
+                    .header("content-type", "application/json")
+                    .body(AxumBody::from(r#"{"error":"transient_429"}"#))
+                    .unwrap();
+            }
+            st.bob_get_polls.fetch_add(1, Ordering::SeqCst);
+            let mut fault_guard = st.last_fault_at.lock();
+            if let Some(t) = fault_guard.take() {
+                *st.recovery_gap.lock() = Some(t.elapsed());
+            }
+        }
+
+        let target = format!("{}{}", st.upstream, path_and_query);
+        let mut builder = st.http.request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+            target,
+        );
+        for (name, val) in req.headers() {
+            if name.as_str().eq_ignore_ascii_case("host") {
+                continue;
+            }
+            builder = builder.header(name.as_str(), val.as_bytes());
+        }
+        let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        if !body_bytes.is_empty() {
+            builder = builder.body(body_bytes);
+        }
+        let resp = builder.send().await.unwrap();
+        let status = AxumStatusCode::from_u16(resp.status().as_u16()).unwrap();
+        let mut out = AxumResponse::builder().status(status);
+        for (name, val) in resp.headers() {
+            out = out.header(name.as_str(), val.as_bytes());
+        }
+        let resp_bytes = resp.bytes().await.unwrap();
+        out.body(AxumBody::from(resp_bytes)).unwrap()
+    }
+
+    let (did_dir, did_dir_addr) = MockDidDirectory::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+
+    let relay_server = RelayServer::start(RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: ":memory:".to_string(),
+        public_url: Some(proxy_url.clone()),
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let (alice_did, alice_x25519) =
+        setup_daemon_identity(alice_dir.path(), &did_dir, did_dir_addr, "p2a-alice", "");
+    let (bob_did, bob_x25519) =
+        setup_daemon_identity(bob_dir.path(), &did_dir, did_dir_addr, "p2a-bob", "");
+
+    // Seed Bob's peers.cbor with Alice so Bob starts idle with a persisted peer.
+    {
+        let mut seed_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+        seed_cfg.accept_weak_custody = true;
+        let seed_handle = AgentDaemon::start(seed_cfg)
+            .await
+            .unwrap()
+            .spawn_serving()
+            .await
+            .unwrap();
+        let seed_client = AgentClient::new(seed_handle.socket_path());
+        match seed_client
+            .call(&AgentOp::Connect {
+                peer_did: alice_did.clone(),
+                peer_x25519_pub_b64: alice_x25519,
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Connected { .. } => {}
+            other => panic!("expected Connected while seeding Bob, got {other:?}"),
+        }
+        seed_handle.shutdown().await;
+    }
+
+    let proxy_state = FaultProxyState {
+        upstream: relay_server.base_url(),
+        http: reqwest::Client::new(),
+        bob_did: bob_did.clone(),
+        bob_get_polls: Arc::new(AtomicUsize::new(0)),
+        inject_503_remaining: Arc::new(AtomicUsize::new(0)),
+        inject_429_remaining: Arc::new(AtomicUsize::new(0)),
+        last_fault_at: Arc::new(parking_lot::Mutex::new(None)),
+        recovery_gap: Arc::new(parking_lot::Mutex::new(None)),
+    };
+    let proxy_app = AxumRouter::new()
+        .fallback(axum_any(proxy_handler))
+        .with_state(proxy_state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    // Bob uses 100ms fast / 200ms idle so 12 empty idle polls complete quickly (~2.5s), while a
+    // leaked `consecutive_idle_polls` error shift would still jump to the 30s error cap.
+    let mut bob_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+    bob_cfg.accept_weak_custody = true;
+    bob_cfg.allow_insecure_local_relay = true;
+    bob_cfg.relay_url = Some(proxy_url.clone());
+    bob_cfg.relay_poll_interval = Duration::from_millis(100);
+    bob_cfg.relay_active_window = Duration::from_millis(50);
+    bob_cfg.relay_idle_poll_interval = Duration::from_millis(200);
+    let bob_handle = AgentDaemon::start(bob_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let bob_client = AgentClient::new(bob_handle.socket_path());
+
+    // 1. Wait until Bob has completed >10 consecutive empty idle polls.
+    let idle_deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while proxy_state.bob_get_polls.load(Ordering::SeqCst) <= 10 {
+        assert!(
+            std::time::Instant::now() < idle_deadline,
+            "Bob did not complete >10 idle polls in time (got {})",
+            proxy_state.bob_get_polls.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Inject a single repeated 429 (2 responses = initial + retry inside poll_page_with_429_retry)
+    //    and verify Bob recovers in <= 1s (NOT 30s!).
+    proxy_state.inject_429_remaining.store(2, Ordering::SeqCst);
+    let wait_429 = std::time::Instant::now() + Duration::from_secs(2);
+    let gap_429 = loop {
+        if let Some(gap) = *proxy_state.recovery_gap.lock() {
+            break gap;
+        }
+        assert!(
+            std::time::Instant::now() < wait_429,
+            "Bob failed to recover within 2s after a single repeated 429 (likely jumped to 30s cap!)"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        gap_429 <= Duration::from_secs(1),
+        "single repeated 429 after >10 idle polls must back off <= 1s (not 30s), got {gap_429:?}"
+    );
+
+    // 3. Complete >10 more idle polls, inject a SINGLE transient 503, verify gentle recovery <= 1s,
+    //    then have Alice Connect + strict Send (`sealed: Some(false)`) 1s after the 503!
+    let target_polls = proxy_state.bob_get_polls.load(Ordering::SeqCst) + 11;
+    let idle_deadline2 = std::time::Instant::now() + Duration::from_secs(6);
+    while proxy_state.bob_get_polls.load(Ordering::SeqCst) < target_polls {
+        assert!(std::time::Instant::now() < idle_deadline2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    proxy_state.inject_503_remaining.store(1, Ordering::SeqCst);
+    let wait_503 = std::time::Instant::now() + Duration::from_secs(2);
+    let gap_503 = loop {
+        if let Some(gap) = *proxy_state.recovery_gap.lock() {
+            break gap;
+        }
+        assert!(
+            std::time::Instant::now() < wait_503,
+            "Bob failed to recover within 2s after a single 503 (likely jumped to 30s cap!)"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        gap_503 <= Duration::from_secs(1),
+        "single 503 after >10 idle polls must back off <= 1s (not 30s), got {gap_503:?}"
+    );
+
+    // Wait ~1s after the 503, then start Alice and verify strict forward-secret Wire v2 succeeds!
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut alice_cfg = AgentDaemonConfig::for_state_dir(alice_dir.path().to_path_buf());
+    alice_cfg.accept_weak_custody = true;
+    alice_cfg.allow_insecure_local_relay = true;
+    alice_cfg.relay_url = Some(proxy_url.clone());
+    let alice_handle = AgentDaemon::start(alice_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let alice_client = AgentClient::new(alice_handle.socket_path());
+
+    match alice_client
+        .call(&AgentOp::Connect {
+            peer_did: bob_did.clone(),
+            peer_x25519_pub_b64: bob_x25519,
+            peer_wire_versions: vec![2],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Connected {
+            session_ready: true,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("Connect 1s after single 503 must succeed Wire v2, got {other:?}"),
+    }
+    match alice_client
+        .call(&AgentOp::Send {
+            peer_did: bob_did.clone(),
+            payload: b"fs-survives-single-503".to_vec(),
+            sealed: Some(false),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent {
+            sealed: false,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("strict Send 1s after single 503 must stay forward-secret, got {other:?}"),
+    }
+    let msgs = match bob_client
+        .call(&AgentOp::Recv {
+            max_messages: Some(5),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Received { messages } => messages,
+        other => panic!("expected Received, got {other:?}"),
+    };
+    assert_eq!(msgs.len(), 1);
+    assert!(!msgs[0].sealed);
+    assert_eq!(msgs[0].payload, b"fs-survives-single-503");
+
+    alice_handle.shutdown().await;
+    bob_handle.shutdown().await;
+    relay_server.shutdown().await.unwrap();
+}
+
+/// P2-B regression test: an unread unknown `msg_type` envelope (e.g. a future `sealed_pq_v2`)
+/// MUST NOT be re-downloaded on every background poll tick, MUST remain un-ACKed and unpoisoned,
+/// and MUST NOT hinder normal Wire v2 delivery or `sealed_pq_v1` `WaitInbox` discovery.
+#[tokio::test]
+async fn unknown_msg_type_is_not_redownloaded_while_wire_v2_and_sealed_still_deliver() {
+    use axum::body::Body as AxumBody;
+    use axum::extract::State as AxumState;
+    use axum::http::{
+        Request as AxumRequest, Response as AxumResponse, StatusCode as AxumStatusCode,
+    };
+    use axum::routing::any as axum_any;
+    use axum::Router as AxumRouter;
+
+    #[derive(Clone)]
+    struct UnknownInspectProxy {
+        upstream: String,
+        http: reqwest::Client,
+        bob_did: String,
+        bob_get_polls: Arc<AtomicUsize>,
+        unknown_served: Arc<AtomicUsize>,
+    }
+
+    async fn proxy_handler(
+        AxumState(st): AxumState<UnknownInspectProxy>,
+        req: AxumRequest<AxumBody>,
+    ) -> AxumResponse<AxumBody> {
+        let method = req.method().clone();
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let is_bob_get_messages = method == axum::http::Method::GET
+            && path_and_query.starts_with("/v2/messages")
+            && req.headers().get("layr0-did").and_then(|v| v.to_str().ok())
+                == Some(st.bob_did.as_str());
+
+        let target = format!("{}{}", st.upstream, path_and_query);
+        let mut builder = st.http.request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+            target,
+        );
+        for (name, val) in req.headers() {
+            if name.as_str().eq_ignore_ascii_case("host") {
+                continue;
+            }
+            builder = builder.header(name.as_str(), val.as_bytes());
+        }
+        let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        if !body_bytes.is_empty() {
+            builder = builder.body(body_bytes);
+        }
+        let resp = builder.send().await.unwrap();
+        let status = AxumStatusCode::from_u16(resp.status().as_u16()).unwrap();
+        let mut out = AxumResponse::builder().status(status);
+        for (name, val) in resp.headers() {
+            out = out.header(name.as_str(), val.as_bytes());
+        }
+        let resp_bytes = resp.bytes().await.unwrap();
+        if is_bob_get_messages && status == AxumStatusCode::OK {
+            st.bob_get_polls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(v) = serde_json::from_slice::<Value>(&resp_bytes) {
+                if let Some(arr) = v.get("messages").and_then(|m| m.as_array()) {
+                    let unknown_count = arr
+                        .iter()
+                        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("sealed_pq_v2"))
+                        .count();
+                    st.unknown_served.fetch_add(unknown_count, Ordering::SeqCst);
+                }
+            }
+        }
+        out.body(AxumBody::from(resp_bytes)).unwrap()
+    }
+
+    let (did_dir, did_dir_addr) = MockDidDirectory::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+
+    let relay_db = TempDir::new().unwrap();
+    let relay_db_path = relay_db.path().join("relay.sqlite");
+    let relay_server = RelayServer::start(RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: relay_db_path.to_string_lossy().into_owned(),
+        public_url: Some(proxy_url.clone()),
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+    let direct_relay_url = relay_server.base_url();
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let (alice_did, alice_x25519) =
+        setup_daemon_identity(alice_dir.path(), &did_dir, did_dir_addr, "p2b-alice", "");
+    let (bob_did, bob_x25519) =
+        setup_daemon_identity(bob_dir.path(), &did_dir, did_dir_addr, "p2b-bob", "");
+
+    let proxy_state = UnknownInspectProxy {
+        upstream: direct_relay_url,
+        http: reqwest::Client::new(),
+        bob_did: bob_did.clone(),
+        bob_get_polls: Arc::new(AtomicUsize::new(0)),
+        unknown_served: Arc::new(AtomicUsize::new(0)),
+    };
+    let proxy_app = AxumRouter::new()
+        .fallback(axum_any(proxy_handler))
+        .with_state(proxy_state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    // Enqueue a forward-compatible unknown `msg_type: "sealed_pq_v2"` envelope for Bob.
+    let eve_host = format!("127.0.0.1%3A{}", did_dir_addr.port());
+    let sender = IdentityV2::create(
+        &eve_host,
+        &["agents", "p2b-sender"],
+        None,
+        "2026-12-09T12:00:00Z",
+    )
+    .unwrap();
+    did_dir.publish("p2b-sender", sender.did_jsonl().unwrap());
+    let sender_signer =
+        Arc::new(MlDsa65KeyPair::from_seed(&sender.mldsa65().seed_bytes()).unwrap());
+    let sender_relay = RelayHttpClient::builder(&proxy_url, sender.did(), sender_signer)
+        .allow_insecure_http(true)
+        .build()
+        .unwrap();
+    sender_relay
+        .send(&bob_did, "Zm9yd2FyZC1jb21wYXQtc2VhbGVkLXYy", "sealed_pq_v2")
+        .await
+        .unwrap();
+
+    // Seed Bob's peers.cbor with Alice so Bob polls immediately on startup.
+    {
+        let mut seed_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+        seed_cfg.accept_weak_custody = true;
+        let seed_handle = AgentDaemon::start(seed_cfg)
+            .await
+            .unwrap()
+            .spawn_serving()
+            .await
+            .unwrap();
+        let seed_client = AgentClient::new(seed_handle.socket_path());
+        match seed_client
+            .call(&AgentOp::Connect {
+                peer_did: alice_did.clone(),
+                peer_x25519_pub_b64: alice_x25519,
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Connected { .. } => {}
+            other => panic!("expected Connected while seeding Bob, got {other:?}"),
+        }
+        seed_handle.shutdown().await;
+    }
+
+    let mut bob_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+    bob_cfg.accept_weak_custody = true;
+    bob_cfg.allow_insecure_local_relay = true;
+    bob_cfg.relay_url = Some(proxy_url.clone());
+    bob_cfg.relay_poll_interval = Duration::from_millis(50);
+    bob_cfg.relay_active_window = Duration::from_millis(100);
+    bob_cfg.relay_idle_poll_interval = Duration::from_millis(200);
+    let bob_handle = AgentDaemon::start(bob_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let bob_client = AgentClient::new(bob_handle.socket_path());
+
+    // 1. Let Bob run many background polls (~1.2s, >= 8 HTTP GETs) and verify the unknown
+    //    `sealed_pq_v2` envelope is served ONCE (not re-downloaded on every poll tick!).
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        proxy_state.bob_get_polls.load(Ordering::SeqCst) >= 8,
+        "expected >= 8 background polls, got {}",
+        proxy_state.bob_get_polls.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        proxy_state.unknown_served.load(Ordering::SeqCst),
+        1,
+        "unknown msg_type envelope must be downloaded ONCE, not re-downloaded on every tick"
+    );
+
+    // 2. While the unknown envelope remains in Bob's inbox, Alice connects and sends a normal
+    //    forward-secret Wire v2 message -> MUST deliver promptly!
+    let mut alice_cfg = AgentDaemonConfig::for_state_dir(alice_dir.path().to_path_buf());
+    alice_cfg.accept_weak_custody = true;
+    alice_cfg.allow_insecure_local_relay = true;
+    alice_cfg.relay_url = Some(proxy_url);
+    let alice_handle = AgentDaemon::start(alice_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let alice_client = AgentClient::new(alice_handle.socket_path());
+
+    match alice_client
+        .call(&AgentOp::Connect {
+            peer_did: bob_did.clone(),
+            peer_x25519_pub_b64: bob_x25519,
+            peer_wire_versions: vec![2],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Connected {
+            session_ready: true,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("Wire v2 Connect must succeed alongside unknown msg_type, got {other:?}"),
+    }
+    match alice_client
+        .call(&AgentOp::Send {
+            peer_did: bob_did.clone(),
+            payload: b"wire-v2-alongside-unknown".to_vec(),
+            sealed: Some(false),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent {
+            sealed: false,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("Wire v2 Send must succeed alongside unknown msg_type, got {other:?}"),
+    }
+    let received = match bob_client
+        .call(&AgentOp::Recv {
+            max_messages: Some(5),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Received { messages } => messages,
+        other => panic!("expected Received, got {other:?}"),
+    };
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].payload, b"wire-v2-alongside-unknown");
+
+    // 3. Also verify `sealed_pq_v1` discovery via `WaitInbox` works promptly while the unknown
+    //    envelope sits in the inbox!
+    sender_relay
+        .send(&bob_did, "c2VhbGVkLXYxLW5vdGljZQ==", "sealed_pq_v1")
+        .await
+        .unwrap();
+    match bob_client
+        .call(&AgentOp::WaitInbox {
+            from_did: Some(sender.did().to_string()),
+            after_seq: Some(0),
+            after_boot_id: None,
+            timeout_ms: 5000,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Inbox { pending, .. } => {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].from_did, sender.did());
+            assert_eq!(pending[0].count, 1);
+        }
+        other => {
+            panic!("WaitInbox must discover sealed_pq_v1 alongside unknown msg_type, got {other:?}")
+        }
+    }
+
+    // 4. Verify the unknown `sealed_pq_v2` envelope is STILL intact in the relay SQLite store
+    //    and Bob's audit log has zero poison drops.
+    let store_inspector = RelayStore::open(&relay_db_path.to_string_lossy()).unwrap();
+    let (remaining, _) = store_inspector
+        .list_messages_filtered(
+            bob_did.clone(),
+            100,
+            4 * 1024 * 1024,
+            0,
+            None,
+            Some("sealed_pq_v2".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "unknown sealed_pq_v2 envelope must remain un-ACKed on the relay"
+    );
+    let audit = std::fs::read_to_string(bob_dir.path().join("audit.jsonl")).unwrap_or_default();
+    assert!(
+        !audit.contains("relay_poison_dropped"),
+        "unknown sealed_pq_v2 must never be logged as poison: {audit}"
+    );
+
+    alice_handle.shutdown().await;
+    bob_handle.shutdown().await;
+    relay_server.shutdown().await.unwrap();
+}
+
+/// Regression test (Round 3): a repeated `Recv` + `WaitInbox` loop (like `layr0 wait`) MUST NOT
+/// re-download unread unknown `msg_type` envelopes on every `Recv` cycle, while both forward-secret
+/// Wire v2 and `sealed_pq_v1` messages are still received cleanly.
+#[tokio::test]
+async fn recv_wait_loop_does_not_redownload_unknown_msg_type_while_delivering_wire_and_sealed() {
+    use axum::body::Body as AxumBody;
+    use axum::extract::State as AxumState;
+    use axum::http::{
+        Request as AxumRequest, Response as AxumResponse, StatusCode as AxumStatusCode,
+    };
+    use axum::routing::any as axum_any;
+    use axum::Router as AxumRouter;
+
+    #[derive(Clone)]
+    struct RecvUnknownProxy {
+        upstream: String,
+        http: reqwest::Client,
+        bob_did: String,
+        unknown_served: Arc<AtomicUsize>,
+    }
+
+    async fn proxy_handler(
+        AxumState(st): AxumState<RecvUnknownProxy>,
+        req: AxumRequest<AxumBody>,
+    ) -> AxumResponse<AxumBody> {
+        let method = req.method().clone();
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let is_bob_get_messages = method == axum::http::Method::GET
+            && path_and_query.starts_with("/v2/messages")
+            && req.headers().get("layr0-did").and_then(|v| v.to_str().ok())
+                == Some(st.bob_did.as_str());
+
+        let target = format!("{}{}", st.upstream, path_and_query);
+        let mut builder = st.http.request(
+            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
+            target,
+        );
+        for (name, val) in req.headers() {
+            if name.as_str().eq_ignore_ascii_case("host") {
+                continue;
+            }
+            builder = builder.header(name.as_str(), val.as_bytes());
+        }
+        let body_bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        if !body_bytes.is_empty() {
+            builder = builder.body(body_bytes);
+        }
+        let resp = builder.send().await.unwrap();
+        let status = AxumStatusCode::from_u16(resp.status().as_u16()).unwrap();
+        let mut out = AxumResponse::builder().status(status);
+        for (name, val) in resp.headers() {
+            out = out.header(name.as_str(), val.as_bytes());
+        }
+        let resp_bytes = resp.bytes().await.unwrap();
+        if is_bob_get_messages && status == AxumStatusCode::OK {
+            if let Ok(v) = serde_json::from_slice::<Value>(&resp_bytes) {
+                if let Some(arr) = v.get("messages").and_then(|m| m.as_array()) {
+                    let unknown_count = arr
+                        .iter()
+                        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("sealed_pq_v2"))
+                        .count();
+                    st.unknown_served.fetch_add(unknown_count, Ordering::SeqCst);
+                }
+            }
+        }
+        out.body(AxumBody::from(resp_bytes)).unwrap()
+    }
+
+    let (did_dir, did_dir_addr) = MockDidDirectory::start().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy_listener.local_addr().unwrap());
+
+    let relay_db = TempDir::new().unwrap();
+    let relay_db_path = relay_db.path().join("relay.sqlite");
+    let relay_server = RelayServer::start(RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: relay_db_path.to_string_lossy().into_owned(),
+        public_url: Some(proxy_url.clone()),
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let alice_dir = TempDir::new().unwrap();
+    let bob_dir = TempDir::new().unwrap();
+    let (alice_did, alice_x25519) =
+        setup_daemon_identity(alice_dir.path(), &did_dir, did_dir_addr, "r3-alice", "");
+    let (bob_did, bob_x25519) =
+        setup_daemon_identity(bob_dir.path(), &did_dir, did_dir_addr, "r3-bob", "");
+
+    let proxy_state = RecvUnknownProxy {
+        upstream: relay_server.base_url(),
+        http: reqwest::Client::new(),
+        bob_did: bob_did.clone(),
+        unknown_served: Arc::new(AtomicUsize::new(0)),
+    };
+    let proxy_app = AxumRouter::new()
+        .fallback(axum_any(proxy_handler))
+        .with_state(proxy_state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    // Enqueue 10 unread unknown `sealed_pq_v2` envelopes for Bob.
+    let sender_host = format!("127.0.0.1%3A{}", did_dir_addr.port());
+    let sender = IdentityV2::create(
+        &sender_host,
+        &["agents", "r3-sender"],
+        None,
+        "2026-12-09T12:00:00Z",
+    )
+    .unwrap();
+    did_dir.publish("r3-sender", sender.did_jsonl().unwrap());
+    let sender_signer =
+        Arc::new(MlDsa65KeyPair::from_seed(&sender.mldsa65().seed_bytes()).unwrap());
+    let sender_relay = RelayHttpClient::builder(&proxy_url, sender.did(), sender_signer)
+        .allow_insecure_http(true)
+        .build()
+        .unwrap();
+    for i in 0..10 {
+        sender_relay
+            .send(
+                &bob_did,
+                &format!("dW5rbm93bi1wYXlsb2FkL{i:02}"),
+                "sealed_pq_v2",
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut alice_cfg = AgentDaemonConfig::for_state_dir(alice_dir.path().to_path_buf());
+    alice_cfg.accept_weak_custody = true;
+    alice_cfg.allow_insecure_local_relay = true;
+    alice_cfg.relay_url = Some(proxy_url.clone());
+    alice_cfg.relay_poll_interval = Duration::from_millis(50);
+    let alice_handle = AgentDaemon::start(alice_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let alice_client = AgentClient::new(alice_handle.socket_path());
+
+    let alice_mldsa65 = match alice_client.call(&AgentOp::Status).await.unwrap() {
+        AgentResponse::Status {
+            mldsa65_pub_b64, ..
+        } => mldsa65_pub_b64,
+        other => panic!("expected Alice Status, got {other:?}"),
+    };
+
+    // Seed Bob's peers.cbor offline (no relay yet) with Alice's keys (including ML-DSA-65 for
+    // sealed_pq_v1 verification) so Bob does not emit a stray 0x07 before Step 2.
+    {
+        let mut seed_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+        seed_cfg.accept_weak_custody = true;
+        let seed_handle = AgentDaemon::start(seed_cfg)
+            .await
+            .unwrap()
+            .spawn_serving()
+            .await
+            .unwrap();
+        let seed_client = AgentClient::new(seed_handle.socket_path());
+        match seed_client
+            .call(&AgentOp::Connect {
+                peer_did: alice_did.clone(),
+                peer_x25519_pub_b64: alice_x25519,
+                peer_wire_versions: vec![2],
+                peer_addr: None,
+                peer_mlkem768_pub_b64: None,
+                peer_mldsa65_pub_b64: Some(alice_mldsa65),
+                peer_webvh_log: None,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Connected { .. } => {}
+            other => panic!("expected Connected while seeding Bob, got {other:?}"),
+        }
+        seed_handle.shutdown().await;
+    }
+
+    // Start Bob with long background poll interval so the test exercises `Recv` + `WaitInbox` directly.
+    let mut bob_cfg = AgentDaemonConfig::for_state_dir(bob_dir.path().to_path_buf());
+    bob_cfg.accept_weak_custody = true;
+    bob_cfg.allow_insecure_local_relay = true;
+    bob_cfg.relay_url = Some(proxy_url.clone());
+    bob_cfg.relay_poll_interval = Duration::from_secs(60);
+    let bob_handle = AgentDaemon::start(bob_cfg)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let bob_client = AgentClient::new(bob_handle.socket_path());
+
+    // Fetch Bob's ML-KEM-768 key for sealed_pq_v1 delivery.
+    let bob_mlkem768 = match bob_client.call(&AgentOp::Status).await.unwrap() {
+        AgentResponse::Status {
+            mlkem768_pub_b64, ..
+        } => mlkem768_pub_b64,
+        other => panic!("expected Bob Status, got {other:?}"),
+    };
+
+    // 1. Run 6 iterations of `Recv` + `WaitInbox` (mirroring `layr0 wait` polling loop).
+    //    The 10 unknown envelopes must be downloaded ONCE on the first untyped `Recv`, and 0
+    //    additional times on iterations 2..=6!
+    for _ in 0..6 {
+        match bob_client
+            .call(&AgentOp::Recv {
+                max_messages: Some(10),
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Received { messages } => assert!(messages.is_empty()),
+            other => panic!("expected empty Received, got {other:?}"),
+        }
+        match bob_client
+            .call(&AgentOp::WaitInbox {
+                from_did: None,
+                after_seq: None,
+                after_boot_id: None,
+                timeout_ms: 50,
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Inbox { pending, .. } => assert!(pending.is_empty()),
+            other => panic!("expected empty Inbox, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        proxy_state.unknown_served.load(Ordering::SeqCst),
+        10,
+        "10 unread unknown envelopes must be served ONCE across 6 Recv+WaitInbox cycles, not 60 times"
+    );
+
+    // 2. While `has_unread_unknown` is active, Alice connects (concurrently with Bob polling via
+    //    typed `Recv` since Bob's background poll is paused at 60s), sends a `sealed_pq_v1`
+    //    envelope AND a forward-secret Wire v2 message; Bob's `Recv` receives BOTH cleanly with
+    //    ZERO additional downloads of the 10 unknown envelopes!
+    let alice_connect_op = AgentOp::Connect {
+        peer_did: bob_did.clone(),
+        peer_x25519_pub_b64: bob_x25519,
+        peer_wire_versions: vec![2],
+        peer_addr: None,
+        peer_mlkem768_pub_b64: Some(bob_mlkem768),
+        peer_mldsa65_pub_b64: None,
+        peer_webvh_log: None,
+    };
+    let connect_done = Arc::new(AtomicBool::new(false));
+    let connect_done_bob = Arc::clone(&connect_done);
+    let bob_connect_poller = bob_client.clone();
+    let (alice_conn, ()) = tokio::join!(
+        async {
+            let res = alice_client.call(&alice_connect_op).await.unwrap();
+            connect_done.store(true, Ordering::SeqCst);
+            res
+        },
+        async move {
+            while !connect_done_bob.load(Ordering::SeqCst) {
+                let _ = bob_connect_poller
+                    .call(&AgentOp::Recv {
+                        max_messages: Some(10),
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    );
+    match alice_conn {
+        AgentResponse::Connected {
+            session_ready: true,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("expected Connected(session_ready=true) on Alice, got {other:?}"),
+    }
+
+    // Send both a `sealed_pq_v1` envelope and a strict forward-secret Wire v2 message.
+    match alice_client
+        .call(&AgentOp::Send {
+            peer_did: bob_did.clone(),
+            payload: b"sealed-alongside-unknown".to_vec(),
+            sealed: Some(true),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent { sealed: true, .. } => {}
+        other => panic!("expected Sent(sealed=true), got {other:?}"),
+    }
+    match alice_client
+        .call(&AgentOp::Send {
+            peer_did: bob_did.clone(),
+            payload: b"wire-v2-after-recv-loop".to_vec(),
+            sealed: Some(false),
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent {
+            sealed: false,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("expected Wire v2 Sent, got {other:?}"),
+    }
+
+    let mut got_sealed = false;
+    let mut got_wire = false;
+    for _ in 0..10 {
+        match bob_client
+            .call(&AgentOp::Recv {
+                max_messages: Some(10),
+            })
+            .await
+            .unwrap()
+        {
+            AgentResponse::Received { messages } => {
+                for m in messages {
+                    if m.payload == b"sealed-alongside-unknown" && m.sealed {
+                        got_sealed = true;
+                    }
+                    if m.payload == b"wire-v2-after-recv-loop" && !m.sealed {
+                        got_wire = true;
+                    }
+                }
+            }
+            other => panic!("expected Received, got {other:?}"),
+        }
+        if got_sealed && got_wire {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got_sealed, "Bob must receive sealed_pq_v1 via typed Recv");
+    assert!(
+        got_wire,
+        "Bob must receive forward-secret Wire v2 via typed Recv"
+    );
+    assert_eq!(
+        proxy_state.unknown_served.load(Ordering::SeqCst),
+        10,
+        "unknown envelopes must NEVER be re-downloaded during subsequent typed Recv calls"
+    );
+
+    // Confirm all 10 unknown envelopes remain intact and un-ACKed on the relay.
+    let store_inspector = RelayStore::open(&relay_db_path.to_string_lossy()).unwrap();
+    let (remaining, _) = store_inspector
+        .list_messages_filtered(
+            bob_did.clone(),
+            100,
+            4 * 1024 * 1024,
+            0,
+            None,
+            Some("sealed_pq_v2".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 10);
+
+    alice_handle.shutdown().await;
+    bob_handle.shutdown().await;
+    relay_server.shutdown().await.unwrap();
+}

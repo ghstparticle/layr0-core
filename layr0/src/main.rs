@@ -13,6 +13,7 @@ use layr0::agent::audit::AuditLog;
 use layr0::agent::ops::{AgentOp, AgentResponse};
 use layr0::agent::socket::AgentClient;
 use layr0::agent::{AgentDaemon, AgentDaemonConfig};
+use layr0::alias::run_alias;
 use layr0::cli::{Cli, Command, SignSubcommand, VerifySubcommand};
 use layr0::custody::CustodyIdentity;
 use layr0::doctor::run_doctor;
@@ -99,6 +100,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             allow_uid,
             allow_gid,
             relay_url,
+            relay_idle_poll_secs,
             allow_insecure_local_relay,
             trusted_owner_roots,
             non_interactive,
@@ -126,6 +128,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             cfg.allowed_uids = allow_uid;
             cfg.allowed_gids = allow_gid;
             cfg.relay_url = relay_url;
+            cfg.relay_idle_poll_interval = std::time::Duration::from_secs(relay_idle_poll_secs);
             cfg.allow_insecure_local_relay = allow_insecure_local_relay;
             cfg.trusted_owner_roots = trusted_owner_roots
                 .into_iter()
@@ -188,6 +191,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                     pending_approvals,
                     protocol_version,
                     relay_url,
+                    daemon_boot_id,
                     ..
                 }) = client.call(&AgentOp::Status).await
                 {
@@ -212,6 +216,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                                 "pending_approvals": pending_approvals,
                                 "protocol_version": protocol_version,
                                 "relay_url": relay_url,
+                                "daemon_boot_id": daemon_boot_id,
                             }))?
                         );
                     } else {
@@ -275,6 +280,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             name,
             mcp_protocol,
             socket,
+            state_dir,
         } => {
             run_mcp(McpSubcommandArgs {
                 http,
@@ -283,6 +289,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                 name,
                 mcp_protocol,
                 socket,
+                state_dir,
             })
             .await?;
             Ok(0)
@@ -509,6 +516,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         Command::Send(args) => run_send(*args).await,
         Command::Ask(args) => run_ask(*args).await,
         Command::Wait(args) => run_wait(args).await,
+        Command::Alias { action } => run_alias(action),
         Command::Doctor(args) => run_doctor(args).await,
         Command::Webhook { action } => run_webhook(action).await,
         Command::Upgrade(args) => run_upgrade(args).await,

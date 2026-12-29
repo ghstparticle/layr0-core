@@ -114,6 +114,19 @@ use crate::verify_delegation_v1::MAX_ACTION_PAYLOAD_BYTES;
 
 /// Default RFC 9421 signature lifetime for `SignHttpRequest` (5 minutes).
 const DEFAULT_HTTP_SIG_TTL_SECS: u64 = HTTPSIG_MAX_REQUEST_TTL_SECS;
+/// Default maximum idle interval in seconds between background relay polls when no
+/// handshakes, deferred ACKs, or recent messages are active. Kept at 2s so online idle
+/// responders still answer inside a sender's 3s forward-secret Wire v2 handshake wait.
+pub const DEFAULT_RELAY_IDLE_POLL_SECS: u64 = 2;
+/// Maximum allowed idle poll ceiling in seconds (bounds both CLI and programmatic configs
+/// so deadline arithmetic can never overflow `Instant + Duration`).
+pub const MAX_RELAY_IDLE_POLL_SECS: u64 = 300;
+const MAX_RELAY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(MAX_RELAY_IDLE_POLL_SECS);
+/// Minimum upper bound for exponential backoff while the relay is returning HTTP 429 or errors.
+const RELAY_ERROR_BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// Default active conversation window after send/receive/connect activity during which
+/// background relay polling stays responsive before exponentially backing off.
+pub const DEFAULT_RELAY_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 /// Maximum queued decrypted inbound messages retained in memory by the daemon.
 const MAX_INBOUND_QUEUE: usize = 4096;
 /// Maximum tracked unknown-sender `session_setup` message IDs before dropping excess immediately.
@@ -142,6 +155,10 @@ const SENDER_KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 const SENDER_KEY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Maximum uncached remote `did:webvh` HTTP fetches performed in a single relay poll pass (P1-2).
 const MAX_SENDER_DID_FETCHES_PER_POLL: usize = 2;
+/// Maximum distinct deferred sender DIDs tracked for round-robin fetch budget fairness (P2-2).
+const MAX_DEFERRED_SENDER_DID_FETCHES: usize = MAX_SENDER_KEY_CACHE_ENTRIES;
+/// Maximum consecutive truncated sealed polls an unreached reservation may survive before expiring (P3-A).
+const MAX_UNSEEN_TRUNCATED_DID_POLLS: u8 = 3;
 /// Maximum tracked transiently-unresolvable `sealed_pq_v1` envelope IDs before dropping excess.
 const MAX_SEALED_TRANSIENT_STRIKES: usize = 2048;
 /// Number of transient resolution failures before a `sealed_pq_v1` envelope is dropped & ACKed.
@@ -379,8 +396,12 @@ pub struct AgentDaemonConfig {
     /// Allow plaintext `http://` relay URLs strictly on loopback (`127.0.0.1` / `[::1]`)
     /// for local development and tests ONLY (OFF by default).
     pub allow_insecure_local_relay: bool,
-    /// Interval between background relay polls while connected to a relay.
+    /// Interval between background relay polls while handshaking or handling active bursts.
     pub relay_poll_interval: Duration,
+    /// Maximum interval between background relay polls when idle (exponential backoff ceiling).
+    pub relay_idle_poll_interval: Duration,
+    /// Active conversation window after send/receive/connect activity before idle backoff begins.
+    pub relay_active_window: Duration,
     /// Additional trusted human-owner root `did:webvh` DIDs merged into `policy.trusted_owner_roots`
     /// on startup (default empty = fail-closed when verifying delegations/approvals).
     pub trusted_owner_roots: Vec<String>,
@@ -404,6 +425,8 @@ impl AgentDaemonConfig {
             relay_url: None,
             allow_insecure_local_relay: false,
             relay_poll_interval: Duration::from_millis(500),
+            relay_idle_poll_interval: Duration::from_secs(DEFAULT_RELAY_IDLE_POLL_SECS),
+            relay_active_window: DEFAULT_RELAY_ACTIVE_WINDOW,
             trusted_owner_roots: Vec::new(),
         }
     }
@@ -548,6 +571,247 @@ impl DeferredAckQueue {
     fn contains(&self, id: &str) -> bool {
         self.set.contains(id)
     }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PollRelayOutcome {
+    handled: usize,
+    discovered_sealed: bool,
+    rate_limited: bool,
+}
+
+/// Adaptive exponential backoff state machine for the background HTTP v2 relay poller.
+#[derive(Clone, Copy, Debug)]
+struct RelayPollBackoff {
+    fast_interval: Duration,
+    idle_ceiling: Duration,
+    active_window: Duration,
+    consecutive_idle_polls: u32,
+    consecutive_error_polls: u32,
+    last_handled_work: bool,
+    last_poll_errored: bool,
+    last_poll_rate_limited: bool,
+}
+
+impl RelayPollBackoff {
+    fn new(fast_interval: Duration, idle_ceiling: Duration, active_window: Duration) -> Self {
+        let bounded_fast = fast_interval.min(MAX_RELAY_IDLE_POLL_INTERVAL);
+        let effective_ceiling = idle_ceiling
+            .min(MAX_RELAY_IDLE_POLL_INTERVAL)
+            .max(bounded_fast);
+        Self {
+            fast_interval: bounded_fast,
+            idle_ceiling: effective_ceiling,
+            active_window,
+            consecutive_idle_polls: 0,
+            consecutive_error_polls: 0,
+            last_handled_work: false,
+            last_poll_errored: false,
+            last_poll_rate_limited: false,
+        }
+    }
+
+    fn active_interval(&self) -> Duration {
+        self.fast_interval.saturating_mul(2).min(self.idle_ceiling)
+    }
+
+    fn is_in_active_window(&self, now: Instant, last_activity: Option<Instant>) -> bool {
+        !self.active_window.is_zero()
+            && last_activity.is_some_and(|t| now.saturating_duration_since(t) < self.active_window)
+    }
+
+    fn next_sleep(
+        &self,
+        now: Instant,
+        has_pending_handshake: bool,
+        has_deferred_acks: bool,
+        last_activity: Option<Instant>,
+    ) -> Duration {
+        let active = self.active_interval();
+        if self.last_poll_errored {
+            let error_ceiling = self.idle_ceiling.max(RELAY_ERROR_BACKOFF_CAP);
+            let base = if self.last_poll_rate_limited {
+                active
+            } else {
+                self.fast_interval
+            };
+            let shift = self.consecutive_error_polls.saturating_sub(1).min(16);
+            return base.saturating_mul(1u32 << shift).min(error_ceiling);
+        }
+        if has_pending_handshake || has_deferred_acks || self.last_handled_work {
+            return self.fast_interval;
+        }
+        if self.is_in_active_window(now, last_activity) {
+            return active;
+        }
+        let shift = self.consecutive_idle_polls.min(16);
+        active.saturating_mul(1u32 << shift).min(self.idle_ceiling)
+    }
+
+    fn on_woken_by_notify(&mut self) {
+        self.consecutive_idle_polls = 0;
+        self.consecutive_error_polls = 0;
+        self.last_poll_errored = false;
+        self.last_poll_rate_limited = false;
+    }
+
+    fn on_poll_success(
+        &mut self,
+        handled_or_new: bool,
+        in_active_window: bool,
+        has_pending_handshake: bool,
+    ) {
+        self.last_poll_errored = false;
+        self.last_poll_rate_limited = false;
+        self.consecutive_error_polls = 0;
+        self.last_handled_work = handled_or_new;
+        if handled_or_new || in_active_window || has_pending_handshake {
+            self.consecutive_idle_polls = 0;
+        } else {
+            self.consecutive_idle_polls = self.consecutive_idle_polls.saturating_add(1).min(16);
+        }
+    }
+
+    fn on_poll_skipped_idle(&mut self) {
+        self.last_handled_work = false;
+        self.last_poll_errored = false;
+        self.last_poll_rate_limited = false;
+        self.consecutive_error_polls = 0;
+        self.consecutive_idle_polls = self.consecutive_idle_polls.saturating_add(1).min(16);
+    }
+
+    fn on_poll_error(&mut self, is_rate_limited: bool) {
+        self.last_handled_work = false;
+        self.last_poll_errored = true;
+        self.last_poll_rate_limited = is_rate_limited;
+        self.consecutive_error_polls = self.consecutive_error_polls.saturating_add(1).min(16);
+    }
+}
+
+/// Bounded FIFO queue of distinct uncached sender DIDs that were deferred by
+/// `MAX_SENDER_DID_FETCHES_PER_POLL`, rotated across polls so failing senders ahead in
+/// fixed relay page order cannot permanently starve healthy first-contact senders (P2-2).
+#[derive(Default)]
+struct DeferredDidFetchQueue {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+    /// Tracks consecutive truncated polls in which a reserved DID was not reached so vanished
+    /// mail cannot linger indefinitely under persistent `Recv(1)` truncation (P3-A).
+    unseen_truncated_polls: HashMap<String, u8>,
+}
+
+impl DeferredDidFetchQueue {
+    fn push_back(&mut self, did: String) {
+        if self.set.contains(&did) || self.order.len() >= MAX_DEFERRED_SENDER_DID_FETCHES {
+            return;
+        }
+        self.set.insert(did.clone());
+        self.order.push_back(did);
+    }
+
+    fn requeue_unreached_truncated(&mut self, did: String) {
+        let count = self.unseen_truncated_polls.entry(did.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= MAX_UNSEEN_TRUNCATED_DID_POLLS {
+            self.unseen_truncated_polls.remove(&did);
+            return;
+        }
+        self.push_back(did);
+    }
+
+    fn clear_unseen_truncated(&mut self, did: &str) {
+        self.unseen_truncated_polls.remove(did);
+    }
+
+    fn remove(&mut self, did: &str) {
+        self.unseen_truncated_polls.remove(did);
+        if self.set.remove(did) {
+            if let Some(pos) = self.order.iter().position(|d| d == did) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn take_reservations(&mut self, limit: usize, sealed_from: Option<&str>) -> Vec<String> {
+        let mut reserved = Vec::new();
+        if limit == 0 {
+            return reserved;
+        }
+        if let Some(target) = sealed_from {
+            if self.set.remove(target) {
+                if let Some(pos) = self.order.iter().position(|d| d == target) {
+                    self.order.remove(pos);
+                }
+                reserved.push(target.to_string());
+            }
+            return reserved;
+        }
+        while reserved.len() < limit {
+            let Some(did) = self.order.pop_front() else {
+                break;
+            };
+            self.set.remove(&did);
+            reserved.push(did);
+        }
+        reserved
+    }
+}
+
+/// Per-poll remote `did:webvh` fetch state for sealed envelope resolution (P1-2, P2-2).
+#[derive(Default)]
+struct PollDidFetchState {
+    /// Total remote `did:webvh` fetches spent so far in this poll pass.
+    fetches_used: usize,
+    /// DIDs whose required `did-witness.json` hit transient `WitnessUnavailable` earlier in
+    /// THIS poll pass; subsequent envelopes from the same DID reuse `TransientWitnessUnavailable`
+    /// without spending additional fetch budget.
+    witness_unavailable_dids: HashSet<String>,
+    /// DIDs for which a transient witness outage warning has already been logged in THIS poll
+    /// pass (P3-C: at most one warning per DID per poll).
+    witness_warned_dids: HashSet<String>,
+    /// Reserved priority DIDs popped from `DeferredDidFetchQueue` for this poll pass, in FIFO order.
+    reserved_order: Vec<String>,
+    reserved_dids: HashSet<String>,
+    /// True once the sealed page scan reached the end of the relay inbox (not truncated early).
+    scanned_to_end: bool,
+}
+
+impl PollDidFetchState {
+    fn with_reservations(reserved_order: Vec<String>) -> Self {
+        let reserved_dids = reserved_order.iter().cloned().collect();
+        Self {
+            fetches_used: 0,
+            witness_unavailable_dids: HashSet::new(),
+            witness_warned_dids: HashSet::new(),
+            reserved_order,
+            reserved_dids,
+            scanned_to_end: false,
+        }
+    }
+
+    fn release_reservation(&mut self, did: &str) {
+        self.reserved_dids.remove(did);
+    }
+
+    fn try_claim_fetch(&mut self, did: &str) -> bool {
+        if self.fetches_used >= MAX_SENDER_DID_FETCHES_PER_POLL {
+            return false;
+        }
+        if self.reserved_dids.remove(did) {
+            self.fetches_used += 1;
+            return true;
+        }
+        let remaining_slots = MAX_SENDER_DID_FETCHES_PER_POLL.saturating_sub(self.fetches_used);
+        if remaining_slots <= self.reserved_dids.len() {
+            return false;
+        }
+        self.fetches_used += 1;
+        true
+    }
 }
 
 struct PendingFragmentEntry {
@@ -675,10 +939,16 @@ pub struct AgentDaemon {
     relay_client: parking_lot::RwLock<Option<DaemonRelayClient>>,
     relay_poll_lock: tokio::sync::Mutex<()>,
     relay_poll_interval: Duration,
+    relay_idle_poll_interval: Duration,
+    relay_active_window: Duration,
+    last_relay_activity: Mutex<Option<Instant>>,
+    wait_inbox_waiters: AtomicU32,
+    background_relay_poller_running: AtomicBool,
     relay_poll_notify: Notify,
     unregistered_setup_strikes: Mutex<HashMap<String, u8>>,
     sealed_transient_strikes: Mutex<HashMap<String, SealedTransientStrike>>,
     deferred_acks: Mutex<DeferredAckQueue>,
+    deferred_did_fetches: Mutex<DeferredDidFetchQueue>,
     pending_fragment_envelopes: Mutex<PendingFragmentTracker>,
     sealed_replay: Mutex<SealedReplayCache>,
     approval_nonces: Mutex<ApprovalNonceStore>,
@@ -704,6 +974,9 @@ pub struct AgentDaemon {
     inbox_tracker: Mutex<inbox::InboxTracker>,
     inbox_notify: Notify,
     handshake_notify: Notify,
+    /// Random 16-byte lowercase hex nonce generated once per daemon boot so watchers
+    /// detect daemon restarts even when post-restart `seq` equals pre-restart `seq`.
+    boot_id: String,
     socket_path: PathBuf,
     operator_socket_path: PathBuf,
     tick_interval: Duration,
@@ -984,10 +1257,16 @@ impl AgentDaemon {
             relay_client: parking_lot::RwLock::new(initial_relay_client),
             relay_poll_lock: tokio::sync::Mutex::new(()),
             relay_poll_interval: config.relay_poll_interval,
+            relay_idle_poll_interval: config.relay_idle_poll_interval,
+            relay_active_window: config.relay_active_window,
+            last_relay_activity: Mutex::new(None),
+            wait_inbox_waiters: AtomicU32::new(0),
+            background_relay_poller_running: AtomicBool::new(false),
             relay_poll_notify: Notify::new(),
             unregistered_setup_strikes: Mutex::new(HashMap::new()),
             sealed_transient_strikes: Mutex::new(HashMap::new()),
             deferred_acks: Mutex::new(DeferredAckQueue::default()),
+            deferred_did_fetches: Mutex::new(DeferredDidFetchQueue::default()),
             pending_fragment_envelopes: Mutex::new(PendingFragmentTracker::default()),
             sealed_replay: Mutex::new(sealed_replay),
             approval_nonces: Mutex::new(approval_nonces),
@@ -1005,6 +1284,7 @@ impl AgentDaemon {
             inbox_tracker: Mutex::new(inbox::InboxTracker::default()),
             inbox_notify: Notify::new(),
             handshake_notify: Notify::new(),
+            boot_id: generate_daemon_boot_id(),
             socket_path: config.socket_path,
             operator_socket_path: config.operator_socket_path,
             tick_interval: config.tick_interval,
@@ -1028,6 +1308,19 @@ impl AgentDaemon {
         self.lock.state_dir()
     }
 
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+}
+
+/// Generate a random 16-byte lowercase hex nonce for a daemon boot instance.
+fn generate_daemon_boot_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+impl AgentDaemon {
     pub fn session_manager(&self) -> &SessionManager {
         &self.session_manager
     }
@@ -1258,45 +1551,73 @@ impl AgentDaemon {
             }
         });
 
-        // 5. Background HTTP v2 relay poller: completes `session_setup` handshakes/rekeys
-        //    and eagerly decrypts `type: "message"` envelopes into `inbound_queue` while
-        //    ephemeral Wire v2 receiver indices are active (respecting `MAX_INBOUND_QUEUE`
-        //    backpressure without ACKing when full, matching direct UDP semantics).
+        // 5. Background HTTP v2 relay poller: completes `session_setup` handshakes/rekeys,
+        //    eagerly decrypts `type: "message"` envelopes into `inbound_queue` while ephemeral
+        //    Wire v2 receiver indices are active (respecting `MAX_INBOUND_QUEUE` backpressure
+        //    without ACKing when full, matching direct UDP semantics), and refreshes sealed
+        //    envelope metadata in one combined `GET /v2/messages` pass with adaptive idle backoff.
+        self.background_relay_poller_running
+            .store(true, Ordering::Release);
         let relay_daemon = Arc::clone(self);
         let mut relay_shutdown = shutdown_tx.subscribe();
         let relay_task = tokio::spawn(async move {
-            let mut last_active = false;
+            let mut backoff = RelayPollBackoff::new(
+                relay_daemon.relay_poll_interval,
+                relay_daemon.relay_idle_poll_interval,
+                relay_daemon.relay_active_window,
+            );
             loop {
-                let sleep_dur = if relay_daemon.has_pending_relay_peers() || last_active {
-                    relay_daemon.relay_poll_interval
-                } else {
-                    relay_daemon.relay_poll_interval.saturating_mul(4)
-                };
+                let now = Instant::now();
+                let has_pending_hs = relay_daemon.has_pending_relay_handshakes();
+                let has_deferred = !relay_daemon.deferred_acks.lock().is_empty();
+                let last_activity = *relay_daemon.last_relay_activity.lock();
+                let sleep_dur =
+                    backoff.next_sleep(now, has_pending_hs, has_deferred, last_activity);
                 tokio::select! {
                     _ = relay_shutdown.changed() => break,
-                    _ = relay_daemon.relay_poll_notify.notified() => {}
+                    _ = relay_daemon.relay_poll_notify.notified() => {
+                        backoff.on_woken_by_notify();
+                    }
                     _ = tokio::time::sleep(sleep_dur) => {}
                 }
-                if relay_daemon.current_relay_client().is_some()
-                    && !relay_daemon.peers_by_did.lock().is_empty()
-                {
+                let has_work_interest = !relay_daemon.peers_by_did.lock().is_empty()
+                    || relay_daemon.wait_inbox_waiters.load(Ordering::Acquire) > 0;
+                if relay_daemon.current_relay_client().is_some() && has_work_interest {
                     // P1-3: Eagerly decrypt ephemeral Wire v2 `type=message` envelopes in the
-                    // background, but NEVER drain/decrypt/ACK `type=sealed_pq_v1` here — sealed
-                    // envelopes use persisted custody keys and remain durable on the relay across
-                    // daemon restarts until explicitly consumed by `AgentOp::Recv`!
+                    // background, and observe `type=sealed_pq_v1` metadata for `WaitInbox`, but
+                    // NEVER decrypt/record-replay/ACK `type=sealed_pq_v1` here — sealed envelopes
+                    // use persisted custody keys and remain durable on the relay across daemon
+                    // restarts until explicitly consumed by `AgentOp::Recv`!
                     match relay_daemon.poll_relay_inbox(true, None, None).await {
-                        Ok(handled) => {
-                            last_active = handled > 0;
+                        Ok(outcome) if outcome.rate_limited => {
+                            relay_daemon.clear_complete_combined_poll();
+                            backoff.on_poll_error(true);
+                        }
+                        Ok(outcome) => {
+                            let after = Instant::now();
+                            let in_active = backoff.is_in_active_window(
+                                after,
+                                *relay_daemon.last_relay_activity.lock(),
+                            );
+                            backoff.on_poll_success(
+                                outcome.handled > 0 || outcome.discovered_sealed,
+                                in_active,
+                                relay_daemon.has_pending_relay_handshakes(),
+                            );
                         }
                         Err(e) => {
-                            last_active = false;
+                            relay_daemon.clear_complete_combined_poll();
+                            backoff.on_poll_error(e.is_rate_limited());
                             tracing::debug!(error = %e, "background relay poll failed");
                         }
                     }
                 } else {
-                    last_active = false;
+                    backoff.on_poll_skipped_idle();
                 }
             }
+            relay_daemon
+                .background_relay_poller_running
+                .store(false, Ordering::Release);
         });
 
         Ok(DaemonHandle {
@@ -1317,10 +1638,36 @@ impl AgentDaemon {
             .map(|c| c.base_url().to_string())
     }
 
-    fn has_pending_relay_peers(&self) -> bool {
+    pub(super) fn effective_relay_idle_poll_interval(&self) -> Duration {
+        let bounded_fast = self.relay_poll_interval.min(MAX_RELAY_IDLE_POLL_INTERVAL);
+        self.relay_idle_poll_interval
+            .min(MAX_RELAY_IDLE_POLL_INTERVAL)
+            .max(bounded_fast)
+    }
+
+    fn note_relay_activity(&self) {
+        *self.last_relay_activity.lock() = Some(Instant::now());
+    }
+
+    /// Returns `true` only when a relay peer has an actively in-flight Wire v2 handshake or
+    /// rekey (`AwaitingConfirm`, `ResponderUnconfirmed`, `Rekeying`, or a replacement candidate).
+    /// Persisted/idle/expired peers with no active handshake return `false` so idle backoff works.
+    fn has_pending_relay_handshakes(&self) -> bool {
         let map = self.peers_by_did.lock();
-        map.values()
-            .any(|e| e.addr.is_none() && !self.session_manager.is_session_upgraded(e.peer_id))
+        map.values().any(|e| {
+            if e.addr.is_some() {
+                return false;
+            }
+            self.session_manager.has_replacement_candidate(e.peer_id)
+                || matches!(
+                    self.session_manager.peer_session_state(e.peer_id),
+                    Some(
+                        SessionState::AwaitingConfirm
+                            | SessionState::ResponderUnconfirmed
+                            | SessionState::Rekeying
+                    )
+                )
+        })
     }
 
     fn peer_did_for_id(&self, peer_id: PeerId) -> Option<String> {
@@ -1345,14 +1692,29 @@ impl AgentDaemon {
     /// per-peer policy. A session with no known DID, or whose DID is denied,
     /// is retired and `None` is returned: the caller must drop the packet.
     fn authorize_session_peer(&self, peer_id: PeerId, src: SocketAddr) -> Option<String> {
-        let reason = match self.peer_did_for_id(peer_id) {
+        let (reason, denied_did) = match self.peer_did_for_id(peer_id) {
             Some(did) if matches!(self.policy.evaluate_peer(&did), PolicyDecision::Allowed) => {
                 return Some(did);
             }
-            Some(_) => "peer denied by policy",
-            None => "no known DID for session",
+            Some(did) => ("peer denied by allowed_peers", Some(did)),
+            None => ("no known DID for session", None),
         };
         tracing::warn!(peer_id = peer_id.0, %src, reason, "dropped inbound UDP packet");
+        let detail = match denied_did {
+            Some(did) => format!(
+                "peer_id={} from={} reason={reason}",
+                peer_id.0,
+                sanitize_audit_token(&did, 160)
+            ),
+            None => format!("peer_id={} reason={reason}", peer_id.0),
+        };
+        let _ = self.audit.record(
+            0,
+            self.daemon_uid,
+            "udp_recv",
+            "denied_policy",
+            Some(&detail),
+        );
         if let Err(e) = self.retire_peer(peer_id) {
             tracing::warn!(peer_id = peer_id.0, error = %e, "failed to retire session");
         }
@@ -1436,13 +1798,13 @@ impl AgentDaemon {
                                     &rekey_pkt,
                                 )
                                 .await;
+                            self.note_relay_activity();
+                            self.relay_poll_notify.notify_one();
                         }
                         let _ = self.persist_peers();
                     }
                 }
-                SessionAction::RekeyDeadlineExpired { retries_remaining }
-                    if retries_remaining > 0 =>
-                {
+                SessionAction::RekeyDeadlineExpired { .. } => {
                     if let Ok(retry_pkt) = self.session_manager.retry_v2_rekey(peer_id) {
                         if let Some(addr) = self.peer_addr_for_id(peer_id) {
                             let _ = self.udp.send_to(&retry_pkt, addr).await;
@@ -1462,6 +1824,8 @@ impl AgentDaemon {
                                     &retry_pkt,
                                 )
                                 .await;
+                            self.note_relay_activity();
+                            self.relay_poll_notify.notify_one();
                         }
                     }
                 }
@@ -1785,6 +2149,7 @@ impl AgentDaemon {
                     relay_url: self.current_relay_url(),
                     trusted_owner_roots: self.policy.trusted_owner_roots.clone(),
                     has_owner_delegation: has_local_owner_delegation(self.state_dir()),
+                    daemon_boot_id: Some(self.boot_id.clone()),
                 };
                 let _ = self
                     .audit
@@ -1858,12 +2223,14 @@ impl AgentDaemon {
             AgentOp::WaitInbox {
                 from_did,
                 after_seq,
+                after_boot_id,
                 timeout_ms,
             } => {
                 self.op_wait_inbox(
                     creds,
                     from_did,
                     after_seq,
+                    after_boot_id,
                     Duration::from_millis(timeout_ms),
                 )
                 .await
@@ -2278,6 +2645,8 @@ impl AgentDaemon {
             Ok((client, status)) => {
                 let normalized = client.base_url().to_string();
                 *self.relay_client.write() = Some(client);
+                self.invalidate_sealed_peek();
+                self.note_relay_activity();
                 self.relay_poll_notify.notify_one();
                 let _ = self.audit.record(
                     creds.pid,
@@ -2384,6 +2753,24 @@ impl AgentDaemon {
             let mut drained = Vec::new();
             let mut kept = VecDeque::with_capacity(q.len());
             for m in q.drain(..) {
+                // Defense-in-depth: never deliver a queued message from a peer denied by
+                // policy.allowed_peers.
+                if !matches!(
+                    self.policy.evaluate_peer(&m.from_did),
+                    PolicyDecision::Allowed
+                ) {
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        op_name,
+                        "denied_policy",
+                        Some(&format!(
+                            "from={} reason=sender denied by allowed_peers",
+                            sanitize_audit_token(&m.from_did, 160)
+                        )),
+                    );
+                    continue;
+                }
                 if drained.len() < limit && wanted(&m) {
                     drained.push(m);
                 } else {
@@ -3017,6 +3404,7 @@ impl AgentDaemon {
                                 };
                             }
                             drop(poll_guard);
+                            self.note_relay_activity();
                             self.relay_poll_notify.notify_one();
                             session_ready = self
                                 .wait_for_relay_handshake(peer_id, Duration::from_secs(3))
@@ -3034,6 +3422,7 @@ impl AgentDaemon {
                         // The background poller answered the peer's own 0x07 since the
                         // check above. `Send` waits for that session to be confirmed.
                         Err(_) if self.session_manager.session_wire_version(peer_id).is_some() => {
+                            self.note_relay_activity();
                             self.relay_poll_notify.notify_one();
                             let _ = self.persist_peers();
                         }
@@ -3052,6 +3441,7 @@ impl AgentDaemon {
                         }
                     }
                 } else {
+                    self.note_relay_activity();
                     self.relay_poll_notify.notify_one();
                     session_ready = self.session_manager.is_session_upgraded(peer_id);
                     if session_ready {
@@ -3388,6 +3778,7 @@ impl AgentDaemon {
                                     message: format!("relay session_setup failed: {e}"),
                                 };
                             }
+                            self.note_relay_activity();
                             self.relay_poll_notify.notify_one();
                         }
                         Ok(None) => {}
@@ -3493,6 +3884,9 @@ impl AgentDaemon {
             }
         }
 
+        self.note_relay_activity();
+        self.relay_poll_notify.notify_one();
+
         let _ = self.audit.record(
             creds.pid,
             creds.uid,
@@ -3563,6 +3957,9 @@ impl AgentDaemon {
             };
         }
 
+        self.note_relay_activity();
+        self.relay_poll_notify.notify_one();
+
         let _ = self.audit.record(
             creds.pid,
             creds.uid,
@@ -3584,20 +3981,25 @@ impl AgentDaemon {
 
     /// Poll the connected HTTP v2 relay inbox under `relay_poll_lock`.
     ///
-    /// - Eliminates head-of-line handshake starvation (P1): always queries `?type=session_setup`
-    ///   with `?after_id=` pagination (up to `MAX_RELAY_POLL_PAGES`), gracefully skipping any
-    ///   `message` rows if a non-`layr0-relay` server ignores `type=`.
-    /// - When `process_data_messages == true` (called from both the background relay poller and
-    ///   `AgentOp::Recv`), eagerly decrypts `type: "message"` Wire v2 envelopes into
-    ///   `inbound_queue` while receiver indices are active (respecting `MAX_INBOUND_QUEUE`
-    ///   backpressure without ACKing when full), deferring ACKs for `FragmentBuffered` envelopes
-    ///   until full reassembly succeeds and the complete plaintext is enqueued (P2-2).
+    /// - When only handshakes are needed (`!process_wire_messages && sealed_recv_limit.is_none()`)
+    ///   or `inbound_queue` is full, queries `?type=session_setup` directly (1 GET) so handshakes
+    ///   proceed without pulling unrelated data/sealed payloads.
+    /// - Otherwise starts with a SINGLE combined `GET /v2/messages?limit=100` (omitting `type=`)
+    ///   that covers `session_setup`, `message`, and `sealed_pq_v1` in one HTTP request when the
+    ///   inbox fits in a single page (including the idle empty-inbox case).
+    /// - Eliminates head-of-line handshake starvation (P1): page 1 always processes `session_setup`
+    ///   envelopes first, and whenever `page.has_more` is `true` (100+ messages or byte-capped
+    ///   page), immediately paginates `?type=session_setup&after_id=<last_id>` before draining
+    ///   remaining `message` / `sealed_pq_v1` pages.
+    /// - Background polls (`sealed_recv_limit == None`) update `inbox_tracker` sealed-envelope
+    ///   metadata from the combined page WITHOUT decrypting, recording replay, or ACKing
+    ///   `sealed_pq_v1` envelopes (P1-3), eliminating redundant `WaitInbox` sealed polls.
     /// - Uses `POST /v2/messages/ack-batch` (up to 100 IDs per request) with automatic fallback
     ///   to bounded single ACKs (`MAX_ACKS_PER_POLL`) on HTTP 404/405 and graceful HTTP `429`
     ///   retry/deferral so junk floods never exhaust the recipient's read quota or drop
     ///   already-queued messages (P2 / P2-3).
-    /// - `sealed_from` limits step 3b to one sender; other senders' sealed envelopes stay
-    ///   un-ACKed on the relay.
+    /// - `sealed_from` limits sealed decryption to one sender; other senders' sealed envelopes
+    ///   stay un-ACKed on the relay.
     /// - Poisoned / malformed / forged / replayed envelopes are audited and ACKed so a
     ///   malicious sender can never crash the daemon, emit forged data to MCP, or permanently
     ///   wedge subsequent legitimate messages.
@@ -3606,16 +4008,17 @@ impl AgentDaemon {
         process_wire_messages: bool,
         sealed_recv_limit: Option<usize>,
         sealed_from: Option<&str>,
-    ) -> Result<usize, RelayClientError> {
+    ) -> Result<PollRelayOutcome, RelayClientError> {
         let _poll_guard = self.relay_poll_lock.lock().await;
         let Some(relay) = self.current_relay_client() else {
-            return Ok(0);
+            return Ok(PollRelayOutcome::default());
         };
 
         let mut acks_used = 0usize;
-        let mut did_fetches_used = 0usize;
+        let mut non_sealed_did_fetches = PollDidFetchState::default();
         let mut rate_limited = false;
         let mut handled = 0usize;
+        let mut discovered_sealed = false;
 
         // 1. Prune expired partial fragment entries and drain deferred ACKs within budget.
         let expired_orphans = self.pending_fragment_envelopes.lock().prune_expired();
@@ -3628,78 +4031,541 @@ impl AgentDaemon {
         self.drain_deferred_acks(&relay, &mut acks_used, &mut rate_limited)
             .await;
 
-        // 2. Always poll `type=session_setup` pages first so Wire v2 handshakes & rekeys
-        //    are NEVER starved behind 100+ unread or junk `message` / `sealed_pq_v1` envelopes.
-        if !rate_limited {
+        if rate_limited {
+            return Ok(PollRelayOutcome {
+                handled,
+                discovered_sealed: false,
+                rate_limited: true,
+            });
+        }
+
+        let queue_has_capacity = self.inbound_queue.lock().len() < MAX_INBOUND_QUEUE;
+
+        // Handshake-only poll (`op_connect`, `op_send`, non-awaiting `wait_for_relay_handshake`)
+        // or backpressured queue: query only `type=session_setup` in a single targeted pass.
+        if (!process_wire_messages && sealed_recv_limit.is_none()) || !queue_has_capacity {
             handled += self
                 .poll_relay_pages(
                     &relay,
                     Some("session_setup"),
+                    None,
                     false,
                     0,
                     None,
                     &mut acks_used,
-                    &mut did_fetches_used,
+                    &mut non_sealed_did_fetches,
                     &mut rate_limited,
                 )
                 .await?;
+            if handled > 0 {
+                self.note_relay_activity();
+            }
+            return Ok(PollRelayOutcome {
+                handled,
+                discovered_sealed: false,
+                rate_limited,
+            });
         }
 
-        // 3a. When `process_wire_messages` is enabled (background poller & `AgentOp::Recv`) and
-        //     `inbound_queue` has spare capacity, eagerly paginate and decrypt ephemeral Wire v2
-        //     `type=message` envelopes while receiver indices are active.
-        if process_wire_messages
-            && !rate_limited
-            && acks_used < MAX_ACKS_PER_POLL
-            && self.inbound_queue.lock().len() < MAX_INBOUND_QUEUE
-        {
+        // Avoid re-downloading unconsumed payloads via unfiltered `GET /v2/messages`:
+        // - Background polls switch to typed `session_setup` + `message` whenever unread
+        //   `sealed_pq_v1` OR unread unknown-`msg_type` envelopes are present (`WaitInbox` tracks
+        //   newer sealed arrivals via `after_id` cursor on `type=sealed_pq_v1`).
+        // - `Recv` (`sealed_recv_limit.is_some()`) switches to typed `session_setup` + `message` +
+        //   `sealed_pq_v1` whenever unread unknown-`msg_type` envelopes are present so repeated
+        //   `Recv` + `WaitInbox` loops (such as `layr0 wait`) never re-download unknown payloads.
+        let use_typed_reads = if sealed_recv_limit.is_none() {
+            self.has_unread_unconsumed_on_relay(relay.base_url())
+        } else {
+            self.has_unread_unknown_on_relay(relay.base_url())
+        };
+        if use_typed_reads {
+            if sealed_recv_limit.is_none() {
+                self.clear_complete_combined_poll();
+            }
             handled += self
                 .poll_relay_pages(
                     &relay,
-                    Some("message"),
-                    true,
+                    Some("session_setup"),
+                    None,
+                    false,
                     0,
                     None,
                     &mut acks_used,
-                    &mut did_fetches_used,
+                    &mut non_sealed_did_fetches,
                     &mut rate_limited,
                 )
                 .await?;
-        }
-
-        // 3b. P1-3: ONLY poll/decrypt/record-replay/ACK `type=sealed_pq_v1` inside `AgentOp::Recv`
-        //     (NEVER in background polls!), bounded by the caller's exact `Recv` limit minus any
-        //     messages already queued in `inbound_queue`. Because `sealed_pq_v1` uses persisted
-        //     custody keys, unconsumed envelopes remain safely durable on the relay across restarts!
-        if let Some(recv_limit) = sealed_recv_limit {
-            let (q_len, q_wanted) = {
-                let q = self.inbound_queue.lock();
-                let wanted = q
-                    .iter()
-                    .filter(|m| sealed_from.is_none_or(|did| did == m.from_did))
-                    .count();
-                (q.len(), wanted)
-            };
-            let sealed_budget = recv_limit
-                .saturating_sub(q_wanted)
-                .min(MAX_INBOUND_QUEUE.saturating_sub(q_len));
-            if sealed_budget > 0 && !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+            if process_wire_messages
+                && !rate_limited
+                && acks_used < MAX_ACKS_PER_POLL
+                && self.inbound_queue.lock().len() < MAX_INBOUND_QUEUE
+            {
                 handled += self
                     .poll_relay_pages(
                         &relay,
-                        Some(SEALED_PQ_V1_RELAY_TYPE),
-                        false,
-                        sealed_budget,
-                        sealed_from,
+                        Some("message"),
+                        None,
+                        true,
+                        0,
+                        None,
                         &mut acks_used,
-                        &mut did_fetches_used,
+                        &mut non_sealed_did_fetches,
+                        &mut rate_limited,
+                    )
+                    .await?;
+            }
+            if let Some(recv_limit) = sealed_recv_limit {
+                let (q_len, q_wanted) = {
+                    let q = self.inbound_queue.lock();
+                    let wanted = q
+                        .iter()
+                        .filter(|m| sealed_from.is_none_or(|did| did == m.from_did))
+                        .count();
+                    (q.len(), wanted)
+                };
+                let sealed_budget = recv_limit
+                    .saturating_sub(q_wanted)
+                    .min(MAX_INBOUND_QUEUE.saturating_sub(q_len));
+                if sealed_budget > 0 && !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+                    let mut sealed_fetch_state = self.begin_sealed_did_fetch_poll(sealed_from);
+                    let poll_res = self
+                        .poll_relay_pages(
+                            &relay,
+                            Some(SEALED_PQ_V1_RELAY_TYPE),
+                            None,
+                            false,
+                            sealed_budget,
+                            sealed_from,
+                            &mut acks_used,
+                            &mut sealed_fetch_state,
+                            &mut rate_limited,
+                        )
+                        .await;
+                    let completed_full_scan = poll_res.is_ok() && sealed_fetch_state.scanned_to_end;
+                    self.finish_sealed_did_fetch_poll(&sealed_fetch_state, completed_full_scan);
+                    handled += poll_res?;
+                }
+            }
+            if handled > 0 {
+                self.note_relay_activity();
+            }
+            return Ok(PollRelayOutcome {
+                handled,
+                discovered_sealed: false,
+                rate_limited,
+            });
+        }
+
+        // Combined single-GET page 1 (omits `type=`): covers `session_setup`, `message`, and
+        // `sealed_pq_v1` in 1 request for empty/light inboxes.
+        let Some(page) = self.poll_page_with_429_retry(&relay, None, None).await? else {
+            return Ok(PollRelayOutcome {
+                handled,
+                discovered_sealed: false,
+                rate_limited: true,
+            });
+        };
+
+        if page.messages.is_empty() && !page.has_more {
+            if sealed_recv_limit.is_none() {
+                discovered_sealed |=
+                    self.record_combined_poll_sealed(relay.base_url(), &[], true, false);
+            } else {
+                self.record_untyped_unknown_observation(relay.base_url(), true, false);
+            }
+            return Ok(PollRelayOutcome {
+                handled,
+                discovered_sealed,
+                rate_limited: false,
+            });
+        }
+
+        let last_id = page.messages.last().map(|m| m.id.clone());
+        let has_more = page.has_more;
+
+        // Partition page 1 (excluding IDs already waiting in `deferred_acks`) so we preserve exact
+        // 3-phase priority: `session_setup` -> `message` -> `sealed_pq_v1`. Unknown `msg_type`
+        // values are intentionally left un-ACKed (forward compatibility for future envelope types).
+        let mut setup_envelopes = Vec::new();
+        let mut data_envelopes = Vec::new();
+        let mut sealed_envelopes = Vec::new();
+        let mut saw_unknown_type = false;
+        {
+            let deferred = self.deferred_acks.lock();
+            for env in page.messages {
+                if deferred.contains(&env.id) {
+                    continue;
+                }
+                match env.msg_type.as_str() {
+                    "session_setup" => setup_envelopes.push(env),
+                    "message" => data_envelopes.push(env),
+                    SEALED_PQ_V1_RELAY_TYPE => sealed_envelopes.push(env),
+                    _other => {
+                        saw_unknown_type = true;
+                        tracing::debug!(
+                            msg_id = %env.id,
+                            msg_type = %env.msg_type,
+                            "skipping unknown relay message type without ACKing"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut page_acks: Vec<String> = Vec::new();
+
+        // Phase 1: Always process `session_setup` first so handshakes/rekeys complete before
+        // decrypting data messages on the same page.
+        for env in &setup_envelopes {
+            if self
+                .process_relay_session_setup(&relay, env, &mut page_acks)
+                .await
+            {
+                handled += 1;
+            }
+            if page_acks.len() >= MAX_RELAY_ACK_BATCH {
+                self.flush_acks(&relay, &mut page_acks, &mut acks_used, &mut rate_limited)
+                    .await;
+            }
+        }
+
+        // If the inbox has more than 1 page (`has_more == true`), immediately drain any remaining
+        // `session_setup` pages beyond `last_id` so handshakes are NEVER starved behind 100+
+        // `message` or `sealed_pq_v1` envelopes (P1).
+        if has_more && !rate_limited {
+            if !page_acks.is_empty() {
+                self.flush_acks(&relay, &mut page_acks, &mut acks_used, &mut rate_limited)
+                    .await;
+            }
+            if !rate_limited {
+                handled += self
+                    .poll_relay_pages(
+                        &relay,
+                        Some("session_setup"),
+                        last_id.clone(),
+                        false,
+                        0,
+                        None,
+                        &mut acks_used,
+                        &mut non_sealed_did_fetches,
                         &mut rate_limited,
                     )
                     .await?;
             }
         }
 
-        Ok(handled)
+        // Phase 2: Process Wire v2 `message` envelopes from page 1.
+        let mut stop_wire_paging = false;
+        if process_wire_messages && !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+            for env in &data_envelopes {
+                if rate_limited
+                    || (!relay.supports_batch_ack()
+                        && acks_used + page_acks.len() >= MAX_ACKS_PER_POLL)
+                    || acks_used >= MAX_ACKS_PER_POLL
+                {
+                    stop_wire_paging = true;
+                    break;
+                }
+                if self.inbound_queue.lock().len() >= MAX_INBOUND_QUEUE {
+                    tracing::warn!(
+                        max_queue = MAX_INBOUND_QUEUE,
+                        "inbound_queue full; pausing relay message drain without ACKing"
+                    );
+                    stop_wire_paging = true;
+                    break;
+                }
+                if self
+                    .pending_fragment_envelopes
+                    .lock()
+                    .contains_envelope(&env.id)
+                {
+                    continue;
+                }
+                if self.process_relay_data_message(env, &mut page_acks) {
+                    handled += 1;
+                }
+                if page_acks.len() >= MAX_RELAY_ACK_BATCH {
+                    self.flush_acks(&relay, &mut page_acks, &mut acks_used, &mut rate_limited)
+                        .await;
+                }
+            }
+        }
+
+        if has_more
+            && process_wire_messages
+            && !stop_wire_paging
+            && !rate_limited
+            && acks_used < MAX_ACKS_PER_POLL
+            && self.inbound_queue.lock().len() < MAX_INBOUND_QUEUE
+        {
+            if !page_acks.is_empty() {
+                self.flush_acks(&relay, &mut page_acks, &mut acks_used, &mut rate_limited)
+                    .await;
+            }
+            if !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+                handled += self
+                    .poll_relay_pages(
+                        &relay,
+                        Some("message"),
+                        last_id.clone(),
+                        true,
+                        0,
+                        None,
+                        &mut acks_used,
+                        &mut non_sealed_did_fetches,
+                        &mut rate_limited,
+                    )
+                    .await?;
+            }
+        }
+
+        // Phase 3: Sealed envelopes.
+        // - Background polls (`sealed_recv_limit == None`): update metadata for `WaitInbox`
+        //   without decrypting, recording replay, or ACKing (P1-3).
+        // - `AgentOp::Recv` / `RecvFrom` (`sealed_recv_limit == Some(limit)`): decrypt up to the
+        //   remaining budget AFTER Phase 2 Wire v2 messages have been enqueued.
+        match sealed_recv_limit {
+            None => {
+                discovered_sealed |= self.record_combined_poll_sealed(
+                    relay.base_url(),
+                    &sealed_envelopes,
+                    !has_more,
+                    saw_unknown_type,
+                );
+            }
+            Some(recv_limit) => {
+                self.record_untyped_unknown_observation(
+                    relay.base_url(),
+                    !has_more,
+                    saw_unknown_type,
+                );
+                let (q_len, q_wanted) = {
+                    let q = self.inbound_queue.lock();
+                    let wanted = q
+                        .iter()
+                        .filter(|m| sealed_from.is_none_or(|did| did == m.from_did))
+                        .count();
+                    (q.len(), wanted)
+                };
+                let mut sealed_budget = recv_limit
+                    .saturating_sub(q_wanted)
+                    .min(MAX_INBOUND_QUEUE.saturating_sub(q_len));
+                let mut stop_sealed_paging = false;
+                let mut staged_sealed: Vec<StagedSealedEnvelope> = Vec::new();
+
+                if sealed_budget > 0 && !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+                    let mut sealed_fetch_state = self.begin_sealed_did_fetch_poll(sealed_from);
+                    for env in &sealed_envelopes {
+                        if sealed_from.is_some_and(|did| did != env.from) {
+                            continue;
+                        }
+                        if rate_limited
+                            || (!relay.supports_batch_ack()
+                                && acks_used + page_acks.len() + staged_sealed.len()
+                                    >= MAX_ACKS_PER_POLL)
+                            || acks_used >= MAX_ACKS_PER_POLL
+                        {
+                            stop_sealed_paging = true;
+                            break;
+                        }
+                        if staged_sealed.len() >= sealed_budget {
+                            stop_sealed_paging = true;
+                            break;
+                        }
+                        if self.inbound_queue.lock().len() + staged_sealed.len()
+                            >= MAX_INBOUND_QUEUE
+                        {
+                            tracing::warn!(
+                                max_queue = MAX_INBOUND_QUEUE,
+                                "inbound_queue full; pausing relay sealed_pq_v1 drain without ACKing"
+                            );
+                            stop_sealed_paging = true;
+                            break;
+                        }
+                        self.process_relay_sealed_envelope(
+                            env,
+                            &mut page_acks,
+                            &mut staged_sealed,
+                            &mut sealed_fetch_state,
+                        )
+                        .await;
+                        if page_acks.len() + staged_sealed.len() >= MAX_RELAY_ACK_BATCH {
+                            let committed = self.commit_staged_sealed_batch(
+                                &mut staged_sealed,
+                                &mut page_acks,
+                                &mut handled,
+                                &mut stop_sealed_paging,
+                            );
+                            sealed_budget = sealed_budget.saturating_sub(committed);
+                            self.flush_acks(
+                                &relay,
+                                &mut page_acks,
+                                &mut acks_used,
+                                &mut rate_limited,
+                            )
+                            .await;
+                            if stop_sealed_paging || sealed_budget == 0 {
+                                stop_sealed_paging = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !staged_sealed.is_empty() {
+                        let committed = self.commit_staged_sealed_batch(
+                            &mut staged_sealed,
+                            &mut page_acks,
+                            &mut handled,
+                            &mut stop_sealed_paging,
+                        );
+                        sealed_budget = sealed_budget.saturating_sub(committed);
+                    }
+
+                    if has_more
+                        && sealed_budget > 0
+                        && !stop_sealed_paging
+                        && !rate_limited
+                        && acks_used < MAX_ACKS_PER_POLL
+                    {
+                        if !page_acks.is_empty() {
+                            self.flush_acks(
+                                &relay,
+                                &mut page_acks,
+                                &mut acks_used,
+                                &mut rate_limited,
+                            )
+                            .await;
+                        }
+                        if !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+                            let poll_res = self
+                                .poll_relay_pages(
+                                    &relay,
+                                    Some(SEALED_PQ_V1_RELAY_TYPE),
+                                    last_id,
+                                    false,
+                                    sealed_budget,
+                                    sealed_from,
+                                    &mut acks_used,
+                                    &mut sealed_fetch_state,
+                                    &mut rate_limited,
+                                )
+                                .await;
+                            let completed_full_scan =
+                                poll_res.is_ok() && sealed_fetch_state.scanned_to_end;
+                            self.finish_sealed_did_fetch_poll(
+                                &sealed_fetch_state,
+                                completed_full_scan,
+                            );
+                            handled += poll_res?;
+                        } else {
+                            self.finish_sealed_did_fetch_poll(&sealed_fetch_state, false);
+                        }
+                    } else {
+                        let completed_full_scan = !has_more && !stop_sealed_paging && !rate_limited;
+                        self.finish_sealed_did_fetch_poll(&sealed_fetch_state, completed_full_scan);
+                    }
+                }
+            }
+        }
+
+        if !page_acks.is_empty() && !rate_limited {
+            self.flush_acks(&relay, &mut page_acks, &mut acks_used, &mut rate_limited)
+                .await;
+        }
+
+        if handled > 0 || discovered_sealed {
+            self.note_relay_activity();
+        }
+
+        Ok(PollRelayOutcome {
+            handled,
+            discovered_sealed,
+            rate_limited,
+        })
+    }
+
+    fn begin_sealed_did_fetch_poll(&self, sealed_from: Option<&str>) -> PollDidFetchState {
+        // Snapshot queued DIDs without nesting locks, then prune any DID now satisfied by
+        // `peers_by_did` or a live `sender_key_cache` entry so stale reservations never hold
+        // back active uncached senders.
+        let snapshot: Vec<String> = self
+            .deferred_did_fetches
+            .lock()
+            .order
+            .iter()
+            .cloned()
+            .collect();
+        if !snapshot.is_empty() {
+            let mut stale = Vec::new();
+            {
+                let peers = self.peers_by_did.lock();
+                for did in &snapshot {
+                    if peers
+                        .get(did)
+                        .and_then(|e| e.mldsa65_pub.as_ref())
+                        .is_some()
+                    {
+                        stale.push(did.clone());
+                    }
+                }
+            }
+            {
+                let cache = self.sender_key_cache.lock();
+                for did in &snapshot {
+                    if cache.get(did).is_some_and(|(entry, ts)| match entry {
+                        SenderKeyCacheEntry::Verified { version_ids, .. } => {
+                            ts.elapsed() < SENDER_KEY_CACHE_TTL
+                                && self.webvh_tips.check_only(did, version_ids).is_ok()
+                        }
+                        SenderKeyCacheEntry::Negative => {
+                            ts.elapsed() < SENDER_KEY_NEGATIVE_CACHE_TTL
+                        }
+                    }) {
+                        stale.push(did.clone());
+                    }
+                }
+            }
+            if !stale.is_empty() {
+                let mut queue = self.deferred_did_fetches.lock();
+                for did in stale {
+                    queue.remove(&did);
+                }
+            }
+        }
+        let reserved = self
+            .deferred_did_fetches
+            .lock()
+            .take_reservations(MAX_SENDER_DID_FETCHES_PER_POLL, sealed_from);
+        PollDidFetchState::with_reservations(reserved)
+    }
+
+    fn finish_sealed_did_fetch_poll(
+        &self,
+        fetch_state: &PollDidFetchState,
+        completed_full_scan: bool,
+    ) {
+        if fetch_state.reserved_dids.is_empty() {
+            return;
+        }
+        let mut queue = self.deferred_did_fetches.lock();
+        if completed_full_scan {
+            // Full scan confirmed no envelopes remain for these reserved DIDs; clear any
+            // truncated-poll streak metadata cleanly.
+            for did in &fetch_state.reserved_dids {
+                queue.clear_unseen_truncated(did);
+            }
+            return;
+        }
+        // P3-A: Paging stopped early (e.g. `sealed_budget` filled, rate-limited, or transient
+        // relay error) before reaching still-reserved DIDs. Push unreached reservations to the
+        // BACK (never front) and expire them after `MAX_UNSEEN_TRUNCATED_DID_POLLS` consecutive
+        // unseen truncated polls so vanished mail cannot starve healthy uncached senders.
+        for did in &fetch_state.reserved_order {
+            if fetch_state.reserved_dids.contains(did) {
+                queue.requeue_unreached_truncated(did.clone());
+            }
+        }
     }
 
     async fn drain_deferred_acks(
@@ -3935,15 +4801,16 @@ impl AgentDaemon {
         &self,
         relay: &DaemonRelayClient,
         msg_type_filter: Option<&str>,
+        initial_after_id: Option<String>,
         process_wire_messages: bool,
         mut sealed_budget: usize,
         sealed_from: Option<&str>,
         acks_used: &mut usize,
-        did_fetches_used: &mut usize,
+        did_fetch_state: &mut PollDidFetchState,
         rate_limited: &mut bool,
     ) -> Result<usize, RelayClientError> {
         let mut handled = 0usize;
-        let mut after_id: Option<String> = None;
+        let mut after_id: Option<String> = initial_after_id;
         let processing_data = process_wire_messages || sealed_budget > 0;
 
         for _page_idx in 0..MAX_RELAY_POLL_PAGES {
@@ -3964,6 +4831,7 @@ impl AgentDaemon {
                 break;
             };
             if page.messages.is_empty() {
+                did_fetch_state.scanned_to_end = true;
                 break;
             }
 
@@ -4064,29 +4932,19 @@ impl AgentDaemon {
                             &env,
                             &mut page_acks,
                             &mut staged_sealed,
-                            did_fetches_used,
+                            did_fetch_state,
                         )
                         .await;
                     }
 
                     _other => {
-                        if processing_data {
-                            if *rate_limited
-                                || (!relay.supports_batch_ack()
-                                    && *acks_used + page_acks.len() + staged_sealed.len()
-                                        >= MAX_ACKS_PER_POLL)
-                                || *acks_used >= MAX_ACKS_PER_POLL
-                            {
-                                stop_paging = true;
-                                break;
-                            }
-                            self.record_relay_poison(
-                                &env.id,
-                                &env.from,
-                                "unknown relay message type",
-                            );
-                            Self::push_pending_ack(&mut page_acks, env.id.clone());
-                        }
+                        // Leave unknown message types un-ACKed for forward compatibility
+                        // (e.g. a future `sealed_pq_v2` envelope from a newer peer).
+                        tracing::debug!(
+                            msg_id = %env.id,
+                            msg_type = %env.msg_type,
+                            "skipping unknown relay message type without ACKing"
+                        );
                     }
                 }
 
@@ -4121,7 +4979,11 @@ impl AgentDaemon {
                     .await;
             }
 
-            if stop_paging || !page.has_more {
+            if !stop_paging && !page.has_more {
+                did_fetch_state.scanned_to_end = true;
+                break;
+            }
+            if stop_paging {
                 break;
             }
             match last_id {
@@ -4374,6 +5236,18 @@ impl AgentDaemon {
                                 false
                             }
                         }
+                    }
+                    Err(ProofNetError::RekeyGlareIgnored) => {
+                        // Local lower static X25519 key won simultaneous v2 rekey glare;
+                        // keep our `Rekeying` session and ACK the peer's concurrent rekey 0x07
+                        // without auditing an honest glare collision as relay poison.
+                        tracing::debug!(
+                            from = %env.from,
+                            id = %env.id,
+                            "ignored peer concurrent v2 rekey 0x07 glare (local static key wins initiator role)"
+                        );
+                        Self::push_pending_ack(pending_acks, env.id.clone());
+                        false
                     }
                     Err(ProofNetError::HandshakeGlareIgnored) => {
                         // Local lower static X25519 key won simultaneous-open glare;
@@ -4628,7 +5502,7 @@ impl AgentDaemon {
         env: &crate::agent::relay_http::RelayInboxEnvelope,
         pending_acks: &mut Vec<String>,
         staged_sealed: &mut Vec<StagedSealedEnvelope>,
-        did_fetches_used: &mut usize,
+        did_fetch_state: &mut PollDidFetchState,
     ) -> bool {
         // 1. Enforce allowed_peers policy before touching payload or network.
         if !matches!(
@@ -4696,12 +5570,13 @@ impl AgentDaemon {
             .and_then(|e| e.mldsa65_pub.clone());
         let (candidate_keys, pending_tip_version_ids) = match pinned_key {
             Some(pk) => {
+                did_fetch_state.release_reservation(&env.from);
                 self.sealed_transient_strikes.lock().remove(&env.id);
                 (vec![pk], None)
             }
             None => {
                 let resolution_kind = self
-                    .resolve_sender_mldsa65_keys(&env.from, did_fetches_used)
+                    .resolve_sender_mldsa65_keys(&env.from, did_fetch_state)
                     .await;
                 match resolution_kind {
                     SenderKeyResolution::Keys {
@@ -4793,10 +5668,12 @@ impl AgentDaemon {
                             self.record_relay_poison(&env.id, &env.from, reason);
                             Self::push_pending_ack(pending_acks, env.id.clone());
                         } else if is_witness {
-                            tracing::warn!(
-                                msg_id = %sanitize_audit_token(&env.id, 64),
-                                "transient required witness outage for sealed_pq_v1 sender; leaving un-acked"
-                            );
+                            if did_fetch_state.witness_warned_dids.insert(env.from.clone()) {
+                                tracing::warn!(
+                                    msg_id = %sanitize_audit_token(&env.id, 64),
+                                    "transient required witness outage for sealed_pq_v1 sender; leaving un-acked"
+                                );
+                            }
                         } else {
                             tracing::warn!(
                                 msg_id = %sanitize_audit_token(&env.id, 64),
@@ -4978,8 +5855,15 @@ impl AgentDaemon {
     async fn resolve_sender_mldsa65_keys(
         &self,
         sender_did: &str,
-        did_fetches_used: &mut usize,
+        fetch_state: &mut PollDidFetchState,
     ) -> SenderKeyResolution {
+        // 0. If this DID already hit a transient required-witness outage earlier in THIS poll
+        //    pass, reuse `TransientWitnessUnavailable` without spending fetch budget (P2-2).
+        if fetch_state.witness_unavailable_dids.contains(sender_did) {
+            fetch_state.release_reservation(sender_did);
+            return SenderKeyResolution::TransientWitnessUnavailable;
+        }
+
         // 1. Check bounded positive & negative TTL cache first (P1-2).
         //    Positive hits ALWAYS return `pending_tip_version_ids` and re-check against
         //    `webvh_tips` so retries after a tip-write failure never bypass durable pinning.
@@ -4991,6 +5875,7 @@ impl AgentDaemon {
                         if cached_at.elapsed() < SENDER_KEY_CACHE_TTL =>
                     {
                         if self.webvh_tips.check_only(sender_did, version_ids).is_ok() {
+                            fetch_state.release_reservation(sender_did);
                             return SenderKeyResolution::Keys {
                                 keys: keys.clone(),
                                 pending_tip_version_ids: Some(version_ids.clone()),
@@ -5000,6 +5885,7 @@ impl AgentDaemon {
                     SenderKeyCacheEntry::Negative
                         if cached_at.elapsed() < SENDER_KEY_NEGATIVE_CACHE_TTL =>
                     {
+                        fetch_state.release_reservation(sender_did);
                         return SenderKeyResolution::TransientCached;
                     }
                     _ => {}
@@ -5012,20 +5898,26 @@ impl AgentDaemon {
         //    BEFORE spending remote fetch budget (P2-3).
         if let Err(reason) = validate_sender_webvh_url(sender_did, self.allow_insecure_local_relay)
         {
+            fetch_state.release_reservation(sender_did);
             return SenderKeyResolution::UntrustedOrInvalid(reason);
         }
         let Ok(validated_did) = ValidatedPeerDid::parse(sender_did) else {
+            fetch_state.release_reservation(sender_did);
             return SenderKeyResolution::UntrustedOrInvalid(
                 "sealed_pq_v1 sender DID is not a valid did:webvh",
             );
         };
 
-        // 3. Enforce per-poll remote DID fetch budget so attacker-flooded uncached domains
-        //    can never monopolize `relay_poll_lock` (P1-2).
-        if *did_fetches_used >= MAX_SENDER_DID_FETCHES_PER_POLL {
+        // 3. Enforce per-poll remote DID fetch budget with fair cross-poll rotation so
+        //    attacker-flooded or failing uncached domains can never monopolize
+        //    `relay_poll_lock` or starve other first-contact senders (P1-2, P2-2).
+        if !fetch_state.try_claim_fetch(sender_did) {
+            self.deferred_did_fetches
+                .lock()
+                .push_back(sender_did.to_string());
             return SenderKeyResolution::DeferredBudget;
         }
-        *did_fetches_used += 1;
+        self.deferred_did_fetches.lock().remove(sender_did);
 
         let verified =
             match sdk_fetch_verified_did_log(&validated_did, self.allow_insecure_local_relay).await
@@ -5036,10 +5928,14 @@ impl AgentDaemon {
                     return SenderKeyResolution::TransientUnavailable;
                 }
                 Err(DidLogFetchError::WitnessUnavailable(_)) => {
-                    // P1 #4 & P2 #6: Required witness hit a transient outage (HTTP 5xx / timeout
-                    // / stalled body). Prohibit key fallback AND leave envelope unacked with
-                    // time-based strike cooldown (do not negative-cache so recovery delivers
-                    // immediately on the next poll).
+                    // P1 #4, P2 #6 & P2-2: Required witness hit a transient outage (HTTP 5xx /
+                    // timeout / stalled body). Memoize for the rest of THIS poll pass so
+                    // additional queued envelopes from the same sender do not burn fetch budget,
+                    // while prohibiting key fallback and avoiding cross-poll negative caching so
+                    // recovery delivers immediately on the next poll.
+                    fetch_state
+                        .witness_unavailable_dids
+                        .insert(sender_did.to_string());
                     return SenderKeyResolution::TransientWitnessUnavailable;
                 }
                 Err(DidLogFetchError::Blocked(_)) => {
@@ -5985,17 +6881,42 @@ impl AgentDaemon {
             wall_now,
         )?;
 
-        for log in &merged {
-            self.apply_verified_did_log(log.did(), log, true)
-                .map_err(|e| match e {
-                    WebvhApplyError::PinViolation(msg) => ("WEBVH_PIN_VIOLATION".to_string(), msg),
-                    WebvhApplyError::PersistenceFailed(msg) => {
-                        ("PERSISTENCE_FAILED".to_string(), msg)
+        // P2-1 / P2-A: Scope returned logs and `WEBVH_PIN_VIOLATION` failures strictly to
+        // `needed_dids`, while still applying unrelated verified logs best-effort so valid
+        // rotations, key withdrawals, and deactivation tombstones in `<state_dir>/did_logs/`
+        // still retire registered peers. Persistence failures always fail closed.
+        let needed_set: HashSet<&str> = needed_dids.iter().map(String::as_str).collect();
+        let mut scoped_logs = Vec::with_capacity(needed_set.len());
+        for log in merged {
+            if needed_set.contains(log.did()) {
+                self.apply_verified_did_log(log.did(), &log, true)
+                    .map_err(|e| match e {
+                        WebvhApplyError::PinViolation(msg) => {
+                            ("WEBVH_PIN_VIOLATION".to_string(), msg)
+                        }
+                        WebvhApplyError::PersistenceFailed(msg) => {
+                            ("PERSISTENCE_FAILED".to_string(), msg)
+                        }
+                    })?;
+                scoped_logs.push(log);
+            } else {
+                match self.apply_verified_did_log(log.did(), &log, true) {
+                    Ok(()) => {}
+                    Err(WebvhApplyError::PinViolation(msg)) => {
+                        tracing::warn!(
+                            did = %sanitize_audit_token(log.did(), 160),
+                            error = %sanitize_audit_token(&msg, 200),
+                            "ignoring stale unrelated did_log outside needed_dids"
+                        );
                     }
-                })?;
+                    Err(WebvhApplyError::PersistenceFailed(msg)) => {
+                        return Err(("PERSISTENCE_FAILED".to_string(), msg));
+                    }
+                }
+            }
         }
 
-        Ok(merged)
+        Ok(scoped_logs)
     }
 
     fn op_get_owner_delegation(&self, creds: PeerCredentials) -> AgentResponse {
@@ -7083,6 +8004,9 @@ impl DaemonHandle {
 
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
+        self.daemon
+            .background_relay_poller_running
+            .store(false, Ordering::Release);
         for task in self.tasks {
             task.abort();
             let _ = task.await;
@@ -9107,9 +10031,9 @@ mod tests {
         );
 
         // 1. Resolve unpinned sender at v2 -> authenticate & persist tip into webvh_tips.cbor.
-        let mut fetches = 0usize;
+        let mut fetch_state = PollDidFetchState::default();
         let res = daemon
-            .resolve_sender_mldsa65_keys(&sender_did, &mut fetches)
+            .resolve_sender_mldsa65_keys(&sender_did, &mut fetch_state)
             .await;
         let pending_ids = match res {
             SenderKeyResolution::Keys {
@@ -9143,9 +10067,9 @@ mod tests {
             daemon.webvh_tips.get(&sender_did),
             Some((2, e2.version_id.clone()))
         );
-        let mut fetches = 0usize;
+        let mut fetch_state = PollDidFetchState::default();
         let rollback_res = daemon
-            .resolve_sender_mldsa65_keys(&sender_did, &mut fetches)
+            .resolve_sender_mldsa65_keys(&sender_did, &mut fetch_state)
             .await;
         assert!(
             matches!(rollback_res, SenderKeyResolution::UntrustedOrInvalid(_)),
@@ -9527,10 +10451,10 @@ mod tests {
         cfg2.accept_weak_custody = true;
         cfg2.allow_insecure_local_relay = true;
         let daemon2 = AgentDaemon::start(cfg2).await.unwrap();
-        let mut fetches = 0usize;
+        let mut fetch_state = PollDidFetchState::default();
         assert!(matches!(
             daemon2
-                .resolve_sender_mldsa65_keys(&sender_did, &mut fetches)
+                .resolve_sender_mldsa65_keys(&sender_did, &mut fetch_state)
                 .await,
             SenderKeyResolution::UntrustedOrInvalid(_)
         ));
@@ -13866,5 +14790,1246 @@ mod tests {
                 "use_ensure_peer={use_ensure_peer}: transport-only v2 registration must succeed, got {transport_ok:?}"
             );
         }
+    }
+
+    /// P2-1 regression test: `resolve_did_logs_for_dids` MUST scope monotonic pin enforcement
+    /// strictly to `needed_dids`. If `<state_dir>/did_logs/` contains a stale v1 file for DID A
+    /// while the daemon has pinned DID A at v2, delegation and approval checks for an unrelated
+    /// owner B MUST succeed cleanly, while checks for DID A itself MUST still fail closed with
+    /// `WEBVH_PIN_VIOLATION`.
+    #[tokio::test]
+    async fn resolve_did_logs_scopes_pin_checks_to_needed_dids_ignoring_stale_unrelated_files() {
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::delegation_v1::{
+            compute_action_digest_v1, compute_delegation_digest_v1, sign_approval_v1,
+            sign_delegation_v1, DelegationScopeV1, UnsignedApprovalV1, UnsignedDelegationV1,
+        };
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "verifier".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        // Owner A: v1 -> v2 key rotation. Daemon will pin A at v2, while `did_logs/owner-a.jsonl`
+        // holds a stale v1 snapshot.
+        let owner_a_x = *IdentityKeypair::generate().public_key();
+        let owner_a_kp_v1 = MlDsa65KeyPair::generate().unwrap();
+        let owner_a_kp_v2 = MlDsa65KeyPair::generate().unwrap();
+        let a_k1 = PreRotatedUpdateKey::generate();
+        let a_k2 = PreRotatedUpdateKey::generate();
+        let a_k3 = PreRotatedUpdateKey::generate();
+        let a_state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:127.0.0.1%3A9:owners:owner-a",
+            owner_a_kp_v1.public_key(),
+            owner_a_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (owner_a_did, a_e1, _) =
+            create_initial_entry(&a_state1, a_k1, &a_k2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        let a_state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &owner_a_did,
+            owner_a_kp_v2.public_key(),
+            owner_a_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let a_e2 = create_update_entry(
+            &a_e1.version_id,
+            &a_state2,
+            a_k2,
+            &a_k3,
+            "2026-12-08T10:05:00Z",
+        )
+        .unwrap();
+        let owner_a_jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&a_e1)).unwrap();
+
+        // Owner B: unrelated valid v1 owner in `did_logs/owner-b.jsonl`.
+        let owner_b_x = *IdentityKeypair::generate().public_key();
+        let owner_b_kp = MlDsa65KeyPair::generate().unwrap();
+        let b_k1 = PreRotatedUpdateKey::generate();
+        let b_k2 = PreRotatedUpdateKey::generate();
+        let b_state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:127.0.0.1%3A9:owners:owner-b",
+            owner_b_kp.public_key(),
+            owner_b_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (owner_b_did, b_e1, _) =
+            create_initial_entry(&b_state1, b_k1, &b_k2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        let owner_b_jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&b_e1)).unwrap();
+
+        let did_logs_dir = dir.path().join(crate::agent::owner_auth::DID_LOGS_DIRNAME);
+        fs::create_dir_all(&did_logs_dir).unwrap();
+        fs::write(did_logs_dir.join("owner-a.jsonl"), &owner_a_jsonl_v1).unwrap();
+        fs::write(did_logs_dir.join("owner-b.jsonl"), &owner_b_jsonl_v1).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("trusted_owner_roots = [\"{owner_a_did}\", \"{owner_b_did}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+
+        // Pin Owner A at v2 in durable `webvh_tips.cbor` while `did_logs/owner-a.jsonl` stays v1.
+        daemon
+            .webvh_tips
+            .check_and_persist(
+                daemon.state_dir(),
+                &owner_a_did,
+                &[a_e1.version_id.clone(), a_e2.version_id.clone()],
+                TipUpdateOptions::default(),
+                &HashSet::new(),
+            )
+            .expect("pin owner A at v2");
+
+        // Direct resolver check: resolving ONLY owner B returns ONLY owner B's log cleanly.
+        let resolved_b = daemon
+            .resolve_did_logs_for_dids(
+                std::slice::from_ref(&owner_b_did),
+                &[],
+                Utc::now().timestamp(),
+            )
+            .await
+            .expect("unrelated stale owner-a.jsonl must not fail owner B resolution");
+        assert_eq!(resolved_b.len(), 1);
+        assert_eq!(resolved_b[0].did(), owner_b_did);
+
+        let now = Utc::now().timestamp().max(0) as u64;
+        let subject_did = daemon.identity.read().await.did().to_string();
+        let action_payload = serde_json::json!({
+            "deal_id": "deal-scope-001",
+            "amount_minor": 5000,
+            "currency": "USD"
+        });
+        let action_digest = compute_action_digest_v1(&action_payload).unwrap();
+
+        let make_delegation_and_approval = |owner_did: &str, kp: &MlDsa65KeyPair, tag: &str| {
+            let dlg = sign_delegation_v1(
+                &UnsignedDelegationV1 {
+                    id: format!("01JQX7W3K9M2N4P5Q6R7S8T9{tag}"),
+                    issuer: owner_did.to_string(),
+                    subject: subject_did.clone(),
+                    scopes: vec![DelegationScopeV1 {
+                        capability: "deal:commit".into(),
+                        requires_approval: true,
+                        max_amount_minor: Some(100_000),
+                        currency: Some("USD".into()),
+                        max_per_hour: Some(10),
+                        max_per_day: Some(50),
+                    }],
+                    not_before: now - 60,
+                    expires_at: now + 3600,
+                    prf: None,
+                },
+                kp,
+                true,
+            )
+            .unwrap();
+            let dlg_digest = compute_delegation_digest_v1(&dlg);
+            let appr = sign_approval_v1(
+                &UnsignedApprovalV1 {
+                    id: format!("01JQX7W3K9M2N4P5Q6R7S8TA{tag}"),
+                    owner_did: owner_did.to_string(),
+                    agent_did: subject_did.clone(),
+                    delegation_digest: dlg_digest,
+                    action_kind: "deal:commit".into(),
+                    action_digest: action_digest.clone(),
+                    issued_at: now - 10,
+                    expires_at: now + 600,
+                    nonce: format!("nonce-scope-test-000-{tag}"),
+                },
+                kp,
+                true,
+            )
+            .unwrap();
+            (
+                serde_json::to_string(&dlg.to_json_value()).unwrap(),
+                serde_json::to_string(&appr.to_json_value()).unwrap(),
+            )
+        };
+
+        let (b_dlg_json, b_appr_json) =
+            make_delegation_and_approval(&owner_b_did, &owner_b_kp, "B1");
+        let (a_dlg_json, a_appr_json) =
+            make_delegation_and_approval(&owner_a_did, &owner_a_kp_v1, "A1");
+
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // 1. Owner B delegation & approval MUST succeed despite stale unrelated owner-a.jsonl.
+        let b_dlg_resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::VerifyDelegationV1 {
+                    leaf_json: b_dlg_json.clone(),
+                    parents_json: Vec::new(),
+                    did_logs: Vec::new(),
+                    expected_subject: Some(subject_did.clone()),
+                    expected_owner_did: Some(owner_b_did.clone()),
+                    clock_skew_secs: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(b_dlg_resp, AgentResponse::DelegationVerified { .. }),
+            "owner B delegation must succeed with stale unrelated owner-a.jsonl, got {b_dlg_resp:?}"
+        );
+
+        let b_appr_resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::VerifyApprovalV1 {
+                    approval_json: b_appr_json,
+                    leaf_json: b_dlg_json,
+                    parents_json: Vec::new(),
+                    did_logs: Vec::new(),
+                    action_kind: "deal:commit".into(),
+                    action_digest: Some(action_digest.clone()),
+                    action_payload_json: None,
+                    expected_agent_did: Some(subject_did.clone()),
+                    expected_owner_did: Some(owner_b_did.clone()),
+                    action_resource: None,
+                    action_amount_minor: Some(5000),
+                    action_currency: Some("USD".into()),
+                    clock_skew_secs: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(b_appr_resp, AgentResponse::ApprovalVerified { .. }),
+            "owner B approval must succeed with stale unrelated owner-a.jsonl, got {b_appr_resp:?}"
+        );
+
+        // 2. Owner A delegation & approval MUST still fail closed with WEBVH_PIN_VIOLATION!
+        let a_dlg_resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::VerifyDelegationV1 {
+                    leaf_json: a_dlg_json.clone(),
+                    parents_json: Vec::new(),
+                    did_logs: Vec::new(),
+                    expected_subject: Some(subject_did.clone()),
+                    expected_owner_did: Some(owner_a_did.clone()),
+                    clock_skew_secs: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&a_dlg_resp, AgentResponse::Error { code, .. } if code == "WEBVH_PIN_VIOLATION"),
+            "owner A delegation must fail closed with WEBVH_PIN_VIOLATION, got {a_dlg_resp:?}"
+        );
+
+        let a_appr_resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::VerifyApprovalV1 {
+                    approval_json: a_appr_json,
+                    leaf_json: a_dlg_json,
+                    parents_json: Vec::new(),
+                    did_logs: Vec::new(),
+                    action_kind: "deal:commit".into(),
+                    action_digest: Some(action_digest),
+                    action_payload_json: None,
+                    expected_agent_did: Some(subject_did),
+                    expected_owner_did: Some(owner_a_did),
+                    action_resource: None,
+                    action_amount_minor: Some(5000),
+                    action_currency: Some("USD".into()),
+                    clock_skew_secs: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&a_appr_resp, AgentResponse::Error { code, .. } if code == "WEBVH_PIN_VIOLATION"),
+            "owner A approval must fail closed with WEBVH_PIN_VIOLATION, got {a_appr_resp:?}"
+        );
+    }
+
+    /// P2-2(a) regression test: a failing sender with 5 queued sealed envelopes whose
+    /// `did-witness.json` returns HTTP 500 MUST consume only 1 remote DID fetch budget unit
+    /// during the poll (memoized per DID for the rest of the poll pass), letting a healthy 2nd
+    /// sender succeed and deliver in the SAME poll, and recovering immediately on the next poll.
+    #[tokio::test]
+    async fn witness_unavailable_memoized_per_did_within_poll_preserves_budget_for_healthy_sender()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sign_eddsa_jcs_2022, PreRotatedUpdateKey,
+            WitnessDescriptor, WitnessFileEntry, WitnessParameter,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "recipient".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let make_witnessed_sender = |slug: &str| {
+            let w = SigningIdentity::generate();
+            let wp = WitnessParameter {
+                threshold: 1,
+                witnesses: vec![WitnessDescriptor {
+                    id: w.to_did_key(),
+                    weight: 1,
+                }],
+            };
+            let x = *IdentityKeypair::generate().public_key();
+            let mldsa = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &format!("did:webvh:{{SCID}}:127.0.0.1%3A{port}:agents:{slug}"),
+                mldsa.public_key(),
+                x.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, Some(wp))
+                    .unwrap();
+            let jsonl = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let wit_doc = serde_json::json!({ "versionId": e1.version_id });
+            let wit_proof = serde_json::to_value(
+                sign_eddsa_jcs_2022(&w, &wit_doc, "2026-12-08T10:00:01Z").unwrap(),
+            )
+            .unwrap();
+            let wit_json = serde_json::to_string(&vec![WitnessFileEntry {
+                version_id: e1.version_id.clone(),
+                proof: vec![wit_proof],
+            }])
+            .unwrap();
+            (did, mldsa, jsonl.into_bytes(), wit_json.into_bytes())
+        };
+
+        let (did_a, kp_a, log_a, wit_a) = make_witnessed_sender("memo-fail-a");
+        let (did_b, kp_b, log_b, wit_b) = make_witnessed_sender("memo-healthy-b");
+
+        let a_witness_down = Arc::new(AtomicBool::new(true));
+        let a_witness_hits = Arc::new(AtomicUsize::new(0));
+        let a_down_srv = Arc::clone(&a_witness_down);
+        let a_hits_srv = Arc::clone(&a_witness_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let log_a = log_a.clone();
+                let wit_a = wit_a.clone();
+                let log_b = log_b.clone();
+                let wit_b = wit_b.clone();
+                let a_down = Arc::clone(&a_down_srv);
+                let a_hits = Arc::clone(&a_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, body) = match path {
+                        "/agents/memo-fail-a/did.jsonl" => ("200 OK", log_a),
+                        "/agents/memo-fail-a/did-witness.json" => {
+                            a_hits.fetch_add(1, Ordering::SeqCst);
+                            if a_down.load(Ordering::SeqCst) {
+                                ("500 Internal Server Error", b"witness outage".to_vec())
+                            } else {
+                                ("200 OK", wit_a)
+                            }
+                        }
+                        "/agents/memo-healthy-b/did.jsonl" => ("200 OK", log_b),
+                        "/agents/memo-healthy-b/did-witness.json" => ("200 OK", wit_b),
+                        _ => ("404 Not Found", b"nope".to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let (relay_url, relay_inbox, relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{did_a}\", \"{did_b}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        cfg.relay_url = Some(relay_url);
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let now = Utc::now().timestamp().max(0) as u64;
+
+        // Queue 5 envelopes from failing sender A ahead of 1 envelope from healthy sender B.
+        for i in 1..=5 {
+            let env_a = seal_envelope(
+                &did_a,
+                &kp_a,
+                SealedRecipient {
+                    did: &recip_did,
+                    x25519_pk: &recip_x,
+                    mlkem768_pk: &recip_mlkem,
+                },
+                format!("from-a-{i}").as_bytes(),
+                now,
+                DEFAULT_SEALED_TTL_SECS,
+            )
+            .unwrap();
+            relay_inbox.lock().push((
+                format!("msg-a-{i}"),
+                did_a.clone(),
+                BASE64_STANDARD.encode(env_a.to_cbor().unwrap()),
+            ));
+        }
+        let env_b = seal_envelope(
+            &did_b,
+            &kp_b,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"from-b-healthy",
+            now,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        relay_inbox.lock().push((
+            "msg-b-1".to_string(),
+            did_b.clone(),
+            BASE64_STANDARD.encode(env_b.to_cbor().unwrap()),
+        ));
+
+        // Poll 1: A consumes only 1 fetch unit (memoized for envelopes 2..5), so healthy B
+        // receives the 2nd fetch unit and delivers in the SAME poll!
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => {
+                assert_eq!(messages.len(), 1, "healthy sender B must deliver in Poll 1");
+                assert_eq!(messages[0].from_did, did_b);
+                assert_eq!(messages[0].payload, b"from-b-healthy");
+            }
+            other => panic!("expected Received(1), got {other:?}"),
+        }
+        assert_eq!(
+            a_witness_hits.load(Ordering::SeqCst),
+            1,
+            "failing sender A with 5 queued envelopes must spend only 1 witness fetch in Poll 1"
+        );
+        assert_eq!(
+            relay_acked.lock().as_slice(),
+            &["msg-b-1".to_string()],
+            "only healthy B's envelope must be ACKed; all 5 of A's envelopes stay durable"
+        );
+
+        // Poll 2 after A's witness recovers: no cross-poll negative cache, so all 5 deliver!
+        a_witness_down.store(false, Ordering::SeqCst);
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => {
+                assert_eq!(
+                    messages.len(),
+                    5,
+                    "all 5 envelopes from sender A must deliver immediately on witness recovery"
+                );
+                assert!(messages.iter().all(|m| m.from_did == did_a));
+            }
+            other => panic!("expected Received(5), got {other:?}"),
+        }
+    }
+
+    /// P2-2(b) regression test: 2 failing DIDs with 1 envelope each queued ahead of a healthy
+    /// 3rd sender (and 3 failing DIDs ahead of a healthy 4th sender) MUST NOT permanently starve
+    /// the healthy sender across consecutive polls because deferred DIDs rotate fairly for the
+    /// `MAX_SENDER_DID_FETCHES_PER_POLL` (2) budget.
+    #[tokio::test]
+    async fn fair_did_fetch_budget_rotation_prevents_two_failing_senders_starving_third_sender() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sign_eddsa_jcs_2022, PreRotatedUpdateKey,
+            WitnessDescriptor, WitnessFileEntry, WitnessParameter,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "recipient".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let make_witnessed_sender = |slug: &str| {
+            let w = SigningIdentity::generate();
+            let wp = WitnessParameter {
+                threshold: 1,
+                witnesses: vec![WitnessDescriptor {
+                    id: w.to_did_key(),
+                    weight: 1,
+                }],
+            };
+            let x = *IdentityKeypair::generate().public_key();
+            let mldsa = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &format!("did:webvh:{{SCID}}:127.0.0.1%3A{port}:agents:{slug}"),
+                mldsa.public_key(),
+                x.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, Some(wp))
+                    .unwrap();
+            let jsonl = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let wit_doc = serde_json::json!({ "versionId": e1.version_id });
+            let wit_proof = serde_json::to_value(
+                sign_eddsa_jcs_2022(&w, &wit_doc, "2026-12-08T10:00:01Z").unwrap(),
+            )
+            .unwrap();
+            let wit_json = serde_json::to_string(&vec![WitnessFileEntry {
+                version_id: e1.version_id.clone(),
+                proof: vec![wit_proof],
+            }])
+            .unwrap();
+            (did, mldsa, jsonl.into_bytes(), wit_json.into_bytes())
+        };
+
+        let (did_a, kp_a, log_a, _wit_a) = make_witnessed_sender("rot-fail-a");
+        let (did_b, kp_b, log_b, _wit_b) = make_witnessed_sender("rot-fail-b");
+        let (did_c, kp_c, log_c, wit_c) = make_witnessed_sender("rot-healthy-c");
+        let (did_d, kp_d, log_d, _wit_d) = make_witnessed_sender("rot-fail-d");
+        let (did_e, kp_e, log_e, wit_e) = make_witnessed_sender("rot-healthy-e");
+
+        let c_hits = Arc::new(AtomicUsize::new(0));
+        let c_hits_srv = Arc::clone(&c_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let log_a = log_a.clone();
+                let log_b = log_b.clone();
+                let log_c = log_c.clone();
+                let wit_c = wit_c.clone();
+                let log_d = log_d.clone();
+                let log_e = log_e.clone();
+                let wit_e = wit_e.clone();
+                let c_hits = Arc::clone(&c_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, body) = match path {
+                        "/agents/rot-fail-a/did.jsonl" => ("200 OK", log_a),
+                        "/agents/rot-fail-a/did-witness.json" => {
+                            ("500 Internal Server Error", b"a witness down".to_vec())
+                        }
+                        "/agents/rot-fail-b/did.jsonl" => ("200 OK", log_b),
+                        "/agents/rot-fail-b/did-witness.json" => {
+                            ("500 Internal Server Error", b"b witness down".to_vec())
+                        }
+                        "/agents/rot-healthy-c/did.jsonl" => {
+                            c_hits.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", log_c)
+                        }
+                        "/agents/rot-healthy-c/did-witness.json" => ("200 OK", wit_c),
+                        "/agents/rot-fail-d/did.jsonl" => ("200 OK", log_d),
+                        "/agents/rot-fail-d/did-witness.json" => {
+                            ("500 Internal Server Error", b"d witness down".to_vec())
+                        }
+                        "/agents/rot-healthy-e/did.jsonl" => ("200 OK", log_e),
+                        "/agents/rot-healthy-e/did-witness.json" => ("200 OK", wit_e),
+                        _ => ("404 Not Found", b"nope".to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let (relay_url, relay_inbox, relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!(
+                "allowed_peers = [\"{did_a}\", \"{did_b}\", \"{did_c}\", \"{did_d}\", \"{did_e}\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        cfg.relay_url = Some(relay_url);
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let now = Utc::now().timestamp().max(0) as u64;
+        let push_sealed = |msg_id: &str, sender_did: &str, kp: &MlDsa65KeyPair, body: &[u8]| {
+            let env = seal_envelope(
+                sender_did,
+                kp,
+                SealedRecipient {
+                    did: &recip_did,
+                    x25519_pk: &recip_x,
+                    mlkem768_pk: &recip_mlkem,
+                },
+                body,
+                now,
+                DEFAULT_SEALED_TTL_SECS,
+            )
+            .unwrap();
+            relay_inbox.lock().push((
+                msg_id.to_string(),
+                sender_did.to_string(),
+                BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+            ));
+        };
+
+        // Phase 1: 2 failing senders (A, B) ahead of healthy 3rd sender (C).
+        push_sealed("msg-rot-a", &did_a, &kp_a, b"from-a");
+        push_sealed("msg-rot-b", &did_b, &kp_b, b"from-b");
+        push_sealed("msg-rot-c", &did_c, &kp_c, b"from-c-healthy");
+
+        // Poll 1: A and B spend the 2-fetch budget; C is deferred without losing mail.
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => assert!(messages.is_empty()),
+            other => panic!("expected Received(0) on Poll 1, got {other:?}"),
+        }
+        assert_eq!(c_hits.load(Ordering::SeqCst), 0);
+        assert!(relay_acked.lock().is_empty());
+
+        // Poll 2: C is prioritized from the deferred queue and MUST succeed despite A & B
+        // remaining first in fixed relay inbox order!
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => {
+                assert_eq!(
+                    messages.len(),
+                    1,
+                    "healthy 3rd sender C must deliver on Poll 2"
+                );
+                assert_eq!(messages[0].from_did, did_c);
+                assert_eq!(messages[0].payload, b"from-c-healthy");
+            }
+            other => panic!("expected Received(1) on Poll 2, got {other:?}"),
+        }
+        assert_eq!(relay_acked.lock().as_slice(), &["msg-rot-c".to_string()]);
+
+        // Phase 2: Add a 3rd failing sender D ahead of healthy 4th sender E while A & B remain
+        // failing in the inbox -> E MUST still deliver within 2 polls via FIFO rotation.
+        push_sealed("msg-rot-d", &did_d, &kp_d, b"from-d");
+        push_sealed("msg-rot-e", &did_e, &kp_e, b"from-e-healthy");
+
+        let mut e_delivered = false;
+        for _ in 0..3 {
+            match daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await
+            {
+                AgentResponse::Received { messages } => {
+                    if messages
+                        .iter()
+                        .any(|m| m.from_did == did_e && m.payload == b"from-e-healthy")
+                    {
+                        e_delivered = true;
+                        break;
+                    }
+                }
+                other => panic!("expected Received, got {other:?}"),
+            }
+        }
+        assert!(
+            e_delivered,
+            "healthy sender E behind 3 failing senders (A, B, D) must deliver via fair rotation"
+        );
+    }
+
+    /// P2-A regression test: when peer A is registered at v1 and `<state_dir>/did_logs/` holds
+    /// peer A's signed v2 deactivation tombstone, resolving an unrelated owner B MUST succeed
+    /// (returning only B's log) AND still apply A's verified deactivation so peer A is retired
+    /// from `peers_by_did` with stored tip seq=2 deactivated.
+    #[tokio::test]
+    async fn resolve_did_logs_applies_unrelated_deactivation_retiring_registered_peer() {
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, PreRotatedUpdateKey, WebvhLogEntry,
+            WebvhParameters,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "verifier".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        // Peer A: v1 active -> v2 signed deactivation tombstone.
+        let xa = *IdentityKeypair::generate().public_key();
+        let mldsa_a = MlDsa65KeyPair::generate().unwrap();
+        let ka1 = PreRotatedUpdateKey::generate();
+        let ka2 = PreRotatedUpdateKey::generate();
+        let state_a1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:deact-peer-a",
+            mldsa_a.public_key(),
+            xa.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_a_did, ea1, _) =
+            create_initial_entry(&state_a1, ka1, &ka2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        let deact_params = WebvhParameters {
+            method: None,
+            scid: None,
+            update_keys: Some(vec![ka2.multikey()]),
+            next_key_hashes: Some(vec![]),
+            witness: None,
+            watchers: None,
+            portable: None,
+            deactivated: Some(true),
+            ttl: None,
+        };
+        let deact_hash_doc = serde_json::json!({
+            "versionId": ea1.version_id,
+            "versionTime": "2026-12-08T10:05:00Z",
+            "parameters": deact_params,
+            "state": ea1.state,
+        });
+        let deact_hash = layr0_sdk::webvh::compute_jcs_entry_hash(&deact_hash_doc).unwrap();
+        let deact_vid = format!("2-{deact_hash}");
+        let deact_sign_doc = serde_json::json!({
+            "versionId": deact_vid,
+            "versionTime": "2026-12-08T10:05:00Z",
+            "parameters": deact_params,
+            "state": ea1.state,
+        });
+        let deact_proof = serde_json::to_value(
+            ka2.consume_to_sign(&deact_sign_doc, "2026-12-08T10:05:00Z")
+                .unwrap(),
+        )
+        .unwrap();
+        let ea2 = WebvhLogEntry {
+            version_id: deact_vid.clone(),
+            version_time: "2026-12-08T10:05:00Z".to_string(),
+            parameters: deact_params,
+            state: ea1.state.clone(),
+            proof: vec![deact_proof],
+        };
+        let peer_a_jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&ea1)).unwrap();
+        let peer_a_jsonl_v2_deact = serialize_did_jsonl(&[ea1, ea2]).unwrap();
+
+        // Owner B: unrelated active v1 owner in `<state_dir>/did_logs/`.
+        let xb = *IdentityKeypair::generate().public_key();
+        let mldsa_b = MlDsa65KeyPair::generate().unwrap();
+        let kb1 = PreRotatedUpdateKey::generate();
+        let kb2 = PreRotatedUpdateKey::generate();
+        let state_b1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:owners:owner-b",
+            mldsa_b.public_key(),
+            xb.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (owner_b_did, eb1, _) =
+            create_initial_entry(&state_b1, kb1, &kb2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        let owner_b_jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&eb1)).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!(
+                "allowed_peers = [\"{peer_a_did}\"]\ntrusted_owner_roots = [\"{owner_b_did}\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // 1. Register peer A at v1 via verified did:webvh Connect.
+        let conn = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_a_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(xa.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: Some(
+                        BASE64_STANDARD.encode(mldsa_a.public_key().as_bytes()),
+                    ),
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: peer_a_jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(conn, AgentResponse::Connected { .. }),
+            "registering peer A at v1 must succeed, got {conn:?}"
+        );
+        assert!(daemon.peers_by_did.lock().contains_key(&peer_a_did));
+        let tip_before = daemon.webvh_tips.get_record(&peer_a_did).unwrap();
+        assert_eq!(tip_before.last_seq, 1);
+        assert!(!tip_before.deactivated);
+
+        // 2. Place peer A's signed v2 deactivation and owner B's v1 log in `<state_dir>/did_logs/`.
+        let did_logs_dir = dir.path().join(crate::agent::owner_auth::DID_LOGS_DIRNAME);
+        fs::create_dir_all(&did_logs_dir).unwrap();
+        fs::write(did_logs_dir.join("peer-a.jsonl"), &peer_a_jsonl_v2_deact).unwrap();
+        fs::write(did_logs_dir.join("owner-b.jsonl"), &owner_b_jsonl_v1).unwrap();
+
+        // 3. Resolve ONLY unrelated owner B -> B succeeds (only B returned), AND peer A's
+        //    verified v2 deactivation retires peer A and persists tip seq=2 deactivated!
+        let resolved_b = daemon
+            .resolve_did_logs_for_dids(
+                std::slice::from_ref(&owner_b_did),
+                &[],
+                Utc::now().timestamp(),
+            )
+            .await
+            .expect("resolving unrelated owner B must succeed");
+        assert_eq!(resolved_b.len(), 1);
+        assert_eq!(resolved_b[0].did(), owner_b_did);
+
+        assert!(
+            !daemon.peers_by_did.lock().contains_key(&peer_a_did),
+            "peer A must be retired from peers_by_did when its signed v2 deactivation is observed"
+        );
+        let tip_after = daemon.webvh_tips.get_record(&peer_a_did).unwrap();
+        assert_eq!(tip_after.last_seq, 2);
+        assert_eq!(tip_after.last_version_id, deact_vid);
+        assert!(
+            tip_after.deactivated,
+            "peer A stored tip must be marked deactivated at seq=2"
+        );
+    }
+
+    /// P3-A regression test: vanished reserved DIDs under persistent truncated polls MUST NOT
+    /// lock out healthy uncached senders, and MUST expire after `MAX_UNSEEN_TRUNCATED_DID_POLLS`.
+    #[tokio::test]
+    async fn vanished_reservations_do_not_starve_healthy_sender_under_truncated_polls() {
+        let (_dir, daemon) = test_daemon().await;
+        let vanished_1 = "did:webvh:vanished1:example.test:agents:v1";
+        let vanished_2 = "did:webvh:vanished2:example.test:agents:v2";
+        let healthy = "did:webvh:healthy:example.test:agents:h1";
+
+        {
+            let mut q = daemon.deferred_did_fetches.lock();
+            q.push_back(vanished_1.to_string());
+            q.push_back(vanished_2.to_string());
+        }
+
+        // Poll 1 (truncated): both vanished DIDs are reserved; healthy DID is deferred to queue.
+        let mut p1 = daemon.begin_sealed_did_fetch_poll(None);
+        assert!(!p1.try_claim_fetch(healthy));
+        daemon
+            .deferred_did_fetches
+            .lock()
+            .push_back(healthy.to_string());
+        daemon.finish_sealed_did_fetch_poll(&p1, false);
+
+        // Poll 2 (truncated): vanished DIDs rotated to BACK, so healthy DID is reserved and
+        // MUST claim fetch budget immediately on Poll 2!
+        let mut p2 = daemon.begin_sealed_did_fetch_poll(None);
+        assert!(
+            p2.try_claim_fetch(healthy),
+            "healthy uncached sender must not be starved by vanished reservations under truncated polls"
+        );
+        daemon.deferred_did_fetches.lock().remove(healthy);
+        daemon.finish_sealed_did_fetch_poll(&p2, false);
+
+        // After enough truncated polls without vanished_1/vanished_2 appearing, both expire.
+        for _ in 0..=MAX_UNSEEN_TRUNCATED_DID_POLLS {
+            let state = daemon.begin_sealed_did_fetch_poll(None);
+            daemon.finish_sealed_did_fetch_poll(&state, false);
+        }
+        let q = daemon.deferred_did_fetches.lock();
+        assert!(
+            q.order.is_empty() && q.unseen_truncated_polls.is_empty(),
+            "vanished reservations must expire cleanly after MAX_UNSEEN_TRUNCATED_DID_POLLS"
+        );
+    }
+
+    #[test]
+    fn relay_poll_backoff_transitions_and_caps() {
+        let fast = Duration::from_millis(500);
+        let ceiling = Duration::from_secs(15);
+        let active_window = Duration::from_secs(30);
+        let mut backoff = RelayPollBackoff::new(fast, ceiling, active_window);
+        let t0 = Instant::now();
+
+        // Pending handshake, deferred ACK, or handled work stays at fast_interval (500ms).
+        assert_eq!(backoff.next_sleep(t0, true, false, None), fast);
+        assert_eq!(backoff.next_sleep(t0, false, true, None), fast);
+        backoff.on_poll_success(true, false, false);
+        assert_eq!(backoff.next_sleep(t0, false, false, None), fast);
+
+        // Active conversation window stays at active_interval (1s) even when poll was empty.
+        backoff.on_poll_success(false, true, false);
+        assert_eq!(
+            backoff.next_sleep(t0 + Duration::from_secs(5), false, false, Some(t0)),
+            Duration::from_secs(1)
+        );
+
+        // Once outside active window with no pending handshakes, idle polls back off exponentially:
+        // 1s -> 2s -> 4s -> 8s -> 15s -> 15s.
+        let idle_now = t0 + Duration::from_secs(45);
+        let mut observed = Vec::new();
+        for _ in 0..6 {
+            observed.push(backoff.next_sleep(idle_now, false, false, Some(t0)));
+            backoff.on_poll_success(false, false, false);
+        }
+        assert_eq!(
+            observed,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ]
+        );
+
+        // Notify wakes and resets idle backoff back to 0.
+        backoff.on_woken_by_notify();
+        assert_eq!(
+            backoff.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(1)
+        );
+
+        // P2-A: After many consecutive idle polls (>10), a SINGLE transient 503 or single
+        // repeated 429 MUST start at the gentle initial error step (<= 1s), NEVER jumping
+        // straight to 30s because `consecutive_error_polls` is independent of
+        // `consecutive_idle_polls`.
+        let mut idle_then_503 = RelayPollBackoff::new(fast, ceiling, active_window);
+        for _ in 0..12 {
+            idle_then_503.on_poll_success(false, false, false);
+        }
+        assert_eq!(
+            idle_then_503.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(15)
+        );
+        idle_then_503.on_poll_error(false);
+        assert_eq!(
+            idle_then_503.next_sleep(idle_now, false, false, None),
+            Duration::from_millis(500)
+        );
+        idle_then_503.on_poll_error(false);
+        assert_eq!(
+            idle_then_503.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(1)
+        );
+        idle_then_503.on_poll_error(false);
+        assert_eq!(
+            idle_then_503.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(2)
+        );
+        // Any successful poll resets consecutive_error_polls back to 0.
+        idle_then_503.on_poll_success(false, false, false);
+        idle_then_503.on_poll_error(false);
+        assert_eq!(
+            idle_then_503.next_sleep(idle_now, false, false, None),
+            Duration::from_millis(500)
+        );
+
+        let mut idle_then_429 = RelayPollBackoff::new(fast, ceiling, active_window);
+        for _ in 0..12 {
+            idle_then_429.on_poll_success(false, false, false);
+        }
+        idle_then_429.on_poll_error(true);
+        assert_eq!(
+            idle_then_429.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(1)
+        );
+        idle_then_429.on_poll_error(true);
+        assert_eq!(
+            idle_then_429.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(2)
+        );
+        idle_then_429.on_poll_error(true);
+        assert_eq!(
+            idle_then_429.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(4)
+        );
+        idle_then_429.on_poll_error(true);
+        assert_eq!(
+            idle_then_429.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(8)
+        );
+        idle_then_429.on_poll_error(true);
+        assert_eq!(
+            idle_then_429.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(16)
+        );
+        idle_then_429.on_poll_error(true);
+        assert_eq!(
+            idle_then_429.next_sleep(idle_now, false, false, None),
+            RELAY_ERROR_BACKOFF_CAP
+        );
+
+        // Errors still back off even while a handshake is pending.
+        backoff.on_poll_error(false);
+        assert_eq!(
+            backoff.next_sleep(idle_now, true, false, Some(idle_now)),
+            Duration::from_millis(500)
+        );
+        backoff.on_poll_error(true);
+        assert_eq!(
+            backoff.next_sleep(idle_now, true, false, Some(idle_now)),
+            Duration::from_secs(2)
+        );
+        backoff.on_poll_error(true);
+        assert_eq!(
+            backoff.next_sleep(idle_now, true, false, Some(idle_now)),
+            Duration::from_secs(4)
+        );
+
+        // Default 2s idle ceiling keeps idle responders inside the 3s Wire v2 handshake window.
+        let mut default_backoff = RelayPollBackoff::new(
+            Duration::from_millis(500),
+            Duration::from_secs(DEFAULT_RELAY_IDLE_POLL_SECS),
+            DEFAULT_RELAY_ACTIVE_WINDOW,
+        );
+        assert_eq!(
+            default_backoff.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(1)
+        );
+        default_backoff.on_poll_success(false, false, false);
+        assert_eq!(
+            default_backoff.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(2)
+        );
+        default_backoff.on_poll_success(false, false, false);
+        assert_eq!(
+            default_backoff.next_sleep(idle_now, false, false, None),
+            Duration::from_secs(2)
+        );
+
+        // High test-overridden fast_interval (e.g. 60s) is never clamped down by default 2s ceiling.
+        let slow_test_backoff = RelayPollBackoff::new(
+            Duration::from_secs(60),
+            Duration::from_secs(DEFAULT_RELAY_IDLE_POLL_SECS),
+            Duration::from_secs(30),
+        );
+        assert_eq!(
+            slow_test_backoff.next_sleep(t0, false, false, None),
+            Duration::from_secs(60)
+        );
+
+        // Programmatic Duration::MAX is clamped to MAX_RELAY_IDLE_POLL_INTERVAL (300s) so
+        // `Instant + Duration` arithmetic can never panic on overflow.
+        let clamped_backoff = RelayPollBackoff::new(
+            Duration::from_millis(500),
+            Duration::MAX,
+            Duration::from_secs(30),
+        );
+        assert_eq!(clamped_backoff.idle_ceiling, MAX_RELAY_IDLE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn cli_parses_relay_idle_poll_secs_and_rejects_out_of_range() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+
+        let default_cli = Cli::try_parse_from(["layr0", "agent"]).unwrap();
+        match default_cli.command {
+            Command::Agent {
+                relay_idle_poll_secs,
+                ..
+            } => assert_eq!(relay_idle_poll_secs, DEFAULT_RELAY_IDLE_POLL_SECS),
+            other => panic!("expected Agent, got {other:?}"),
+        }
+
+        let custom_cli =
+            Cli::try_parse_from(["layr0", "agent", "--relay-idle-poll-secs", "25"]).unwrap();
+        match custom_cli.command {
+            Command::Agent {
+                relay_idle_poll_secs,
+                ..
+            } => assert_eq!(relay_idle_poll_secs, 25),
+            other => panic!("expected Agent, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["layr0", "agent", "--relay-idle-poll-secs", "0"]).is_err());
+        assert!(Cli::try_parse_from(["layr0", "agent", "--relay-idle-poll-secs", "301"]).is_err());
     }
 }

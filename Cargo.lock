@@ -1269,6 +1269,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-test",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",

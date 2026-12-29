@@ -8,7 +8,7 @@
 //! from scratch. The benefit is automatic peer recovery instead of silent
 //! connectivity loss.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -33,6 +33,14 @@ fn state_path() -> PathBuf {
 
 pub fn save_peers(peers: &[PersistedPeer]) {
     let path = state_path();
+    save_peers_at(&path, peers);
+}
+
+pub fn save_peers_in(state_dir: &Path, peers: &[PersistedPeer]) {
+    save_peers_at(&state_dir.join("peers.json"), peers);
+}
+
+fn save_peers_at(path: &Path, peers: &[PersistedPeer]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -41,7 +49,7 @@ pub fn save_peers(peers: &[PersistedPeer]) {
         peers: peers.to_vec(),
     };
     match serde_json::to_string_pretty(&state) {
-        Ok(json) => match std::fs::write(&path, json) {
+        Ok(json) => match std::fs::write(path, json) {
             Ok(_) => info!(path = %path.display(), count = peers.len(), "saved peer list"),
             Err(e) => warn!(error = %e, "failed to save peer list"),
         },
@@ -51,7 +59,15 @@ pub fn save_peers(peers: &[PersistedPeer]) {
 
 pub fn load_peers() -> Vec<PersistedPeer> {
     let path = state_path();
-    match std::fs::read_to_string(&path) {
+    load_peers_at(&path)
+}
+
+pub fn load_peers_in(state_dir: &Path) -> Vec<PersistedPeer> {
+    load_peers_at(&state_dir.join("peers.json"))
+}
+
+fn load_peers_at(path: &Path) -> Vec<PersistedPeer> {
+    match std::fs::read_to_string(path) {
         Ok(json) => match serde_json::from_str::<PersistedState>(&json) {
             Ok(state) => {
                 info!(path = %path.display(), count = state.peers.len(), "loaded peer list from disk");

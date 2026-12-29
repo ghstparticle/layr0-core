@@ -4,6 +4,7 @@
 //! inbox, so the crossing `0x07` packets and the delivery order are exact on any machine.
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::AtomicU64;
 
 use layr0_relay::{config::RelayConfig, RelayServer};
 
@@ -1002,4 +1003,211 @@ async fn fresh_post_failure_preserves_concurrent_udp_acceptance() {
         assert_eq!(payload, b"after udp glare");
         assert_eq!(loser.state(winner), Some(SessionState::Upgraded));
     }
+}
+
+struct RelayTestClock {
+    base: Instant,
+    offset_secs: AtomicU64,
+    unix_us: AtomicU64,
+}
+
+impl RelayTestClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            offset_secs: AtomicU64::new(0),
+            unix_us: AtomicU64::new(1_700_000_000_000_000),
+        })
+    }
+
+    fn advance_secs(&self, secs: u64) {
+        self.offset_secs.fetch_add(secs, Ordering::AcqRel);
+        self.unix_us
+            .fetch_add(secs.saturating_mul(1_000_000), Ordering::AcqRel);
+    }
+}
+
+impl layr0_core::crypto::session::SessionClock for RelayTestClock {
+    fn monotonic_now(&self) -> Instant {
+        self.base + Duration::from_secs(self.offset_secs.load(Ordering::Acquire))
+    }
+
+    fn unix_micros(&self) -> u64 {
+        self.unix_us.fetch_add(1, Ordering::AcqRel)
+    }
+}
+
+fn install_clock(agent: &mut Agent, clock: Arc<RelayTestClock>) {
+    let inner = Arc::get_mut(&mut agent.daemon).expect("exclusive daemon handle in test setup");
+    inner.session_manager = SessionManager::new_with_clock(
+        layr0_core::identity::IdentityKeypair::from_base64(
+            &BASE64_STANDARD.encode(*inner.x25519_secret_bytes),
+        )
+        .unwrap(),
+        layr0_core::crypto::session::SessionConfig::default(),
+        false,
+        clock,
+    );
+}
+
+#[tokio::test]
+async fn simultaneous_relay_rekey_glare_has_zero_poison_and_no_stale_rekey_loop() {
+    let clock = RelayTestClock::new();
+    let mut pair = Pair::new().await;
+    install_clock(&mut pair.winner, Arc::clone(&clock));
+    install_clock(&mut pair.loser, Arc::clone(&clock));
+    pair.winner.add(&pair.loser).await;
+    pair.loser.add(&pair.winner).await;
+    pair.use_relay().await;
+    let (winner, loser) = (&pair.winner, &pair.loser);
+
+    // T=0s: Winner opens initial Wire v2 session; T=1s: Winner sends first message.
+    winner.initiate(loser).await;
+    loser.poll().await;
+    winner.poll().await;
+    clock.advance_secs(1);
+    assert_sent(winner.send(loser, "hello-before-rekey").await);
+    loser.poll().await;
+    assert_eq!(loser.receive().await, ["hello-before-rekey"]);
+    assert_eq!(winner.state(loser), Some(SessionState::Upgraded));
+    assert_eq!(loser.state(winner), Some(SessionState::Upgraded));
+
+    let winner_epoch0_idx = winner.session_index(loser).unwrap();
+
+    // T=121s: both idle daemons run_session_tick() and simultaneously emit ForceRekey 0x07.
+    clock.advance_secs(120);
+    winner.daemon.run_session_tick().await;
+    loser.daemon.run_session_tick().await;
+    assert_eq!(winner.state(loser), Some(SessionState::Rekeying));
+    assert_eq!(loser.state(winner), Some(SessionState::Rekeying));
+
+    // Loser polls Winner's 0x07 first -> yields (`lost_glare = true`) and posts 0x08.
+    loser.poll().await;
+    assert_eq!(loser.state(winner), Some(SessionState::Upgraded));
+
+    // Loser runs subsequent session ticks BEFORE Winner sends any app data:
+    // Loser MUST NOT post a spurious 0x07 targeting Winner's epoch-0 index.
+    clock.advance_secs(1);
+    loser.daemon.run_session_tick().await;
+    assert_eq!(loser.state(winner), Some(SessionState::Upgraded));
+
+    // Winner polls relay batch containing Loser's glare 0x07 followed by Loser's 0x08.
+    winner.poll().await;
+    assert_eq!(winner.state(loser), Some(SessionState::Upgraded));
+    assert_ne!(winner.session_index(loser).unwrap(), winner_epoch0_idx);
+
+    // Advance through what used to be the 10s/20s/30s stale-rekey retry storm:
+    // zero poison drops on either daemon and both sessions remain Upgraded.
+    for _ in 0..3 {
+        clock.advance_secs(11);
+        loser.daemon.run_session_tick().await;
+        winner.daemon.run_session_tick().await;
+        winner.poll().await;
+        loser.poll().await;
+    }
+
+    assert_eq!(
+        winner.poison_count(),
+        0,
+        "simultaneous rekey glare must not audit relay_poison_dropped on winner"
+    );
+    assert_eq!(
+        loser.poison_count(),
+        0,
+        "simultaneous rekey glare must not audit relay_poison_dropped on loser"
+    );
+    assert_eq!(winner.state(loser), Some(SessionState::Upgraded));
+    assert_eq!(loser.state(winner), Some(SessionState::Upgraded));
+
+    // Both directions continue exchanging forward-secret messages cleanly.
+    pair.assert_both_can_send(loser, winner).await;
+    assert_eq!(winner.poison_count(), 0);
+    assert_eq!(loser.poison_count(), 0);
+}
+
+async fn take_poll_notification(notify: &tokio::sync::Notify) -> bool {
+    tokio::select! {
+        biased;
+        _ = notify.notified() => true,
+        _ = tokio::task::yield_now() => false,
+    }
+}
+
+async fn unread_setup_count(agent: &Agent) -> usize {
+    agent
+        .daemon
+        .current_relay_client()
+        .unwrap()
+        .poll_messages_page(&agent.daemon.identity, 50, None, Some("session_setup"))
+        .await
+        .unwrap()
+        .messages
+        .len()
+}
+
+#[tokio::test]
+async fn rekey_retry_exhaustion_removes_expired_session_on_tick() {
+    let clock = RelayTestClock::new();
+    let mut pair = Pair::new().await;
+    install_clock(&mut pair.winner, Arc::clone(&clock));
+    install_clock(&mut pair.loser, Arc::clone(&clock));
+    pair.winner.add(&pair.loser).await;
+    pair.loser.add(&pair.winner).await;
+    pair.use_relay().await;
+    let (winner, loser) = (&pair.winner, &pair.loser);
+
+    winner.initiate(loser).await;
+    loser.poll().await;
+    winner.poll().await;
+    assert_sent(winner.send(loser, "initial").await);
+    loser.poll().await;
+    assert_eq!(loser.receive().await, ["initial"]);
+    assert_eq!(unread_setup_count(loser).await, 0);
+
+    // Drain any notification permit stored during initial setup.
+    let _ = take_poll_notification(&winner.daemon.relay_poll_notify).await;
+
+    // T=120s: initial ForceRekey; T=130s, 140s, 150s: all 3 rekey retries;
+    // T=160s: terminal SessionExpired removes the session with no 5th send.
+    let schedule: [(u64, usize, bool, Option<SessionState>); 5] = [
+        (120, 1, true, Some(SessionState::Rekeying)),
+        (10, 2, true, Some(SessionState::Rekeying)),
+        (10, 3, true, Some(SessionState::Rekeying)),
+        (10, 4, true, Some(SessionState::Rekeying)),
+        (10, 4, false, None),
+    ];
+
+    let mut observed_counts = Vec::with_capacity(schedule.len());
+    let mut observed_notifies = Vec::with_capacity(schedule.len());
+    let mut observed_states = Vec::with_capacity(schedule.len());
+
+    for (advance_secs, _, _, _) in schedule {
+        clock.advance_secs(advance_secs);
+        winner.daemon.run_session_tick().await;
+        observed_counts.push(unread_setup_count(loser).await);
+        observed_notifies.push(take_poll_notification(&winner.daemon.relay_poll_notify).await);
+        observed_states.push(winner.state(loser));
+    }
+
+    assert_eq!(
+        observed_counts,
+        vec![1, 2, 3, 4, 4],
+        "expected initial rekey plus all 3 retries (4 setup envelopes) and no send on terminal expiry"
+    );
+    assert_eq!(
+        observed_notifies,
+        vec![true, true, true, true, false],
+        "expected relay_poll_notify wakeup on each rekey send and none on terminal expiry"
+    );
+    assert_eq!(
+        observed_states,
+        vec![
+            Some(SessionState::Rekeying),
+            Some(SessionState::Rekeying),
+            Some(SessionState::Rekeying),
+            Some(SessionState::Rekeying),
+            None,
+        ],
+        "expected Rekeying across all 3 retries and removal on terminal expiry at 160s"
+    );
 }

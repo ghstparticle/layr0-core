@@ -776,6 +776,7 @@ approval_timeout_secs = 1
         AgentOp::WaitInbox {
             from_did: None,
             after_seq: None,
+            after_boot_id: None,
             timeout_ms: 10,
         },
         AgentOp::SignHttpRequest {

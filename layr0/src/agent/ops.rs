@@ -121,6 +121,11 @@ pub enum AgentOp {
         from_did: Option<String>,
         #[serde(default)]
         after_seq: Option<u64>,
+        /// Optional `daemon_boot_id` from a previous `Inbox` response. When present and
+        /// different from the running daemon's `boot_id`, `after_seq` resets to 0 so a
+        /// post-restart `seq=1` arrival is never masked by a pre-restart `after_seq=1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_boot_id: Option<String>,
         timeout_ms: u64,
     },
 
@@ -453,6 +458,9 @@ pub enum AgentResponse {
         /// `true` when a read-only operator-provisioned `<state_dir>/owner_delegation.json` exists.
         #[serde(default)]
         has_owner_delegation: bool,
+        /// Random 16-byte lowercase hex identifier generated at daemon startup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_boot_id: Option<String>,
     },
 
     RelayConnected {
@@ -490,6 +498,10 @@ pub enum AgentResponse {
     Inbox {
         /// Highest arrival number so far; pass it back as `after_seq`.
         seq: u64,
+        /// Random 16-byte lowercase hex identifier generated at daemon startup.
+        /// Changes across daemon restarts so watchers detect `seq` reset even on `1 -> 1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_boot_id: Option<String>,
         pending: Vec<PendingSender>,
     },
 

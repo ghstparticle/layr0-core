@@ -1,6 +1,7 @@
 //! `layr0` single static binary library (PR5: Units U13, U14, U17).
 
 pub mod agent;
+pub mod alias;
 pub mod cli;
 pub mod custody;
 pub mod doctor;

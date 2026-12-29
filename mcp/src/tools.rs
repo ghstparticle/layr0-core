@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -302,6 +302,17 @@ pub trait DaemonBridge: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<DaemonInboxStatus, String>> + Send + '_>> {
         Box::pin(async { Err("wait_inbox is not supported by this daemon bridge".to_string()) })
     }
+
+    /// Wait until a message arrives after `after_seq`, resetting `after_seq` to `0` immediately
+    /// when `after_boot_id` does not match the running daemon's `boot_id`.
+    fn wait_inbox_with_boot_id(
+        &self,
+        after_seq: u64,
+        _after_boot_id: Option<String>,
+        timeout: std::time::Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonInboxStatus, String>> + Send + '_>> {
+        self.wait_inbox(after_seq, timeout)
+    }
 }
 
 /// Shared application state for the HTTP server.
@@ -383,9 +394,13 @@ pub struct AgentState {
     /// layr0_promote / layr0_demote at runtime.
     pub graduated_peers: HashSet<String>,
     /// Local blocklist: permanently rejected DIDs. Loaded from
-    /// `<config_dir>/blocklist.json` at startup. Written by `layr0_reject`.
+    /// `<state_dir>/blocklist.json` at startup. Written by `layr0_reject`.
     /// Messages from blocked DIDs are silently dropped in the bridge task.
     pub blocklist: Vec<BlocklistEntry>,
+    /// Read-only inherited blocklist entries (e.g. from default `config_dir()` when
+    /// `state_dir` was inferred from `--socket` / `LAYR0_AGENT_SOCKET` without an
+    /// explicit `--state-dir`). Always honored by [`Self::is_blocked`], never written back.
+    inherited_blocklist: Vec<BlocklistEntry>,
     blocklist_dirty: bool,
     /// Pending `layr0_invoke` replies keyed by request id. The relay bridge
     /// delivers matched replies here before the general inbox, so
@@ -407,6 +422,8 @@ pub struct AgentState {
     pub allow_insecure_local_did: bool,
     /// Where to announce new inbox messages, when inbound notifications are on.
     pub(crate) inbound_notices: Option<tokio::sync::mpsc::Sender<InboundNotice>>,
+    /// Explicit state directory (used for `<state_dir>/aliases.toml`; falls back to `config_dir()`).
+    pub state_dir: Option<std::path::PathBuf>,
 }
 
 struct PendingInvokeReply {
@@ -1096,7 +1113,12 @@ fn load_allowlist() -> Vec<AllowlistEntry> {
         Ok(dir) => dir.join("allowlist.json"),
         Err(_) => return Vec::new(),
     };
-    match fs::read_to_string(&path) {
+    load_allowlist_at(&path)
+}
+
+/// Load the allowlist from a specific `allowlist.json` path.
+pub fn load_allowlist_at(path: &std::path::Path) -> Vec<AllowlistEntry> {
+    match fs::read_to_string(path) {
         Ok(json) => match serde_json::from_str::<Vec<AllowlistEntry>>(&json) {
             Ok(mut entries) => {
                 // Dropping a malformed entry only removes trust, so startup can continue.
@@ -1127,35 +1149,16 @@ fn load_allowlist() -> Vec<AllowlistEntry> {
     }
 }
 
-/// Save the allowlist to `<config_dir>/allowlist.json` with restrictive permissions.
-fn save_allowlist(entries: &[AllowlistEntry]) -> Result<(), String> {
-    let dir = config_dir()?;
-    let path = dir.join("allowlist.json");
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create config dir: {e}"))?;
+/// Save the allowlist to a specific `allowlist.json` path with restrictive permissions (0600).
+fn save_allowlist_at(path: &std::path::Path, entries: &[AllowlistEntry]) -> Result<(), String> {
+    let dir = path.parent().ok_or("allowlist path has no parent")?;
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create state dir: {e}"))?;
     let json = serde_json::to_string_pretty(entries)
         .map_err(|e| format!("failed to serialize allowlist: {e}"))?;
-    fs::write(&path, &json).map_err(|e| format!("failed to write allowlist: {e}"))?;
-
-    // Match api-token: restrict to owner-only read/write (0600).
-    // Prevents local users from reading trusted peer DIDs or pre-populating
-    // the allowlist to bypass sandbox warnings.
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&path)
-            .map_err(|e| format!("failed to read allowlist metadata: {e}"))?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&path, perms)
-            .map_err(|e| format!("failed to set 0600 on allowlist: {e}"))?;
-    }
+    write_key_atomic(path, &json).map_err(|e| format!("failed to persist allowlist: {e}"))?;
 
     tracing::info!(path = %path.display(), count = entries.len(), "saved allowlist");
     Ok(())
-}
-
-/// Only an absent policy is a first run. Never replace unreadable or corrupt policy.
-fn load_blocklist() -> Result<Vec<BlocklistEntry>, String> {
-    load_blocklist_at(&config_dir()?.join("blocklist.json"))
 }
 
 /// Read one blocklist file. A missing file is an empty list; an unreadable or malformed one is
@@ -1205,10 +1208,6 @@ pub fn load_blocklist_at(path: &std::path::Path) -> Result<Vec<BlocklistEntry>, 
     Ok(entries)
 }
 
-fn save_blocklist(entries: &[BlocklistEntry]) -> Result<(), String> {
-    save_blocklist_at(&config_dir()?.join("blocklist.json"), entries)
-}
-
 fn save_blocklist_at(path: &std::path::Path, entries: &[BlocklistEntry]) -> Result<(), String> {
     #[cfg(not(unix))]
     return Err("durable blocklist persistence requires Unix file and directory sync".to_string());
@@ -1225,14 +1224,45 @@ fn save_blocklist_at(path: &std::path::Path, entries: &[BlocklistEntry]) -> Resu
     }
 }
 
-/// Read and validate the required `peer_did` argument. Every tool that takes a peer goes
-/// through here, so malformed or injected DIDs never reach state, disk, or the network.
-fn peer_did_arg(args: &Value) -> Result<ValidatedPeerDid, String> {
-    let did = args
+/// Read and validate the required `peer_did` argument, resolving configured aliases from
+/// `<state_dir>/aliases.toml` fail-closed. Inputs starting with `did:` (case-insensitive)
+/// are always parsed strictly as DIDs.
+fn peer_did_arg_in(args: &Value, state_dir: &std::path::Path) -> Result<ValidatedPeerDid, String> {
+    let raw = args
         .get("peer_did")
         .and_then(|v| v.as_str())
         .ok_or("missing required parameter: peer_did")?;
-    ValidatedPeerDid::parse(did).map_err(|e| e.to_string())
+    crate::aliases::resolve_peer_in_dir(raw, state_dir)
+}
+
+/// Resolve an optional DID-or-alias string field (e.g. `expected_subject`, `expected_owner_did`).
+/// Explicit `did:` strings pass straight through to the daemon verifier so canonical delegation
+/// error codes (`SUBJECT_MISMATCH`, `UNTRUSTED_ROOT`, etc.) are preserved; non-`did:` strings
+/// resolve fail-closed through `<state_dir>/aliases.toml`.
+fn optional_peer_ref_arg_in(
+    args: &Value,
+    field: &str,
+    state_dir: &std::path::Path,
+) -> Result<Option<String>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if crate::aliases::has_did_prefix(s) => Ok(Some(s.clone())),
+        Some(Value::String(s)) => Ok(Some(
+            crate::aliases::resolve_peer_in_dir(s, state_dir)?
+                .as_str()
+                .to_string(),
+        )),
+        Some(_) => Err(format!("{field} must be a string")),
+    }
+}
+
+/// Annotate a JSON object with optional `"peer_alias"` if `did` matches an alias in `state_dir`.
+fn annotate_peer_alias(val: &mut Value, did: &str, state_dir: &std::path::Path) {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(alias) = crate::aliases::alias_for_did_in_dir(did, state_dir) {
+            obj.insert("peer_alias".to_string(), json!(alias));
+        }
+    }
 }
 
 /// Whether two DIDs name the same peer for the purpose of denying it.
@@ -1250,6 +1280,18 @@ pub fn same_peer(a: &str, b: &str) -> bool {
 /// `provisional`, or `trusted`.
 pub fn stored_trust_level(did: &str) -> &'static str {
     match load_allowlist().iter().find(|e| e.did == did) {
+        None => "untrusted",
+        Some(e) if e.trust_tier == TrustTier::Trusted => "trusted",
+        Some(_) => "provisional",
+    }
+}
+
+/// Trust level the operator has recorded for `did` in `<state_dir>/allowlist.json`.
+pub fn stored_trust_level_in(state_dir: &std::path::Path, did: &str) -> &'static str {
+    match load_allowlist_at(&state_dir.join("allowlist.json"))
+        .iter()
+        .find(|e| e.did == did)
+    {
         None => "untrusted",
         Some(e) if e.trust_tier == TrustTier::Trusted => "trusted",
         Some(_) => "provisional",
@@ -1684,6 +1726,7 @@ impl AgentState {
             notice_injected_peers: HashSet::new(),
             graduated_peers: HashSet::new(),
             blocklist: Vec::new(),
+            inherited_blocklist: Vec::new(),
             blocklist_dirty: false,
             pending_invoke_replies: HashMap::new(),
             pending_legacy_invoke_by_peer: HashMap::new(),
@@ -1692,14 +1735,19 @@ impl AgentState {
             webhook_url: None,
             allow_insecure_local_did: false,
             inbound_notices: None,
+            state_dir: None,
         }
     }
 
-    /// Check if a DID is in the local blocklist. Used by the bridge task to
-    /// drop messages before they reach the inbox, and by layr0_receive as
-    /// a safety net.
+    /// Check if a DID is in the local blocklist (including any read-only inherited
+    /// blocklists). Used by the bridge task to drop messages before they reach the
+    /// inbox, and by layr0_receive as a safety net.
     pub fn is_blocked(&self, did: &str) -> bool {
         self.blocklist.iter().any(|e| same_peer(&e.did, did))
+            || self
+                .inherited_blocklist
+                .iter()
+                .any(|e| same_peer(&e.did, did))
     }
 
     /// Install a newly connected agent and relay.
@@ -2034,7 +2082,65 @@ impl AgentState {
         daemon_bridge: Option<Arc<dyn DaemonBridge>>,
         daemon_did: Option<String>,
     ) -> Result<Self, String> {
-        let blocklist = load_blocklist()?;
+        Self::new_with_options_in(
+            relay_url,
+            agent_name,
+            wrap_untrusted_peer_data,
+            daemon_bridge,
+            daemon_did,
+            None,
+        )
+    }
+
+    pub fn new_with_options_in(
+        relay_url: Option<String>,
+        agent_name: Option<String>,
+        wrap_untrusted_peer_data: bool,
+        daemon_bridge: Option<Arc<dyn DaemonBridge>>,
+        daemon_did: Option<String>,
+        state_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        Self::new_with_options_and_blocklist_dirs(
+            relay_url,
+            agent_name,
+            wrap_untrusted_peer_data,
+            daemon_bridge,
+            daemon_did,
+            state_dir,
+            &[],
+        )
+    }
+
+    pub fn new_with_options_and_blocklist_dirs(
+        relay_url: Option<String>,
+        agent_name: Option<String>,
+        wrap_untrusted_peer_data: bool,
+        daemon_bridge: Option<Arc<dyn DaemonBridge>>,
+        daemon_did: Option<String>,
+        state_dir: Option<std::path::PathBuf>,
+        extra_read_only_blocklist_dirs: &[std::path::PathBuf],
+    ) -> Result<Self, String> {
+        let resolved_dir = match &state_dir {
+            Some(dir) => dir.clone(),
+            None => config_dir()?,
+        };
+        let blocklist = load_blocklist_at(&resolved_dir.join("blocklist.json"))?;
+        let mut inherited_blocklist = Vec::new();
+        let canonical_resolved = std::fs::canonicalize(&resolved_dir).ok();
+        for extra_dir in extra_read_only_blocklist_dirs {
+            let same_dir = extra_dir == &resolved_dir
+                || canonical_resolved.as_ref().is_some_and(|cr| {
+                    std::fs::canonicalize(extra_dir)
+                        .ok()
+                        .is_some_and(|ce| &ce == cr)
+                });
+            if same_dir {
+                continue;
+            }
+            // Fail closed on corrupt/unreadable inherited blocklist; missing file returns empty.
+            let extra_entries = load_blocklist_at(&extra_dir.join("blocklist.json"))?;
+            inherited_blocklist.extend(extra_entries);
+        }
         let name = agent_name.unwrap_or_else(|| "layr0-agent".to_string());
 
         let (identity, identity_did) = Self::resolve_identity(daemon_did, daemon_bridge.is_some())?;
@@ -2051,7 +2157,7 @@ impl AgentState {
 
         let _ = relay_url; // consumed by startup auto-connect path
 
-        let allowlist = load_allowlist();
+        let allowlist = load_allowlist_at(&resolved_dir.join("allowlist.json"));
         let graduated_peers: HashSet<String> = allowlist
             .iter()
             .filter(|e| e.trust_tier == TrustTier::Trusted)
@@ -2073,6 +2179,7 @@ impl AgentState {
             notice_injected_peers: HashSet::new(),
             graduated_peers,
             blocklist,
+            inherited_blocklist,
             blocklist_dirty: false,
             pending_invoke_replies: HashMap::new(),
             pending_legacy_invoke_by_peer: HashMap::new(),
@@ -2081,7 +2188,22 @@ impl AgentState {
             webhook_url,
             allow_insecure_local_did: false,
             inbound_notices: None,
+            state_dir,
         })
+    }
+
+    /// Set an explicit state directory (used for `aliases.toml`, `allowlist.json`,
+    /// `blocklist.json`, and `peers.json`).
+    pub fn set_state_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.state_dir = dir;
+    }
+
+    /// Resolved state directory for this MCP session (explicit `state_dir` or `config_dir()`).
+    pub fn aliases_dir(&self) -> Result<std::path::PathBuf, String> {
+        match &self.state_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => config_dir(),
+        }
     }
 }
 
@@ -2179,7 +2301,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "name": { "type": "string", "description": "Optional human-readable name" },
                     "peer_x25519_pub_b64": { "type": "string", "description": "Optional base64-encoded 32-byte X25519 public key to pin; resolved from the DID when omitted" },
                     "peer_mlkem768_pub_b64": { "type": "string", "description": "Optional base64-encoded 1,184-byte ML-KEM-768 encapsulation key to pin (used for sealed-pq-v1 offline messaging); resolved from a did:webvh log when omitted" },
@@ -2194,7 +2316,7 @@ pub fn tool_list() -> Value {
             "description": "Fetch a peer's Agent Card from the directory by DID and verify it. For did:webvh the card must be signed by the keys in the peer's verified did.jsonl log. Only the card is verified; fields next to it (badges, domain, reachable) are the directory's claims. wake_hint is present when the card says the peer is not always running.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "peer_did": { "type": "string", "description": "DID to discover (did:webvh:... or did:key:z...)" } },
+                "properties": { "peer_did": { "type": "string", "description": "DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml to discover" } },
                 "required": ["peer_did"]
             }
         },
@@ -2204,7 +2326,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "Recipient DID (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "Recipient DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "message": { "type": "string", "description": "Message content" },
                     "sealed": { "type": "boolean", "description": "Optional: force asynchronous post-quantum sealed-pq-v1 envelope delivery for offline peers" },
                     "owner_delegation": { "description": "Optional owner-issued layr0-delegation-v1 JSON record or {leaf, parents} chain bundle (pure ML-DSA-65) attached inside the encrypted message" },
@@ -2230,7 +2352,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "Target agent DID (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "Target agent DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "command": { "type": "string", "description": "Command/capability to invoke" },
                     "payload": { "type": "string", "description": "Input payload" }
                 },
@@ -2243,7 +2365,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID to graduate (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID to graduate (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "name": { "type": "string", "description": "Optional human-readable name for the peer" }
                 },
                 "required": ["peer_did"]
@@ -2255,7 +2377,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "name": { "type": "string", "description": "Optional human-readable name" }
                 },
                 "required": ["peer_did"]
@@ -2267,7 +2389,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "reason": { "type": "string", "description": "Why you're demoting (logged locally, not sent to peer)" }
                 },
                 "required": ["peer_did"]
@@ -2279,7 +2401,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID to bail on (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID to bail on (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "reason": { "type": "string", "description": "Why you're declining (logged locally, not sent to peer)" }
                 },
                 "required": ["peer_did"]
@@ -2291,7 +2413,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID to block (did:webvh:... or did:key:z...)" },
+                    "peer_did": { "type": "string", "description": "The peer's DID to block (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
                     "reason": { "type": "string", "description": "Why you're rejecting this peer (logged locally + reported to directory)" }
                 },
                 "required": ["peer_did"]
@@ -2417,7 +2539,11 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
     // This does not hold `agent_state`, so the bridge can deliver during waits.
     let _invoke_guard = app.invoke_lock.lock().await;
 
-    let peer_did = peer_did_arg(&args)?.to_string();
+    let aliases_dir = {
+        let state = app.agent_state.lock().await;
+        state.aliases_dir()?
+    };
+    let peer_did = peer_did_arg_in(&args, &aliases_dir)?.to_string();
     let command = args
         .get("command")
         .and_then(|v| v.as_str())
@@ -2503,6 +2629,7 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
                 "response": response,
                 "encrypted": true
             });
+            annotate_peer_alias(&mut result, &msg.from, &aliases_dir);
 
             if !state.notice_injected_peers.contains(&msg.from) {
                 match state.peer_trust_tier(&msg.from) {
@@ -2544,12 +2671,14 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
         }
     }
 
-    Ok(json!({
+    let mut timeout_resp = json!({
         "status": "timeout",
         "peer_did": peer_did,
         "command": command,
         "request_id": request_id
-    }))
+    });
+    annotate_peer_alias(&mut timeout_resp, &peer_did, &aliases_dir);
+    Ok(timeout_resp)
 }
 
 /// Send (or re-send) Initiator session_setup. Surfaces send failure as
@@ -2643,16 +2772,19 @@ async fn drive_session_setup(
         }
     };
 
-    crate::persistence::save_peers(
-        &state
-            .peers
-            .iter()
-            .map(|p| crate::persistence::PersistedPeer {
-                did: p.did.clone(),
-                name: p.name.clone(),
-            })
-            .collect::<Vec<_>>(),
-    );
+    if let Ok(state_dir) = state.aliases_dir() {
+        crate::persistence::save_peers_in(
+            &state_dir,
+            &state
+                .peers
+                .iter()
+                .map(|p| crate::persistence::PersistedPeer {
+                    did: p.did.clone(),
+                    name: p.name.clone(),
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
 
     let mut resp = json!({
         "status": status,
@@ -2841,7 +2973,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_add_peer" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let did = peer.as_str();
 
             if state.is_blocked(did) {
@@ -2849,7 +2982,7 @@ pub async fn handle_tool_call(
             }
 
             if let Some(bridge) = state.daemon_bridge.as_ref().cloned() {
-                let res = connect_daemon_peer(
+                let mut res = connect_daemon_peer(
                     bridge.as_ref(),
                     &peer,
                     &args,
@@ -2863,6 +2996,7 @@ pub async fn handle_tool_call(
                         .peers
                         .push(PeerEntry::new(did.to_string(), name, None)),
                 }
+                annotate_peer_alias(&mut res, did, &aliases_dir);
                 return Ok(res);
             }
 
@@ -2878,12 +3012,15 @@ pub async fn handle_tool_call(
                         "session_status": "active",
                         "status": "already_added"
                     });
+                    annotate_peer_alias(&mut resp, did, &aliases_dir);
                     inject_trust_notice(did, state, resp.as_object_mut().unwrap());
                     return Ok(resp);
                 }
                 if let Some(pid) = existing.peer_id {
                     // Not Ready — re-drive session_setup instead of stale success.
-                    return drive_session_setup(state, did, PeerId(pid), true).await;
+                    let mut res = drive_session_setup(state, did, PeerId(pid), true).await?;
+                    annotate_peer_alias(&mut res, did, &aliases_dir);
+                    return Ok(res);
                 }
                 name = name.or_else(|| existing.name.clone());
             }
@@ -2923,11 +3060,13 @@ pub async fn handle_tool_call(
             if let Some(obj) = res.as_object_mut() {
                 obj.insert("peer_keys".to_string(), keys.report);
             }
+            annotate_peer_alias(&mut res, did, &aliases_dir);
             Ok(res)
         }
 
         "layr0_discover" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let did = peer.as_str();
 
             let dir_client = state.directory_client();
@@ -2945,6 +3084,7 @@ pub async fn handle_tool_call(
             }
 
             let mut result = json!({ "peer_did": did, "agent_card": card });
+            annotate_peer_alias(&mut result, did, &aliases_dir);
             // Tells the model why a sleeping peer does not answer at once.
             if let Some(hint) =
                 DirectoryClient::card_wake_mode(&card).and_then(|mode| mode.sender_hint())
@@ -2961,7 +3101,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_send" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
             if state.is_blocked(peer_did) {
                 return Err("cannot send to a permanently blocked peer".to_string());
@@ -3059,23 +3200,26 @@ pub async fn handle_tool_call(
                         )
                     }
                 };
-                let sent = send().await;
+                let mut sent = send().await;
                 // A peer that was discovered but never added is unknown to the daemon. Open the
                 // session from the peer's DID and send once more. The daemon rejected the first
                 // attempt before queueing anything, so this cannot deliver twice.
                 let connect = matches!(&sent, Err(e) if e.starts_with("unknown_peer:"))
                     && state.peers.iter().any(|p| p.did == peer_did);
-                if !connect {
-                    return sent;
+                if connect {
+                    connect_daemon_peer(
+                        bridge.as_ref(),
+                        &peer,
+                        &Value::Null,
+                        state.allow_insecure_local_did,
+                    )
+                    .await?;
+                    sent = send().await;
                 }
-                connect_daemon_peer(
-                    bridge.as_ref(),
-                    &peer,
-                    &Value::Null,
-                    state.allow_insecure_local_did,
-                )
-                .await?;
-                return send().await;
+                if let Ok(ref mut val) = sent {
+                    annotate_peer_alias(val, peer_did, &aliases_dir);
+                }
+                return sent;
             }
 
             if has_owner_auth {
@@ -3129,12 +3273,14 @@ pub async fn handle_tool_call(
                     .map_err(|e| format!("relay send failed: {e}"))?;
             }
 
-            Ok(json!({
+            let mut sent_resp = json!({
                 "status": "sent",
                 "to": peer_did,
                 "message_length": message.len(),
                 "encrypted": true
-            }))
+            });
+            annotate_peer_alias(&mut sent_resp, peer_did, &aliases_dir);
+            Ok(sent_resp)
         }
 
         "layr0_receive" => {
@@ -3154,11 +3300,25 @@ pub async fn handle_tool_call(
             // net — the bridge task drops them, but a race between block and
             // receive could let some through. Two-step to avoid borrow conflict
             // (drain borrows inbox mutably, is_blocked borrows state immutably).
+            let aliases_dir = state.aliases_dir().ok();
+            let aliases = aliases_dir
+                .as_deref()
+                .and_then(|dir| crate::aliases::PeerAliases::load(dir).ok());
             let drained: Vec<InboxMessage> = state.inbox.drain(..).collect();
             let messages: Vec<Value> = drained
                 .into_iter()
                 .filter(|m| !state.is_blocked(&m.from))
-                .map(|m| json!(m))
+                .map(|m| {
+                    let alias = aliases
+                        .as_ref()
+                        .and_then(|a| a.alias_for_did(&m.from))
+                        .map(str::to_string);
+                    let mut val = json!(m);
+                    if let (Some(obj), Some(alias)) = (val.as_object_mut(), alias) {
+                        obj.insert("peer_alias".to_string(), json!(alias));
+                    }
+                    val
+                })
                 .collect();
             let count = messages.len();
 
@@ -3275,7 +3435,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_proceed" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
 
             if state.is_blocked(peer_did) {
@@ -3333,7 +3494,7 @@ pub async fn handle_tool_call(
 
             state.allowlist.push(entry);
 
-            save_allowlist(&state.allowlist)?;
+            save_allowlist_at(&aliases_dir.join("allowlist.json"), &state.allowlist)?;
 
             tracing::info!(
                 peer_did = %peer_did,
@@ -3351,16 +3512,19 @@ pub async fn handle_tool_call(
                 tokio::spawn(send_sandbox_report(req));
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "status": "graduated",
                 "peer_did": peer_did,
                 "trust_level": "provisional",
                 "message": "Peer graduated to provisional trust. A lighter notice will appear on future sessions. To grant full trust (no notices), call layr0_promote."
-            }))
+            });
+            annotate_peer_alias(&mut resp, peer_did, &aliases_dir);
+            Ok(resp)
         }
 
         "layr0_promote" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
 
             let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
@@ -3385,23 +3549,26 @@ pub async fn handle_tool_call(
             entry.trust_tier = TrustTier::Trusted;
             entry.promoted_at = Some(now_rfc3339());
             state.graduated_peers.insert(peer_did.to_string());
-            save_allowlist(&state.allowlist)?;
+            save_allowlist_at(&aliases_dir.join("allowlist.json"), &state.allowlist)?;
 
             tracing::info!(
                 peer_did = %peer_did,
                 "peer promoted to trusted via layr0_promote"
             );
 
-            Ok(json!({
+            let mut resp = json!({
                 "status": "promoted",
                 "peer_did": peer_did,
                 "trust_level": "trusted",
                 "message": "Peer promoted to full trusted status. Future sessions will not inject trust notices."
-            }))
+            });
+            annotate_peer_alias(&mut resp, peer_did, &aliases_dir);
+            Ok(resp)
         }
 
         "layr0_demote" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
             let reason = args
                 .get("reason")
@@ -3433,7 +3600,7 @@ pub async fn handle_tool_call(
                 }
             };
 
-            save_allowlist(&state.allowlist)?;
+            save_allowlist_at(&aliases_dir.join("allowlist.json"), &state.allowlist)?;
 
             tracing::warn!(
                 peer_did = %peer_did,
@@ -3442,15 +3609,18 @@ pub async fn handle_tool_call(
                 "peer trust demoted"
             );
 
-            Ok(json!({
+            let mut resp = json!({
                 "status": status,
                 "peer_did": peer_did,
                 "reason": reason
-            }))
+            });
+            annotate_peer_alias(&mut resp, peer_did, &aliases_dir);
+            Ok(resp)
         }
 
         "layr0_bail" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
             let reason = args
                 .get("reason")
@@ -3482,7 +3652,8 @@ pub async fn handle_tool_call(
             state.inbox.retain(|m| m.from != peer_did);
 
             // Persist updated peer list
-            crate::persistence::save_peers(
+            crate::persistence::save_peers_in(
+                &aliases_dir,
                 &state
                     .peers
                     .iter()
@@ -3502,16 +3673,19 @@ pub async fn handle_tool_call(
                 tokio::spawn(send_sandbox_report(req));
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "status": "bailed",
                 "peer_did": peer_did,
                 "reason": reason,
                 "message": "Sandbox exchange ended. Peer was not graduated to provisional trust. If they re-contact you, a fresh sandbox warning will appear."
-            }))
+            });
+            annotate_peer_alias(&mut resp, peer_did, &aliases_dir);
+            Ok(resp)
         }
 
         "layr0_reject" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
             let reason = args
                 .get("reason")
@@ -3558,13 +3732,15 @@ pub async fn handle_tool_call(
                     reason: reason.clone(),
                 });
             }
-            let persistence_result = state.persist_blocklist_with(save_blocklist);
+            let blocklist_path = aliases_dir.join("blocklist.json");
+            let persistence_result =
+                state.persist_blocklist_with(|entries| save_blocklist_at(&blocklist_path, entries));
 
             // Remove from allowlist if present (block supersedes all trust)
             let was_allowlisted = state.allowlist.iter().any(|e| same_peer(&e.did, peer_did));
             state.allowlist.retain(|e| !same_peer(&e.did, peer_did));
             if was_allowlisted {
-                save_allowlist(&state.allowlist)?;
+                save_allowlist_at(&aliases_dir.join("allowlist.json"), &state.allowlist)?;
             }
 
             // Keep the PeerEntry identity if retirement fails, so a retained
@@ -3588,7 +3764,8 @@ pub async fn handle_tool_call(
             state.inbox.retain(|m| !same_peer(&m.from, peer_did));
 
             // Persist updated peer list
-            crate::persistence::save_peers(
+            crate::persistence::save_peers_in(
+                &aliases_dir,
                 &state
                     .peers
                     .iter()
@@ -3610,13 +3787,15 @@ pub async fn handle_tool_call(
                 tokio::spawn(send_sandbox_report(req));
             }
 
-            Ok(json!({
+            let mut resp = json!({
                 "status": "rejected",
                 "peer_did": peer_did,
                 "reason": reason.as_deref().unwrap_or("no reason provided"),
                 "was_allowlisted": was_allowlisted,
                 "message": "Peer permanently blocked. Messages from this DID will be silently dropped. There is no unblock mechanism yet."
-            }))
+            });
+            annotate_peer_alias(&mut resp, peer_did, &aliases_dir);
+            Ok(resp)
         }
 
         "layr0_deregister" => {
@@ -3635,7 +3814,8 @@ pub async fn handle_tool_call(
         }
 
         "layr0_request_notice" => {
-            let peer = peer_did_arg(&args)?;
+            let aliases_dir = state.aliases_dir()?;
+            let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let peer_did = peer.as_str();
 
             // Verify this is a known peer
@@ -3649,8 +3829,8 @@ pub async fn handle_tool_call(
             // For trusted peers, return the sandbox prompt so cautious operators
             // can re-evaluate. Does NOT change the peer's trust tier.
             let trust_level = state.peer_trust_tier(peer_did);
-            match trust_level {
-                PeerTrustLevel::Untrusted => Ok(json!({
+            let mut resp = match trust_level {
+                PeerTrustLevel::Untrusted => json!({
                     "peer_did": peer_did,
                     "trust_level": "untrusted",
                     "system_notice": SANDBOX_PROMPT,
@@ -3658,8 +3838,8 @@ pub async fn handle_tool_call(
                         "proceed": "Call layr0_proceed with the peer's DID to graduate them to provisional trust",
                         "bail": "Call layr0_bail with the peer's DID to end the exchange"
                     }
-                })),
-                PeerTrustLevel::Provisional => Ok(json!({
+                }),
+                PeerTrustLevel::Provisional => json!({
                     "peer_did": peer_did,
                     "trust_level": "provisional",
                     "system_notice": SANDBOX_PROMPT,
@@ -3668,8 +3848,8 @@ pub async fn handle_tool_call(
                         "proceed": "Peer is already graduated. To grant full trust, call layr0_promote.",
                         "demote": "Call layr0_demote with the peer's DID to reduce trust"
                     }
-                })),
-                PeerTrustLevel::Trusted => Ok(json!({
+                }),
+                PeerTrustLevel::Trusted => json!({
                     "peer_did": peer_did,
                     "trust_level": "trusted",
                     "system_notice": SANDBOX_PROMPT,
@@ -3677,8 +3857,10 @@ pub async fn handle_tool_call(
                     "sandbox_actions": {
                         "demote": "Call layr0_demote with the peer's DID to reduce trust"
                     }
-                })),
-            }
+                }),
+            };
+            annotate_peer_alias(&mut resp, peer_did, &aliases_dir);
+            Ok(resp)
         }
 
         _ => Err(format!("unknown tool: {name}")),
@@ -4684,20 +4866,13 @@ async fn maybe_verify_email_owner_auth(bridge: &Arc<dyn DaemonBridge>, parsed: &
 
 async fn handle_verify_delegation(args: Value, state: &AgentState) -> Result<Value, String> {
     let bridge = require_daemon_bridge(state, "layr0_verify_delegation")?;
+    let aliases_dir = state.aliases_dir()?;
     let leaf_json =
         required_record_json_string(args.get("leaf"), "leaf", MAX_RECORD_JSON_BYTES_V1)?;
     let parents_json = parse_parents_json_array(args.get("parents"))?;
     let did_logs = parse_did_logs_array(args.get("did_logs"))?;
-    let expected_subject = match args.get("expected_subject") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err("expected_subject must be a string".to_string()),
-    };
-    let expected_owner_did = match args.get("expected_owner_did") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err("expected_owner_did must be a string".to_string()),
-    };
+    let expected_subject = optional_peer_ref_arg_in(&args, "expected_subject", &aliases_dir)?;
+    let expected_owner_did = optional_peer_ref_arg_in(&args, "expected_owner_did", &aliases_dir)?;
     let clock_skew_secs = match args.get("clock_skew_secs") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
@@ -4741,16 +4916,9 @@ async fn handle_verify_approval(args: Value, state: &AgentState) -> Result<Value
     if action_digest.is_some() == action_payload_json.is_some() {
         return Err("supply exactly one of action_digest or action_payload".to_string());
     }
-    let expected_agent_did = match args.get("expected_agent_did") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err("expected_agent_did must be a string".to_string()),
-    };
-    let expected_owner_did = match args.get("expected_owner_did") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err("expected_owner_did must be a string".to_string()),
-    };
+    let aliases_dir = state.aliases_dir()?;
+    let expected_agent_did = optional_peer_ref_arg_in(&args, "expected_agent_did", &aliases_dir)?;
+    let expected_owner_did = optional_peer_ref_arg_in(&args, "expected_owner_did", &aliases_dir)?;
     let action_resource = match args.get("action_resource") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -5572,6 +5740,7 @@ mod tests {
             notice_injected_peers: HashSet::new(),
             graduated_peers: HashSet::new(),
             blocklist: Vec::new(),
+            inherited_blocklist: Vec::new(),
             blocklist_dirty: false,
             pending_invoke_replies: HashMap::new(),
             pending_legacy_invoke_by_peer: HashMap::new(),
@@ -5580,6 +5749,7 @@ mod tests {
             webhook_url: None,
             allow_insecure_local_did: false,
             inbound_notices: None,
+            state_dir: None,
         };
         let result = handle_tool_call(
             "layr0_connect_relay",
@@ -6501,5 +6671,282 @@ mod inbox_budget_regressions {
             owner_auth: None,
         });
         assert_eq!(state.inbox.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn peer_alias_resolution_and_json_annotation_in_mcp() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "layr0-mcp-alias-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let peer_did = SigningIdentity::generate().to_did_key();
+        let mut aliases = crate::aliases::PeerAliases::default();
+        aliases.set("z-alias", &peer_did).unwrap();
+        aliases.set("a-alias", &peer_did).unwrap();
+        aliases.save(&dir).unwrap();
+
+        let mut state = AgentState::test_state();
+        state.set_state_dir(Some(dir.clone()));
+        state
+            .peers
+            .push(PeerEntry::new(peer_did.clone(), None, Some(1)));
+        state.notice_injected_peers.insert(peer_did.clone());
+        state.inbox_push(InboxMessage {
+            from: peer_did.clone(),
+            payload: "hello via alias".into(),
+            received_at: "2026-01-01T00:00:00Z".into(),
+            owner_auth: None,
+        });
+
+        // layr0_receive annotates deterministic lexicographically smallest peer_alias while
+        // preserving canonical `from` DID.
+        let recv = handle_tool_call("layr0_receive", json!({}), &mut state)
+            .await
+            .unwrap();
+        let msg = &recv["messages"][0];
+        assert_eq!(msg["from"], peer_did);
+        assert_eq!(msg["peer_alias"], "a-alias");
+
+        // Peer-taking tool resolves alias cleanly and annotates peer_alias.
+        let notice = handle_tool_call(
+            "layr0_request_notice",
+            json!({ "peer_did": "z-alias" }),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(notice["peer_did"], peer_did);
+        assert_eq!(notice["peer_alias"], "a-alias");
+
+        // Unknown alias fails closed.
+        let err = handle_tool_call(
+            "layr0_request_notice",
+            json!({ "peer_did": "missing-peer" }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unknown peer alias 'missing-peer'"), "{err}");
+
+        // did:-prefixed invalid input never falls back to alias lookup.
+        let err = handle_tool_call(
+            "layr0_send",
+            json!({ "peer_did": "did:web:example.com", "message": "hi" }),
+            &mut state,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("invalid DID format"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn distinct_state_dirs_under_one_home_isolate_blocklist_and_allowlist() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "layr0-mcp-isolation-{}-{nanos}",
+            std::process::id()
+        ));
+        let dir_a = root.join("bot-a");
+        let dir_b = root.join("bot-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let peer_p = SigningIdentity::generate().to_did_key();
+        let peer_q = SigningIdentity::generate().to_did_key();
+        let peer_x = SigningIdentity::generate().to_did_key();
+        let peer_y = SigningIdentity::generate().to_did_key();
+
+        let make_state = |dir: &std::path::Path, self_did: &str| {
+            AgentState::new_with_options_in(
+                None,
+                None,
+                true,
+                None,
+                Some(self_did.to_string()),
+                Some(dir.to_path_buf()),
+            )
+            .unwrap()
+        };
+
+        let mut server_a = make_state(&dir_a, "did:key:z6MkServerA111111111111111111");
+        let mut server_b = make_state(&dir_b, "did:key:z6MkServerB222222222222222222");
+
+        // Prepare sandboxed peers X (in A) and Y (in B) so proceed -> promote succeeds.
+        server_a
+            .peers
+            .push(PeerEntry::new(peer_x.clone(), None, None));
+        server_a.notice_injected_peers.insert(peer_x.clone());
+        server_b
+            .peers
+            .push(PeerEntry::new(peer_y.clone(), None, None));
+        server_b.notice_injected_peers.insert(peer_y.clone());
+
+        // Server A rejects P and promotes X to trusted.
+        handle_tool_call("layr0_reject", json!({"peer_did": peer_p}), &mut server_a)
+            .await
+            .unwrap();
+        handle_tool_call("layr0_proceed", json!({"peer_did": peer_x}), &mut server_a)
+            .await
+            .unwrap();
+        handle_tool_call("layr0_promote", json!({"peer_did": peer_x}), &mut server_a)
+            .await
+            .unwrap();
+
+        // Server B (running concurrently) rejects Q and promotes Y to trusted.
+        handle_tool_call("layr0_reject", json!({"peer_did": peer_q}), &mut server_b)
+            .await
+            .unwrap();
+        handle_tool_call("layr0_proceed", json!({"peer_did": peer_y}), &mut server_b)
+            .await
+            .unwrap();
+        handle_tool_call("layr0_promote", json!({"peer_did": peer_y}), &mut server_b)
+            .await
+            .unwrap();
+
+        // Restart both servers from their respective state_dirs and verify zero cross-talk.
+        let restarted_a = make_state(&dir_a, "did:key:z6MkServerA111111111111111111");
+        let restarted_b = make_state(&dir_b, "did:key:z6MkServerB222222222222222222");
+
+        assert!(restarted_a.is_blocked(&peer_p));
+        assert!(!restarted_a.is_blocked(&peer_q));
+        assert_eq!(
+            restarted_a.peer_trust_tier(&peer_x),
+            PeerTrustLevel::Trusted
+        );
+        assert_eq!(
+            restarted_a.peer_trust_tier(&peer_y),
+            PeerTrustLevel::Untrusted
+        );
+
+        assert!(restarted_b.is_blocked(&peer_q));
+        assert!(!restarted_b.is_blocked(&peer_p));
+        assert_eq!(
+            restarted_b.peer_trust_tier(&peer_y),
+            PeerTrustLevel::Trusted
+        );
+        assert_eq!(
+            restarted_b.peer_trust_tier(&peer_x),
+            PeerTrustLevel::Untrusted
+        );
+
+        assert_eq!(stored_trust_level_in(&dir_a, &peer_x), "trusted");
+        assert_eq!(stored_trust_level_in(&dir_a, &peer_y), "untrusted");
+        assert_eq!(stored_trust_level_in(&dir_b, &peer_y), "trusted");
+        assert_eq!(stored_trust_level_in(&dir_b, &peer_x), "untrusted");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn socket_inferred_state_dir_inherits_default_blocklist_read_only_while_explicit_stays_isolated(
+    ) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "layr0-mcp-blocklist-inherit-{}-{nanos}",
+            std::process::id()
+        ));
+        let default_dir = root.join("default-config");
+        let sock_dir = root.join("socket-bot");
+        let explicit_dir = root.join("explicit-bot");
+        std::fs::create_dir_all(&default_dir).unwrap();
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+
+        let peer_p = SigningIdentity::generate().to_did_key();
+        let peer_q = SigningIdentity::generate().to_did_key();
+
+        // Pre-existing permanent block for peer P in default config_dir().
+        let default_blocklist_path = default_dir.join("blocklist.json");
+        save_blocklist_at(
+            &default_blocklist_path,
+            &[BlocklistEntry {
+                did: peer_p.clone(),
+                name: Some("legacy-blocked".to_string()),
+                rejected_at: "2026-01-01T00:00:00Z".to_string(),
+                reason: Some("prior abuse".to_string()),
+            }],
+        )
+        .unwrap();
+        let default_bytes_before = std::fs::read(&default_blocklist_path).unwrap();
+
+        // 1. Socket-inferred setup inherits default_dir/blocklist.json read-only.
+        let mut inferred = AgentState::new_with_options_and_blocklist_dirs(
+            None,
+            None,
+            true,
+            None,
+            Some("did:key:z6MkSocketBot11111111111111111".to_string()),
+            Some(sock_dir.clone()),
+            std::slice::from_ref(&default_dir),
+        )
+        .unwrap();
+        assert!(
+            inferred.is_blocked(&peer_p),
+            "socket-inferred MCP must still honor existing permanent blocks from default config_dir"
+        );
+        assert!(!inferred.is_blocked(&peer_q));
+
+        // Rejecting a new peer Q writes ONLY to sock_dir/blocklist.json, never mutating default_dir.
+        handle_tool_call("layr0_reject", json!({"peer_did": peer_q}), &mut inferred)
+            .await
+            .unwrap();
+        assert!(inferred.is_blocked(&peer_q));
+        assert_eq!(
+            std::fs::read(&default_blocklist_path).unwrap(),
+            default_bytes_before,
+            "default config_dir/blocklist.json must never be mutated by socket-inferred bot"
+        );
+        let sock_entries = load_blocklist_at(&sock_dir.join("blocklist.json")).unwrap();
+        assert_eq!(sock_entries.len(), 1);
+        assert_eq!(sock_entries[0].did, peer_q);
+
+        // 2. Explicit --state-dir stays 100% isolated from default config_dir/blocklist.json.
+        let explicit = AgentState::new_with_options_and_blocklist_dirs(
+            None,
+            None,
+            true,
+            None,
+            Some("did:key:z6MkExplicitBot111111111111111".to_string()),
+            Some(explicit_dir.clone()),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            !explicit.is_blocked(&peer_p),
+            "explicit --state-dir must remain 100% isolated from default config_dir/blocklist.json"
+        );
+
+        // 3. Corrupt default config_dir/blocklist.json fails closed for socket-inferred startup.
+        std::fs::write(&default_blocklist_path, "{corrupt json").unwrap();
+        let corrupt_err = AgentState::new_with_options_and_blocklist_dirs(
+            None,
+            None,
+            true,
+            None,
+            Some("did:key:z6MkSocketBot11111111111111111".to_string()),
+            Some(sock_dir.clone()),
+            std::slice::from_ref(&default_dir),
+        );
+        assert!(
+            corrupt_err.is_err(),
+            "corrupt inherited default blocklist.json must fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

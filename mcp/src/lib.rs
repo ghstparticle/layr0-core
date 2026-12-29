@@ -1,6 +1,7 @@
 //! `layr0-mcp` library modules, shared between the `layr0 mcp` subcommand (KTD10)
 //! and the backwards-compatible `layr0-mcp` binary.
 
+pub mod aliases;
 pub mod idempotency;
 pub mod inbox;
 pub mod ownership;
@@ -12,7 +13,7 @@ pub mod tools;
 pub mod transport;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::prelude::*;
@@ -41,6 +42,14 @@ pub struct McpServerOptions {
     pub inbound_notifications: bool,
     /// Label used in startup stderr banner (`"layr0 mcp"` or `"layr0-mcp"`).
     pub binary_label: &'static str,
+    /// Optional explicit state directory (overrides `$LAYR0_STATE_DIR` / `$LAYR0_CONFIG_DIR`
+    /// for ownership lock, idempotency ledger, allowlist/blocklist, peers, and `aliases.toml`).
+    pub state_dir: Option<PathBuf>,
+    /// Additional read-only directories whose `blocklist.json` entries are honored at
+    /// runtime without ever writing back to them (used when `state_dir` is inferred solely
+    /// from `--socket` / `LAYR0_AGENT_SOCKET` so pre-upgrade blocks in default `config_dir()`
+    /// remain enforced).
+    pub extra_read_only_blocklist_dirs: Vec<PathBuf>,
 }
 
 /// Resolve the protocol operating mode: CLI flag > `LAYR0_MCP_PROTOCOL` > default `dual`.
@@ -84,15 +93,18 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
         opts.binary_label
     );
 
-    let state_dir = match tools::config_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!(
-                "{}: cannot determine state directory: {e}",
-                opts.binary_label
-            );
-            std::process::exit(3);
-        }
+    let state_dir = match opts.state_dir {
+        Some(dir) => dir,
+        None => match tools::config_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!(
+                    "{}: cannot determine state directory: {e}",
+                    opts.binary_label
+                );
+                std::process::exit(3);
+            }
+        },
     };
     let _owner_lock = match ownership::acquire(&state_dir) {
         Ok(lock) => lock,
@@ -112,12 +124,14 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
 
     let relay_url = opts.relay.clone();
     let watched_daemon = opts.daemon_bridge.clone();
-    let mut agent_state = match AgentState::new_with_options(
+    let mut agent_state = match AgentState::new_with_options_and_blocklist_dirs(
         opts.relay,
         opts.name,
         opts.wrap_untrusted_peer_data,
         opts.daemon_bridge,
         opts.daemon_did,
+        Some(state_dir.clone()),
+        &opts.extra_read_only_blocklist_dirs,
     ) {
         Ok(state) => state,
         Err(e) => {
@@ -140,7 +154,7 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     let api_token = if opts.stdio {
         None
     } else {
-        Some(load_or_generate_api_token())
+        Some(load_or_generate_api_token_in(&state_dir))
     };
     let app_state = Arc::new(AppState {
         agent_state: tokio::sync::Mutex::new(agent_state),
@@ -185,7 +199,7 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
             match tools::handle_tool_call("layr0_connect_relay", args, &mut state).await {
                 Ok(result) => {
                     tracing::info!("relay connected: {result}");
-                    let saved_peers: Vec<_> = persistence::load_peers()
+                    let saved_peers: Vec<_> = persistence::load_peers_in(&state_dir)
                         .into_iter()
                         .filter(|peer| !state.is_blocked(&peer.did))
                         .collect();
@@ -334,20 +348,13 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let actual_port = listener.local_addr()?.port();
 
-    match tools::config_dir() {
-        Ok(dir) => {
-            if let Err(e) = fs::create_dir_all(&dir) {
-                tracing::warn!("failed to create config dir {}: {e}", dir.display());
-            }
-            if let Err(e) = atomic_write(&dir.join("port"), actual_port.to_string().as_bytes()) {
-                tracing::warn!(
-                    "failed to write port file: {e} — `layr0-mcp status` won't auto-discover this instance"
-                );
-            }
-        }
-        Err(e) => {
-            tracing::warn!("cannot determine config dir for port file: {e}");
-        }
+    if let Err(e) = fs::create_dir_all(&state_dir) {
+        tracing::warn!("failed to create state dir {}: {e}", state_dir.display());
+    }
+    if let Err(e) = atomic_write(&state_dir.join("port"), actual_port.to_string().as_bytes()) {
+        tracing::warn!(
+            "failed to write port file: {e} — `layr0-mcp status` won't auto-discover this instance"
+        );
     }
 
     tracing::info!(
@@ -356,7 +363,8 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     );
     tracing::info!("MCP endpoint: http://localhost:{actual_port}/mcp");
     tracing::info!(
-        "auth: Bearer token required on /mcp and /webhook (token in ~/.config/layr0/api-token)"
+        "auth: Bearer token required on /mcp and /webhook (token in {})",
+        state_dir.join("api-token").display()
     );
 
     tokio::spawn(async {
@@ -373,23 +381,36 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
 }
 
 pub fn load_or_generate_api_token() -> String {
-    if let Ok(dir) = tools::config_dir() {
-        let token_path = dir.join("api-token");
-        if token_path.exists() {
-            if let Ok(existing) = fs::read_to_string(&token_path) {
-                let trimmed = existing.trim().to_string();
-                if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-                    tracing::info!("reusing existing api token from {}", token_path.display());
-                    return trimmed;
-                }
-                tracing::warn!(
-                    "existing api-token file has invalid format (expected 64 hex chars, got {} chars) — regenerating",
-                    trimmed.len()
-                );
-            }
+    match tools::config_dir() {
+        Ok(dir) => load_or_generate_api_token_in(&dir),
+        Err(e) => {
+            tracing::warn!("cannot determine config dir for api-token: {e}");
+            generate_random_api_token()
         }
     }
-    generate_api_token()
+}
+
+pub fn load_or_generate_api_token_in(dir: &Path) -> String {
+    let token_path = dir.join("api-token");
+    if token_path.exists() {
+        if let Ok(existing) = fs::read_to_string(&token_path) {
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                tracing::info!("reusing existing api token from {}", token_path.display());
+                return trimmed;
+            }
+            tracing::warn!(
+                "existing api-token file has invalid format (expected 64 hex chars, got {} chars) — regenerating",
+                trimmed.len()
+            );
+        }
+    }
+    let token = generate_random_api_token();
+    if let Err(e) = fs::create_dir_all(dir) {
+        tracing::warn!("failed to create state dir {}: {e}", dir.display());
+        return token;
+    }
+    write_or_adopt_api_token(dir, token, false)
 }
 
 pub fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -398,24 +419,10 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-fn generate_api_token() -> String {
+fn generate_random_api_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("failed to generate random bytes for api token");
-    let token = hex::encode(bytes);
-
-    match tools::config_dir() {
-        Ok(dir) => {
-            if let Err(e) = fs::create_dir_all(&dir) {
-                tracing::warn!("failed to create config dir {}: {e}", dir.display());
-                return token;
-            }
-            write_or_adopt_api_token(&dir, token, false)
-        }
-        Err(e) => {
-            tracing::warn!("cannot determine config dir for api-token: {e}");
-            token
-        }
-    }
+    hex::encode(bytes)
 }
 
 fn write_or_adopt_api_token(dir: &Path, candidate: String, force: bool) -> String {

@@ -1629,6 +1629,13 @@ impl SessionManager {
                         "displaced old_receiver_index {displaced_old:?} must not remain routed"
                     );
                 }
+                if let Some(aborted_pending) = promoted.aborted_pending_index {
+                    self.index_table.remove(aborted_pending);
+                    debug_assert!(
+                        self.index_table.lookup(aborted_pending).is_none(),
+                        "aborted pending_receiver_index {aborted_pending:?} must not remain routed"
+                    );
+                }
                 if let Some(mut peer) = self.peers.get_mut(&entry.peer_id.0) {
                     peer.their_receiver_index = promoted.their_receiver_index;
                 }

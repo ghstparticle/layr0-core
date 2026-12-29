@@ -57,6 +57,9 @@ pub enum ProofNetError {
     #[error("concurrent v2 rekey glare ignored (local static key wins initiator role)")]
     RekeyGlareIgnored,
 
+    #[error("stale rekey receiver index {0}: does not match active or pending-unconfirmed epoch")]
+    StaleRekeyReceiverIndex(u32),
+
     #[error(
         "concurrent v2 initial handshake glare ignored (local static key wins initiator role)"
     )]
