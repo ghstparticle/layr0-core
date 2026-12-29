@@ -29,7 +29,7 @@ jobs:
     # Live staging and secrets are separate from ordinary PR gating. This manual
     # check is the only workflow that runs the live test.
     if: github.event_name == 'workflow_dispatch' && inputs.confirm_reserved_pair
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       RUST_LOG: info

@@ -21,15 +21,17 @@ use layr0_sdk::mm_proof::{
     sign_service_claim, CanonicalMimeLeaf, EmailMessageHeadersV4, ServiceClaimPayload,
 };
 use layr0_sdk::webvh::{
-    create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+    create_initial_entry, create_update_entry, serialize_did_jsonl, sign_eddsa_jcs_2022,
+    verify_did_log, PreRotatedUpdateKey, WitnessDescriptor, WitnessFileEntry, WitnessParameter,
     SCID_PLACEHOLDER,
 };
 
 use layr0::verify::{
-    derive_live_did_https_url, fetch_did_jsonl_from_url, is_globally_routable_ip,
-    parse_eml_message, parse_recipient_address_list, parse_single_from_mailbox,
-    resolve_live_agent_fetch_result, sanitize_terminal_str, LiveFetchError,
-    EXIT_CODE_UNAUTHENTICATED, MAX_LIVE_DID_LOG_BYTES, OFFLINE_UNAUTHENTICATED_WARNING,
+    derive_live_did_https_url, fetch_did_jsonl_from_url, fetch_did_log_and_witness_from_url,
+    is_globally_routable_ip, parse_eml_message, parse_recipient_address_list,
+    parse_single_from_mailbox, resolve_live_agent_fetch_result, sanitize_terminal_str,
+    LiveFetchError, EXIT_CODE_UNAUTHENTICATED, MAX_LIVE_DID_LOG_BYTES,
+    OFFLINE_UNAUTHENTICATED_WARNING,
 };
 
 const LAYR0_BIN: &str = env!("CARGO_BIN_EXE_layr0");
@@ -645,6 +647,7 @@ fn p1_2_from_header_sender_smuggling_vectors_all_rejected() {
 
 #[tokio::test]
 async fn p2_1_live_agent_fetch_integrity_errors_fail_closed_never_fallback() {
+    layr0_sdk::install_pq_tls_provider();
     layr0_sdk::install_pq_tls_provider();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -1517,4 +1520,200 @@ fn r4_fuzzer_multipart_ascii_apostrophe_and_trailing_dashes_rejected() {
             "'{label}' must fail verification with exit 1"
         );
     }
+}
+
+#[tokio::test]
+async fn live_verify_fetches_sibling_witness_lazily_and_fails_closed_on_missing_or_redirect() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    layr0_sdk::install_pq_tls_provider();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let spawn_pair = |log_body: Vec<u8>,
+                      witness_status: &'static str,
+                      witness_hdrs: &'static str,
+                      witness_body: Vec<u8>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log_hits = Arc::new(AtomicUsize::new(0));
+        let wit_hits = Arc::new(AtomicUsize::new(0));
+        let lh = Arc::clone(&log_hits);
+        let wh = Arc::clone(&wit_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let lb = log_body.clone();
+                let wb = witness_body.clone();
+                let lh = Arc::clone(&lh);
+                let wh = Arc::clone(&wh);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, hdrs, body) = match path {
+                        "/agents/svc/did.jsonl" => {
+                            lh.fetch_add(1, Ordering::SeqCst);
+                            ("200 OK", "", lb)
+                        }
+                        "/agents/svc/did-witness.json" => {
+                            wh.fetch_add(1, Ordering::SeqCst);
+                            (witness_status, witness_hdrs, wb)
+                        }
+                        _ => ("404 Not Found", "", b"nope".to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{hdrs}Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (
+            format!("http://{addr}/agents/svc/did.jsonl"),
+            log_hits,
+            wit_hits,
+        )
+    };
+
+    // 1. Unwitnessed log: zero witness requests.
+    let k1 = PreRotatedUpdateKey::generate();
+    let k2 = PreRotatedUpdateKey::generate();
+    let state = serde_json::json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": "did:webvh:{SCID}:example.test:agents:svc"
+    });
+    let (_did_unwit, entry_unwit, _) =
+        create_initial_entry(&state, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+    let unwit_jsonl = serialize_did_jsonl(std::slice::from_ref(&entry_unwit)).unwrap();
+    let (url, lh, wh) = spawn_pair(
+        unwit_jsonl.into_bytes(),
+        "500 Internal Server Error",
+        "",
+        vec![],
+    )
+    .await;
+    let (_jsonl, wit) = fetch_did_log_and_witness_from_url(&client, &url)
+        .await
+        .expect("unwitnessed fetch should succeed");
+    assert!(wit.is_none());
+    assert_eq!(lh.load(Ordering::SeqCst), 1);
+    assert_eq!(wh.load(Ordering::SeqCst), 0);
+
+    // 2. Witnessed log with valid sibling did-witness.json succeeds.
+    let w1 = SigningIdentity::generate();
+    let wp = WitnessParameter {
+        threshold: 1,
+        witnesses: vec![WitnessDescriptor {
+            id: w1.to_did_key(),
+            weight: 1,
+        }],
+    };
+    let k1 = PreRotatedUpdateKey::generate();
+    let k2 = PreRotatedUpdateKey::generate();
+    let (did_wit, entry_wit, _) =
+        create_initial_entry(&state, k1, &k2, "2026-12-08T10:00:00Z", false, Some(wp)).unwrap();
+    let wit_jsonl = serialize_did_jsonl(std::slice::from_ref(&entry_wit)).unwrap();
+    let witness_doc = serde_json::json!({ "versionId": entry_wit.version_id });
+    let proof = serde_json::to_value(
+        sign_eddsa_jcs_2022(&w1, &witness_doc, "2026-12-08T10:00:01Z").unwrap(),
+    )
+    .unwrap();
+    let witness_json = serde_json::to_string(&vec![WitnessFileEntry {
+        version_id: entry_wit.version_id.clone(),
+        proof: vec![proof],
+    }])
+    .unwrap();
+
+    let (url, lh, wh) = spawn_pair(
+        wit_jsonl.clone().into_bytes(),
+        "200 OK",
+        "",
+        witness_json.into_bytes(),
+    )
+    .await;
+    let (fetched_jsonl, fetched_wit) = fetch_did_log_and_witness_from_url(&client, &url)
+        .await
+        .expect("witnessed fetch should succeed");
+    assert!(fetched_wit.is_some());
+    assert_eq!(lh.load(Ordering::SeqCst), 1);
+    assert_eq!(wh.load(Ordering::SeqCst), 1);
+    verify_did_log(
+        &did_wit,
+        &fetched_jsonl,
+        fetched_wit.as_deref(),
+        Utc::now().timestamp(),
+    )
+    .expect("verified witnessed log");
+
+    // 3. Witnessed log with 404, 500, 201 (non-200), or 302 on did-witness.json MUST ALL fail
+    //    closed as Integrity so `pk=1` NEVER falls back to `embedded_pk_fallback`.
+    let (url_404, _, _) =
+        spawn_pair(wit_jsonl.clone().into_bytes(), "404 Not Found", "", vec![]).await;
+    assert!(matches!(
+        fetch_did_log_and_witness_from_url(&client, &url_404).await,
+        Err(LiveFetchError::Integrity(_))
+    ));
+
+    let (url_500, _, _) = spawn_pair(
+        wit_jsonl.clone().into_bytes(),
+        "500 Internal Server Error",
+        "",
+        b"witness down".to_vec(),
+    )
+    .await;
+    let res_500 = fetch_did_log_and_witness_from_url(&client, &url_500).await;
+    assert!(
+        matches!(res_500, Err(LiveFetchError::Integrity(_))),
+        "HTTP 500 on required did-witness.json must classify as Integrity to prohibit pk=1 fallback, got {res_500:?}"
+    );
+    let mut warnings = Vec::new();
+    assert!(
+        resolve_live_agent_fetch_result(
+            &did_wit,
+            true,
+            res_500.map(|(j, _)| j),
+            Utc::now().timestamp(),
+            &mut warnings
+        )
+        .is_err(),
+        "pk=1 agent resolution must fail closed when required did-witness.json returns HTTP 500"
+    );
+
+    let (url_201, _, _) = spawn_pair(
+        wit_jsonl.clone().into_bytes(),
+        "201 Created",
+        "",
+        b"[]".to_vec(),
+    )
+    .await;
+    assert!(matches!(
+        fetch_did_log_and_witness_from_url(&client, &url_201).await,
+        Err(LiveFetchError::Integrity(_))
+    ));
+
+    let (url_redir, _, _) = spawn_pair(
+        wit_jsonl.into_bytes(),
+        "302 Found",
+        "Location: /other\r\n",
+        vec![],
+    )
+    .await;
+    assert!(matches!(
+        fetch_did_log_and_witness_from_url(&client, &url_redir).await,
+        Err(LiveFetchError::Integrity(_))
+    ));
 }

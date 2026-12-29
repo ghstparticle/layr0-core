@@ -1,0 +1,202 @@
+name: Conversation resolution check
+
+# Enforces that a pull request has zero unresolved review threads and zero
+# active CHANGES_REQUESTED reviews from repository writers before merge.
+#
+# Fork-PR safe by construction:
+# - Never checks out pull request code (API queries only via `gh`).
+# - Minimal read-only permissions (`contents: read`, `pull-requests: read`).
+# - All GitHub expression values pass through step `env:` bindings.
+#
+# Note: GitHub Actions does not fire on thread-resolution clicks
+# (`pull_request_review_thread` is not a supported Actions trigger). The check
+# refreshes automatically on pushes, reviews, comments, and label edits. To
+# refresh a PR check after resolving threads without a new push, re-run the
+# failed check job from the PR Checks tab or toggle a label on the PR.
+# (`workflow_dispatch` is available only for ad-hoc diagnostics; it runs on the
+# dispatched branch rather than attaching a check run to the PR head SHA.)
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+      - labeled
+      - unlabeled
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to inspect (diagnostic only; does not update PR head check)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  evaluate:
+    name: conversation-resolution
+    if: github.event.pull_request == null || github.event.pull_request.draft == false
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    concurrency:
+      group: conversation-resolution-${{ github.event.pull_request.number || inputs.pr || github.run_id }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve PR number
+        id: pr
+        env:
+          DISPATCH_PR: ${{ inputs.pr }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -n "${EVENT_PR_NUMBER:-}" ]; then
+            echo "number=${EVENT_PR_NUMBER}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if ! [[ "${DISPATCH_PR:-}" =~ ^[0-9]+$ ]]; then
+            echo "::error::PR number not in event payload and 'pr' input is not a positive integer."
+            exit 1
+          fi
+          pr_num="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${DISPATCH_PR}" --jq '.number')"
+          echo "number=${pr_num}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check review threads and active CHANGES_REQUESTED reviews
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+
+          owner="${GITHUB_REPOSITORY%/*}"
+          repo="${GITHUB_REPOSITORY#*/}"
+
+          # On synchronize, GitHub updates thread outdated/resolved state
+          # asynchronously after the push event fires. Wait briefly so we do
+          # not race that transition.
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ "${EVENT_ACTION}" = "synchronize" ]; then
+            sleep 8
+          fi
+
+          threads_json="$(mktemp)"
+          reviews_json="$(mktemp)"
+          trap 'rm -f "${threads_json}" "${reviews_json}"' EXIT
+
+          # shellcheck disable=SC2016 # GraphQL variables are expanded by GitHub, not the shell.
+          gh api graphql --paginate \
+            -F owner="${owner}" -F repo="${repo}" -F number="${PR_NUMBER}" \
+            -f query='
+              query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 100, after: $endCursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        isResolved
+                        isOutdated
+                        path
+                        line
+                        comments(first: 1) { nodes { author { login } } }
+                      }
+                    }
+                  }
+                }
+              }
+            ' \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[]' \
+            | jq -s '.' > "${threads_json}"
+
+          # latestOpinionatedReviews(writersOnly: true) returns each
+          # repository writer's most recent APPROVED, CHANGES_REQUESTED, or
+          # DISMISSED review (ignoring follow-up COMMENTED reviews that do not
+          # clear a block, and preventing arbitrary outside accounts on a
+          # public repository from DoS-blocking PRs).
+          # shellcheck disable=SC2016 # GraphQL variables are expanded by GitHub, not the shell.
+          gh api graphql --paginate \
+            -F owner="${owner}" -F repo="${repo}" -F number="${PR_NUMBER}" \
+            -f query='
+              query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    latestOpinionatedReviews(first: 100, after: $endCursor, writersOnly: true) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        state
+                        submittedAt
+                        url
+                        author { login }
+                      }
+                    }
+                  }
+                }
+              }
+            ' \
+            --jq '.data.repository.pullRequest.latestOpinionatedReviews.nodes[]' \
+            | jq -s '.' > "${reviews_json}"
+
+          total_threads="$(jq 'length' "${threads_json}")"
+          unresolved="$(jq '[.[] | select(.isResolved == false)] | length' "${threads_json}")"
+          unresolved_active="$(jq '[.[] | select(.isResolved == false and .isOutdated == false)] | length' "${threads_json}")"
+          unresolved_outdated=$((unresolved - unresolved_active))
+          changes_requested="$(jq '[.[] | select(.state == "CHANGES_REQUESTED")] | length' "${reviews_json}")"
+
+          echo "threads: total=${total_threads} unresolved=${unresolved} (active=${unresolved_active} outdated=${unresolved_outdated})"
+          echo "reviews: active_writer_changes_requested=${changes_requested}"
+
+          if [ "${unresolved}" -eq 0 ] && [ "${changes_requested}" -eq 0 ]; then
+            # shellcheck disable=SC2016 # Backticks are literal Markdown formatting.
+            printf '## Conversation & review gate passed\n\n- Review threads: %s total, 0 unresolved\n- Active writer `CHANGES_REQUESTED` reviews: 0\n' \
+              "${total_threads}" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          {
+            printf '## Conversation & review gate failed\n\n'
+            printf -- '- Unresolved review threads: **%s** (%s on current code, %s outdated)\n' \
+              "${unresolved}" "${unresolved_active}" "${unresolved_outdated}"
+            # shellcheck disable=SC2016 # Backticks are literal Markdown formatting.
+            printf -- '- Active writer `CHANGES_REQUESTED` reviews: **%s**\n\n' "${changes_requested}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${unresolved}" -gt 0 ]; then
+            # shellcheck disable=SC2016 # jq variables are expanded by jq, not the shell.
+            thread_listing="$(jq -r '
+              [.[] | select(.isResolved == false)] as $u |
+              ($u | length) as $count |
+              ([$u[0:10] | .[] |
+                "- `" + .path + (if .line then ":" + (.line | tostring) else "" end) + "` by `" +
+                (.comments.nodes[0].author.login // "unknown") + "`" +
+                (if .isOutdated then " *(outdated)*" else "" end)
+              ] | join("\n")) +
+              (if $count > 10 then "\n\n_... and " + ($count - 10 | tostring) + " more._" else "" end)
+            ' "${threads_json}")"
+            printf '### Unresolved review threads\n\n%s\n\n' "${thread_listing}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ "${changes_requested}" -gt 0 ]; then
+            # shellcheck disable=SC2016 # jq variables are expanded by jq, not the shell.
+            review_listing="$(jq -r '
+              [.[] | select(.state == "CHANGES_REQUESTED")] |
+              map("- `" + (.author.login // "unknown") + "` (" + (.submittedAt // "unknown time") + ") — " + (.url // "")) |
+              join("\n")
+            ' "${reviews_json}")"
+            # shellcheck disable=SC2016 # Backticks are literal Markdown formatting.
+            printf '### Active writer `CHANGES_REQUESTED` reviews\n\n%s\n\n' "${review_listing}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          # shellcheck disable=SC2016 # Backticks are literal Markdown formatting.
+          printf -- '---\n\nResolve all review threads and address or dismiss active writer `CHANGES_REQUESTED` reviews. After resolving threads without a new push, re-run this failed check from the PR Checks tab (or push a commit / toggle a label on the PR to refresh the PR head check).\n' \
+            >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "::error::PR #${PR_NUMBER} has ${unresolved} unresolved review thread(s) and ${changes_requested} active writer CHANGES_REQUESTED review(s). See workflow summary for details."
+          exit 1

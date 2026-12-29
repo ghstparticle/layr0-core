@@ -20,6 +20,16 @@ pub const SOCKET_PROTOCOL_VERSION: u8 = 1;
 /// Maximum CBOR RPC frame payload size (4 MiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Verified `did:webvh` log bundle forwarded to `layr0 agent` so the custody daemon
+/// independently verifies the log and atomically derives both active keys and monotonic tip pins.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebvhLogBundle {
+    pub did_jsonl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_json: Option<String>,
+}
+
 /// Closed set of typed operations accepted by `layr0 agent`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -45,6 +55,20 @@ pub enum AgentOp {
         /// Optional base64-encoded 1,952-byte ML-DSA-65 public key for verifying inbound `sealed-pq-v1` envelopes.
         #[serde(default)]
         peer_mldsa65_pub_b64: Option<String>,
+        /// Optional verified `did:webvh` log bundle (`did.jsonl` + optional `did-witness.json`).
+        /// When supplied, the daemon independently verifies the log, binds the peer's keys to the
+        /// log, clears withdrawn keys, and enforces monotonic log-tip pinning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_webvh_log: Option<WebvhLogBundle>,
+    },
+
+    /// Submit an independently verified `did:webvh` log bundle (for example a deactivation or
+    /// final X25519 withdrawal fetched by a client before `Connect`/`EnsurePeer`) so the custody
+    /// daemon verifies DID, witness, policy, and prefix continuity and durably retires any known
+    /// or quarantined peer registration without requiring an inactive transport key.
+    ObserveWebvhLog {
+        peer_did: String,
+        peer_webvh_log: WebvhLogBundle,
     },
 
     /// Register a peer like [`AgentOp::Connect`], but keep a Wire v2 session that recently
@@ -56,6 +80,9 @@ pub enum AgentOp {
         peer_mlkem768_pub_b64: Option<String>,
         #[serde(default)]
         peer_mldsa65_pub_b64: Option<String>,
+        /// Optional verified `did:webvh` log bundle (`did.jsonl` + optional `did-witness.json`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_webvh_log: Option<WebvhLogBundle>,
     },
 
     /// Encrypt and transmit an application payload over an established session, or
@@ -305,6 +332,7 @@ impl AgentOp {
             Self::ConnectRelay { .. } => "connect_relay",
             Self::Connect { .. } => "connect",
             Self::EnsurePeer { .. } => "ensure_peer",
+            Self::ObserveWebvhLog { .. } => "observe_webvh_log",
             Self::Send { .. } => "send",
             Self::Recv { .. } => "recv",
             Self::RecvFrom { .. } => "recv_from",
@@ -437,6 +465,12 @@ pub enum AgentResponse {
         peer_id: u32,
         wire_version: u16,
         session_ready: bool,
+    },
+
+    WebvhLogObserved {
+        peer_did: String,
+        /// `true` when the verified log durably retired an existing or quarantined peer.
+        retired: bool,
     },
 
     Sent {

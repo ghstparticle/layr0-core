@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use layr0_core::identity::{KeyIdMultihash, MlDsa65PublicKey, ML_DSA_65_PK_LEN};
-use layr0_sdk::webvh::{verify_did_log, ParsedWebvhDid, VerifiedDidLog};
+use layr0_sdk::webvh::{
+    derive_sibling_witness_url, did_log_requires_witness, verify_did_log, ParsedWebvhDid,
+    VerifiedDidLog,
+};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::sync::{watch, Semaphore};
@@ -454,7 +457,7 @@ impl DidResolver {
     ) -> Result<Arc<CachedDidIdentity>, RelayError> {
         let target = derive_did_fetch_target(did, self.allow_insecure_local_did)?;
 
-        let jsonl = {
+        let (jsonl, witness_json) = {
             let _fetch_permit = tokio::time::timeout(
                 self.semaphore_acquire_timeout,
                 Arc::clone(&self.fetch_semaphore).acquire_owned(),
@@ -467,7 +470,20 @@ impl DidResolver {
 
             let addrs = resolve_and_validate_socket_addrs(&target).await?;
             let client = build_pinned_http_client(&target.host, &addrs, target.is_loopback_http)?;
-            fetch_did_jsonl_bounded(&client, &target.url).await?
+            let jsonl = fetch_did_jsonl_bounded(&client, &target.url).await?;
+            precheck_did_jsonl_bounds(&jsonl)?;
+            let witness_json = if did_log_requires_witness(&jsonl) {
+                let witness_url = derive_sibling_witness_url(&target.url).ok_or_else(|| {
+                    RelayError::Unauthorized(
+                        "cannot derive sibling did-witness.json URL".to_string(),
+                    )
+                })?;
+                let raw = fetch_did_witness_bounded(&client, &witness_url).await?;
+                Some(raw)
+            } else {
+                None
+            };
+            (jsonl, witness_json)
         };
 
         // Acquire an OWNED verify permit with bounded timeout (R2-P2-D) and move it INTO
@@ -488,10 +504,13 @@ impl DidResolver {
         let compact = tokio::task::spawn_blocking(move || {
             let _permit = verify_permit;
             precheck_did_jsonl_bounds(&jsonl)?;
-            let verified = verify_did_log(&did_owned, &jsonl, None, now_i64).map_err(|e| {
-                tracing::debug!(did = %did_owned, error = %e, "did:webvh verification failed");
-                RelayError::Unauthorized("did:webvh cryptographic verification failed".to_string())
-            })?;
+            let verified = verify_did_log(&did_owned, &jsonl, witness_json.as_deref(), now_i64)
+                .map_err(|e| {
+                    tracing::debug!(did = %did_owned, error = %e, "did:webvh verification failed");
+                    RelayError::Unauthorized(
+                        "did:webvh cryptographic verification failed".to_string(),
+                    )
+                })?;
             Ok::<CachedDidIdentity, RelayError>(CachedDidIdentity::from_verified_log(&verified))
         })
         .await
@@ -958,19 +977,43 @@ fn build_pinned_http_client(
         .map_err(|e| RelayError::Internal(format!("build did:webvh HTTP client: {e}")))
 }
 
-/// Fetch a `did.jsonl` payload over HTTP(S), refusing redirects, non-2xx statuses,
+/// Fetch a `did.jsonl` payload over HTTP(S), refusing redirects, non-200 statuses,
 /// bodies exceeding [`MAX_DID_LOG_BYTES`] (`256 KiB`), and invalid UTF-8.
 pub async fn fetch_did_jsonl_bounded(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<String, RelayError> {
+    fetch_bounded_utf8_document(
+        client,
+        url,
+        "application/jsonl+json, text/plain",
+        "did.jsonl",
+    )
+    .await
+}
+
+/// Fetch a sibling `did-witness.json` payload over HTTP(S) under the exact same guards
+/// (no redirects, exact HTTP 200 OK, [`MAX_DID_LOG_BYTES`] cap, valid UTF-8).
+async fn fetch_did_witness_bounded(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<String, RelayError> {
+    fetch_bounded_utf8_document(client, url, "application/json", "did-witness.json").await
+}
+
+async fn fetch_bounded_utf8_document(
+    client: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    label: &str,
+) -> Result<String, RelayError> {
     let mut resp = client
         .get(url)
-        .header("Accept", "application/jsonl+json, text/plain")
+        .header("Accept", accept)
         .send()
         .await
         .map_err(|e| {
-            tracing::warn!(error = %e, "did.jsonl HTTP fetch failed");
+            tracing::warn!(error = %e, label = %label, "did:webvh HTTP fetch failed");
             RelayError::DidResolutionUnavailable("DID resolution unavailable".to_string())
         })?;
 
@@ -990,7 +1033,7 @@ pub async fn fetch_did_jsonl_bounded(
             "DID resolution unavailable".to_string(),
         ));
     }
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(RelayError::Unauthorized(
             "DID document could not be retrieved".to_string(),
         ));
@@ -1007,7 +1050,7 @@ pub async fn fetch_did_jsonl_bounded(
 
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        tracing::warn!(error = %e, "error reading did.jsonl body");
+        tracing::warn!(error = %e, label = %label, "error reading did:webvh body");
         RelayError::DidResolutionUnavailable("DID resolution unavailable".to_string())
     })? {
         if chunk.len() > MAX_DID_LOG_BYTES.saturating_sub(bytes.len()) {
@@ -1468,5 +1511,172 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn relay_did_resolver_lazily_fetches_sibling_witness_and_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use layr0_core::identity::SigningIdentity;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sign_eddsa_jcs_2022, PreRotatedUpdateKey,
+            WitnessDescriptor, WitnessFileEntry, WitnessParameter,
+        };
+
+        let spawn_did_host = |witness_param: Option<WitnessParameter>,
+                              witness_status: &'static str,
+                              witness_hdrs: &'static str,
+                              witness_body_override: Option<Vec<u8>>,
+                              signer: Option<SigningIdentity>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let state = serde_json::json!({
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": format!("did:webvh:{{SCID}}:127.0.0.1%3A{port}:agents:relay-peer")
+            });
+            let (did, entry1, _) = create_initial_entry(
+                &state,
+                k1,
+                &k2,
+                "2026-12-08T10:00:00Z",
+                false,
+                witness_param,
+            )
+            .unwrap();
+            let jsonl = serialize_did_jsonl(std::slice::from_ref(&entry1)).unwrap();
+            let witness_body = match witness_body_override {
+                Some(b) => b,
+                None => match signer {
+                    Some(ref w) => {
+                        let doc = serde_json::json!({ "versionId": entry1.version_id });
+                        let proof = serde_json::to_value(
+                            sign_eddsa_jcs_2022(w, &doc, "2026-12-08T10:00:01Z").unwrap(),
+                        )
+                        .unwrap();
+                        serde_json::to_vec(&vec![WitnessFileEntry {
+                            version_id: entry1.version_id.clone(),
+                            proof: vec![proof],
+                        }])
+                        .unwrap()
+                    }
+                    None => Vec::new(),
+                },
+            };
+
+            let log_hits = Arc::new(AtomicUsize::new(0));
+            let wit_hits = Arc::new(AtomicUsize::new(0));
+            let lh = Arc::clone(&log_hits);
+            let wh = Arc::clone(&wit_hits);
+            let lb = jsonl.into_bytes();
+
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let lb = lb.clone();
+                    let wb = witness_body.clone();
+                    let lh = Arc::clone(&lh);
+                    let wh = Arc::clone(&wh);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, hdrs, body) = match path {
+                            "/agents/relay-peer/did.jsonl" => {
+                                lh.fetch_add(1, Ordering::SeqCst);
+                                ("200 OK", "", lb)
+                            }
+                            "/agents/relay-peer/did-witness.json" => {
+                                wh.fetch_add(1, Ordering::SeqCst);
+                                (witness_status, witness_hdrs, wb)
+                            }
+                            _ => ("404 Not Found", "", b"nope".to_vec()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{hdrs}Connection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(&body).await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+
+            (did, log_hits, wit_hits)
+        };
+
+        let resolver = DidResolver::new(
+            64,
+            1024 * 1024,
+            60,
+            Duration::from_secs(2),
+            true,
+            Arc::new(crate::config::SystemClock),
+        );
+
+        // 1. Unwitnessed DID makes 1 request and 0 witness requests.
+        let (did_unwit, lh, wh) =
+            spawn_did_host(None, "500 Internal Server Error", "", None, None).await;
+        let resolved = resolver
+            .resolve_without_caching(&did_unwit)
+            .await
+            .expect("unwitnessed DID should resolve in relay");
+        assert_eq!(resolved.identity.did, did_unwit);
+        assert_eq!(lh.load(Ordering::SeqCst), 1);
+        assert_eq!(wh.load(Ordering::SeqCst), 0);
+
+        // 2. Witnessed DID with valid sibling did-witness.json makes 2 requests and resolves.
+        let w1 = SigningIdentity::generate();
+        let wp = WitnessParameter {
+            threshold: 1,
+            witnesses: vec![WitnessDescriptor {
+                id: w1.to_did_key(),
+                weight: 1,
+            }],
+        };
+        let (did_wit, lh, wh) =
+            spawn_did_host(Some(wp.clone()), "200 OK", "", None, Some(w1)).await;
+        let resolved = resolver
+            .resolve_without_caching(&did_wit)
+            .await
+            .expect("witnessed DID with valid sibling should resolve in relay");
+        assert_eq!(resolved.identity.did, did_wit);
+        assert_eq!(lh.load(Ordering::SeqCst), 1);
+        assert_eq!(wh.load(Ordering::SeqCst), 1);
+
+        // 3. Witnessed DID with missing (404), redirected (302), or non-200 (201) fails closed.
+        let (did_404, _, wh404) =
+            spawn_did_host(Some(wp.clone()), "404 Not Found", "", Some(vec![]), None).await;
+        assert!(resolver.resolve_without_caching(&did_404).await.is_err());
+        assert_eq!(wh404.load(Ordering::SeqCst), 1);
+
+        let (did_redir, _, wh_redir) = spawn_did_host(
+            Some(wp.clone()),
+            "302 Found",
+            "Location: /other\r\n",
+            Some(vec![]),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            resolver.resolve_without_caching(&did_redir).await,
+            Err(RelayError::Forbidden(_))
+        ));
+        assert_eq!(wh_redir.load(Ordering::SeqCst), 1);
+
+        let (did_201, _, _) =
+            spawn_did_host(Some(wp), "201 Created", "", Some(b"[]".to_vec()), None).await;
+        assert!(resolver.resolve_without_caching(&did_201).await.is_err());
     }
 }

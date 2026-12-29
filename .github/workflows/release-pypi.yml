@@ -36,7 +36,7 @@ permissions:
 jobs:
   validate-release:
     name: Validate Python release intent
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     outputs:
       should_publish: ${{ steps.release.outputs.should_publish }}
     steps:
@@ -94,7 +94,7 @@ jobs:
   build:
     name: Build (${{ matrix.runner }} / ${{ matrix.target }})
     needs: validate-release
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'ubuntu-latest' && (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -126,7 +126,7 @@ jobs:
   sdist:
     name: Build sdist
     needs: validate-release
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -146,7 +146,7 @@ jobs:
   smoke-wheel:
     name: Smoke wheel (${{ matrix.runner }} / ${{ matrix.target }} / Python ${{ matrix.python }})
     needs: [validate-release, build]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'ubuntu-latest' && (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
@@ -183,7 +183,7 @@ jobs:
   smoke-sdist:
     name: Smoke sdist (Python ${{ matrix.python }})
     needs: [validate-release, sdist]
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -216,7 +216,7 @@ jobs:
   publish:
     name: Publish to PyPI (OIDC)
     needs: [validate-release, build, sdist, smoke-wheel, smoke-sdist]
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     # Publish ONLY on a version-tag push to the canonical repo. This excludes
     # forks (github.repository check) and every workflow_dispatch run (dry run).
     if: >-

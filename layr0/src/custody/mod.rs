@@ -1507,18 +1507,66 @@ fn next_strict_version_time(entries: &[WebvhLogEntry]) -> String {
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Outcome of [`atomic_write_bytes_checked`], distinguishing failures that occurred
+/// *before* `rename()` (disk untouched) from post-rename parent-directory `sync_all()`
+/// failures (disk already mutated; callers must freeze/quarantine affected state rather than
+/// retrying from stale in-memory state).
+#[derive(Debug)]
+pub enum AtomicWriteError {
+    BeforeRename(CustodyError),
+    AfterRenameSync(CustodyError),
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeRename(e) | Self::AfterRenameSync(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<AtomicWriteError> for CustodyError {
+    fn from(e: AtomicWriteError) -> Self {
+        match e {
+            AtomicWriteError::BeforeRename(err) | AtomicWriteError::AfterRenameSync(err) => err,
+        }
+    }
+}
+
 /// Atomic write with `O_EXCL` temp file, explicit mode (`0600` for secrets),
-/// `sync_all`, atomic rename, and parent-directory fsync.
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CustodyError> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| CustodyError::Io(format!("no parent dir for {}", path.display())))?;
-    fs::create_dir_all(dir)
-        .map_err(|e| CustodyError::Io(format!("create {}: {e}", dir.display())))?;
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| CustodyError::Io(format!("invalid filename {}", path.display())))?;
+/// `sync_all`, parent-directory handle opened **before** `rename()` (so unreadable
+/// directories like `0300` fail before mutating disk), atomic rename, and
+/// parent-directory fsync.
+pub fn atomic_write_bytes_checked(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), AtomicWriteError> {
+    let dir = path.parent().ok_or_else(|| {
+        AtomicWriteError::BeforeRename(CustodyError::Io(format!(
+            "no parent dir for {}",
+            path.display()
+        )))
+    })?;
+    fs::create_dir_all(dir).map_err(|e| {
+        AtomicWriteError::BeforeRename(CustodyError::Io(format!("create {}: {e}", dir.display())))
+    })?;
+    let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        AtomicWriteError::BeforeRename(CustodyError::Io(format!(
+            "invalid filename {}",
+            path.display()
+        )))
+    })?;
+
+    // Open the parent directory BEFORE creating/renaming so write/search-only dirs (e.g. 0300)
+    // fail closed BEFORE `rename()` can mutate on-disk state.
+    #[cfg(unix)]
+    let dir_handle = File::open(dir).map_err(|e| {
+        AtomicWriteError::BeforeRename(CustodyError::Io(format!(
+            "open parent dir {}: {e}",
+            dir.display()
+        )))
+    })?;
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -1537,32 +1585,44 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Cu
     #[cfg(not(unix))]
     let _ = mode;
 
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| CustodyError::Io(format!("create temp {}: {e}", tmp.display())))?;
+    let mut file = opts.open(&tmp).map_err(|e| {
+        AtomicWriteError::BeforeRename(CustodyError::Io(format!(
+            "create temp {}: {e}",
+            tmp.display()
+        )))
+    })?;
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp);
-        return Err(CustodyError::Io(format!(
+        return Err(AtomicWriteError::BeforeRename(CustodyError::Io(format!(
             "write temp {}: {e}",
             tmp.display()
-        )));
+        ))));
     }
     drop(file);
 
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
-        return Err(CustodyError::Io(format!(
+        return Err(AtomicWriteError::BeforeRename(CustodyError::Io(format!(
             "rename {} -> {}: {e}",
             tmp.display(),
             path.display()
-        )));
+        ))));
     }
     #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+    dir_handle.sync_all().map_err(|e| {
+        AtomicWriteError::AfterRenameSync(CustodyError::Io(format!(
+            "fsync parent dir {}: {e}",
+            dir.display()
+        )))
+    })?;
     Ok(())
+}
+
+/// Atomic write with `O_EXCL` temp file, explicit mode (`0600` for secrets),
+/// `sync_all`, atomic rename, and parent-directory fsync.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CustodyError> {
+    atomic_write_bytes_checked(path, bytes, mode).map_err(Into::into)
 }
 
 #[cfg(test)]

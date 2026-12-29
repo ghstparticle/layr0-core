@@ -623,6 +623,7 @@ async fn two_daemons_wire_v2_handshake_send_recv_and_pin_persistence() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -643,6 +644,7 @@ async fn two_daemons_wire_v2_handshake_send_recv_and_pin_persistence() {
             peer_addr: Some(handle_b.listen_addr().to_string()),
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();

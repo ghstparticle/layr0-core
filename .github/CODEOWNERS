@@ -1,0 +1,24 @@
+# Code owners for security-sensitive paths.
+# A malicious PR that modifies these paths could exfiltrate secrets at workflow
+# runtime, weaken merge/supply-chain gates, or inject unreviewed build,
+# dependency, or packaging changes; require an explicit maintainer review.
+# See: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-security/customizing-your-repository/about-code-owners
+#
+# Coverage rationale: anything a workflow can `run:` or invoke, compile-time
+# Cargo build scripts and configs, packaging manifests, git hooks, installer
+# scripts, and CODEOWNERS itself are part of the repository's trust boundary.
+
+.github/workflows/  @ghstparticle/maintainers
+.github/scripts/    @ghstparticle/maintainers
+.github/actions/    @ghstparticle/maintainers
+.githooks/          @ghstparticle/maintainers
+.cargo/             @ghstparticle/maintainers
+scripts/            @ghstparticle/maintainers
+.github/CODEOWNERS  @ghstparticle/maintainers
+Cargo.toml          @ghstparticle/maintainers
+Cargo.lock          @ghstparticle/maintainers
+deny.toml           @ghstparticle/maintainers
+build.rs            @ghstparticle/maintainers
+layr0/install.sh    @ghstparticle/maintainers
+package.json        @ghstparticle/maintainers
+pyproject.toml      @ghstparticle/maintainers

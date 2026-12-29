@@ -21,11 +21,11 @@ use serde_json::{json, Value};
 use layr0_mcp::push::{DaemonInboxStatus, InboundNotice};
 use layr0_mcp::tools::{
     DaemonBridge, DaemonEmailStatus, DaemonSendAuthorizedRequest, DaemonSignedHttpHeaders,
-    DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request, InboxMessage,
+    DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request, FetchedWebvhLog, InboxMessage,
 };
 use layr0_mcp::{run_mcp_server, McpServerOptions};
 
-use crate::agent::ops::{AgentOp, AgentResponse};
+use crate::agent::ops::{AgentOp, AgentResponse, WebvhLogBundle};
 use crate::agent::socket::AgentClient;
 use crate::custody::CustodyIdentity;
 
@@ -86,6 +86,27 @@ impl DaemonBridge for SocketDaemonBridge {
         peer_wire_versions: Vec<u16>,
         peer_addr: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        self.connect_peer_with_pq_keys_and_webvh(
+            peer_did,
+            peer_x25519_pub_b64,
+            peer_mlkem768_pub_b64,
+            peer_mldsa65_pub_b64,
+            peer_wire_versions,
+            peer_addr,
+            None,
+        )
+    }
+
+    fn connect_peer_with_pq_keys_and_webvh(
+        &self,
+        peer_did: String,
+        peer_x25519_pub_b64: String,
+        peer_mlkem768_pub_b64: Option<String>,
+        peer_mldsa65_pub_b64: Option<String>,
+        peer_wire_versions: Vec<u16>,
+        peer_addr: Option<String>,
+        peer_webvh_log: Option<FetchedWebvhLog>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
         Box::pin(async move {
             let op = AgentOp::Connect {
                 peer_did,
@@ -94,6 +115,10 @@ impl DaemonBridge for SocketDaemonBridge {
                 peer_addr,
                 peer_mlkem768_pub_b64,
                 peer_mldsa65_pub_b64,
+                peer_webvh_log: peer_webvh_log.map(|l| WebvhLogBundle {
+                    did_jsonl: l.did_jsonl,
+                    witness_json: l.witness_json,
+                }),
             };
             match self.client.call(&op).await? {
                 AgentResponse::Connected {
@@ -110,6 +135,29 @@ impl DaemonBridge for SocketDaemonBridge {
                 })),
                 AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
                 other => Err(format!("unexpected daemon response to Connect: {other:?}")),
+            }
+        })
+    }
+
+    fn observe_webvh_log(
+        &self,
+        peer_did: String,
+        peer_webvh_log: FetchedWebvhLog,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            let op = AgentOp::ObserveWebvhLog {
+                peer_did,
+                peer_webvh_log: WebvhLogBundle {
+                    did_jsonl: peer_webvh_log.did_jsonl,
+                    witness_json: peer_webvh_log.witness_json,
+                },
+            };
+            match self.client.call(&op).await? {
+                AgentResponse::WebvhLogObserved { .. } => Ok(()),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to ObserveWebvhLog: {other:?}"
+                )),
             }
         })
     }

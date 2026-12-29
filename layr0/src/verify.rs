@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::prelude::*;
@@ -34,7 +34,10 @@ use layr0_sdk::mm_proof::{
 };
 use layr0_sdk::webvh::fetch::is_forbidden_hostname;
 pub use layr0_sdk::webvh::fetch::is_globally_routable_ip;
-use layr0_sdk::webvh::{verify_did_log, KeyValidityWindow, ParsedWebvhDid, VerifiedDidLog};
+use layr0_sdk::webvh::{
+    derive_sibling_witness_url, did_log_requires_witness, verify_did_log, KeyValidityWindow,
+    ParsedWebvhDid, VerifiedDidLog,
+};
 
 /// Pinned production MultiMail v2 service DID used by default in `--live` mode.
 pub const DEFAULT_MULTIMAIL_SERVICE_DID: &str =
@@ -397,35 +400,89 @@ pub async fn verify_mm_proof_eml_bytes(
         enforce_service_did_pin_pre_fetch(&inspected.manifest.svc_did, args, &mut warnings)?;
 
     // 6. Resolve service (and optional/live agent) did:webvh logs against current wall-clock time.
-    let (mode_name, svc_log, agent_log, agent_key_source) = if let Some(ref svc_path) =
-        args.service_did_log
-    {
-        let svc_jsonl = fs::read_to_string(svc_path).map_err(|e| {
-            format!(
-                "failed to read --service-did-log {}: {e}",
-                svc_path.display()
+    let (mode_name, svc_log, agent_log, agent_key_source) =
+        if let Some(ref svc_path) = args.service_did_log {
+            let svc_jsonl = fs::read_to_string(svc_path).map_err(|e| {
+                format!(
+                    "failed to read --service-did-log {}: {e}",
+                    svc_path.display()
+                )
+            })?;
+            let svc_witness = read_local_sibling_witness(svc_path, &svc_jsonl)?;
+            let svc_log = verify_did_log(
+                &inspected.manifest.svc_did,
+                &svc_jsonl,
+                svc_witness.as_deref(),
+                wall_now_i64,
             )
-        })?;
-        let svc_log = verify_did_log(&inspected.manifest.svc_did, &svc_jsonl, None, wall_now_i64)
             .map_err(|e| {
-            format!(
-                "service did:webvh log verification failed for '{}': {e}",
-                inspected.manifest.svc_did
-            )
-        })?;
+                format!(
+                    "service did:webvh log verification failed for '{}': {e}",
+                    inspected.manifest.svc_did
+                )
+            })?;
 
-        let (agent_log, key_src) = match &args.agent_did_log {
-            Some(agent_path) => {
+            let (agent_log, key_src) = match &args.agent_did_log {
+                Some(agent_path) => {
+                    let agent_jsonl = fs::read_to_string(agent_path).map_err(|e| {
+                        format!(
+                            "failed to read --agent-did-log {}: {e}",
+                            agent_path.display()
+                        )
+                    })?;
+                    let agent_witness = read_local_sibling_witness(agent_path, &agent_jsonl)?;
+                    let verified_agent = verify_did_log(
+                        &inspected.manifest.agent_did,
+                        &agent_jsonl,
+                        agent_witness.as_deref(),
+                        wall_now_i64,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "agent did:webvh log verification failed for '{}': {e}",
+                            inspected.manifest.agent_did
+                        )
+                    })?;
+                    (Some(verified_agent), "local_did_log".to_string())
+                }
+                None => (None, "embedded_pk".to_string()),
+            };
+            ("offline-did-log".to_string(), svc_log, agent_log, key_src)
+        } else {
+            // `--live`: fetch over HTTPS (TLS 1.3 minimum, prefers X25519MLKEM768, redirects refused, SSRF blocked).
+            let (svc_jsonl, svc_witness) = fetch_live_did_log_bundle(&inspected.manifest.svc_did)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "live service did:webvh fetch failed for '{}': {e}",
+                        inspected.manifest.svc_did
+                    )
+                })?;
+            let svc_log = verify_did_log(
+                &inspected.manifest.svc_did,
+                &svc_jsonl,
+                svc_witness.as_deref(),
+                wall_now_i64,
+            )
+            .map_err(|e| {
+                format!(
+                    "live service did:webvh log verification failed for '{}': {e}",
+                    inspected.manifest.svc_did
+                )
+            })?;
+
+            let (agent_log, key_src) = if let Some(ref agent_path) = args.agent_did_log {
                 let agent_jsonl = fs::read_to_string(agent_path).map_err(|e| {
                     format!(
                         "failed to read --agent-did-log {}: {e}",
                         agent_path.display()
                     )
                 })?;
+                let agent_witness = read_local_sibling_witness(agent_path, &agent_jsonl)?;
                 let verified_agent = verify_did_log(
                     &inspected.manifest.agent_did,
                     &agent_jsonl,
-                    None,
+                    agent_witness.as_deref(),
                     wall_now_i64,
                 )
                 .map_err(|e| {
@@ -435,65 +492,23 @@ pub async fn verify_mm_proof_eml_bytes(
                     )
                 })?;
                 (Some(verified_agent), "local_did_log".to_string())
-            }
-            None => (None, "embedded_pk".to_string()),
+            } else {
+                let fetch_res = fetch_live_did_log_bundle(&inspected.manifest.agent_did).await;
+                resolve_live_agent_fetch_bundle_result(
+                    &inspected.manifest.agent_did,
+                    inspected.manifest.includes_pk,
+                    fetch_res,
+                    wall_now_i64,
+                    &mut warnings,
+                )?
+            };
+            let mode = if service_did_pinned {
+                "live".to_string()
+            } else {
+                "live-untrusted-service".to_string()
+            };
+            (mode, svc_log, agent_log, key_src)
         };
-        ("offline-did-log".to_string(), svc_log, agent_log, key_src)
-    } else {
-        // `--live`: fetch over HTTPS (TLS 1.3 minimum, prefers X25519MLKEM768, redirects refused, SSRF blocked).
-        let svc_jsonl = fetch_live_did_jsonl(&inspected.manifest.svc_did)
-            .await
-            .map_err(|e| {
-                format!(
-                    "live service did:webvh fetch failed for '{}': {e}",
-                    inspected.manifest.svc_did
-                )
-            })?;
-        let svc_log = verify_did_log(&inspected.manifest.svc_did, &svc_jsonl, None, wall_now_i64)
-            .map_err(|e| {
-            format!(
-                "live service did:webvh log verification failed for '{}': {e}",
-                inspected.manifest.svc_did
-            )
-        })?;
-
-        let (agent_log, key_src) = if let Some(ref agent_path) = args.agent_did_log {
-            let agent_jsonl = fs::read_to_string(agent_path).map_err(|e| {
-                format!(
-                    "failed to read --agent-did-log {}: {e}",
-                    agent_path.display()
-                )
-            })?;
-            let verified_agent = verify_did_log(
-                &inspected.manifest.agent_did,
-                &agent_jsonl,
-                None,
-                wall_now_i64,
-            )
-            .map_err(|e| {
-                format!(
-                    "agent did:webvh log verification failed for '{}': {e}",
-                    inspected.manifest.agent_did
-                )
-            })?;
-            (Some(verified_agent), "local_did_log".to_string())
-        } else {
-            let fetch_res = fetch_live_did_jsonl(&inspected.manifest.agent_did).await;
-            resolve_live_agent_fetch_result(
-                &inspected.manifest.agent_did,
-                inspected.manifest.includes_pk,
-                fetch_res,
-                wall_now_i64,
-                &mut warnings,
-            )?
-        };
-        let mode = if service_did_pinned {
-            "live".to_string()
-        } else {
-            "live-untrusted-service".to_string()
-        };
-        (mode, svc_log, agent_log, key_src)
-    };
 
     // 7. Resolve service & agent keys with strict `[active_from, active_until]` window enforcement (P2-3).
     let iat_i64 = i64::try_from(inspected.service_claim.iat)
@@ -629,12 +644,33 @@ pub fn resolve_live_agent_fetch_result(
     wall_now_i64: i64,
     warnings: &mut Vec<String>,
 ) -> Result<(Option<VerifiedDidLog>, String), String> {
+    resolve_live_agent_fetch_bundle_result(
+        agent_did,
+        includes_pk,
+        fetch_res.map(|jsonl| (jsonl, None)),
+        wall_now_i64,
+        warnings,
+    )
+}
+
+fn resolve_live_agent_fetch_bundle_result(
+    agent_did: &str,
+    includes_pk: bool,
+    fetch_res: Result<(String, Option<String>), LiveFetchError>,
+    wall_now_i64: i64,
+    warnings: &mut Vec<String>,
+) -> Result<(Option<VerifiedDidLog>, String), String> {
     match fetch_res {
-        Ok(agent_jsonl) => {
-            let verified_agent = verify_did_log(agent_did, &agent_jsonl, None, wall_now_i64)
-                .map_err(|e| {
-                    format!("live agent did:webvh log verification failed for '{agent_did}': {e}")
-                })?;
+        Ok((agent_jsonl, agent_witness)) => {
+            let verified_agent = verify_did_log(
+                agent_did,
+                &agent_jsonl,
+                agent_witness.as_deref(),
+                wall_now_i64,
+            )
+            .map_err(|e| {
+                format!("live agent did:webvh log verification failed for '{agent_did}': {e}")
+            })?;
             Ok((Some(verified_agent), "live_did_log".to_string()))
         }
         Err(LiveFetchError::Integrity(msg)) => Err(format!(
@@ -654,6 +690,33 @@ pub fn resolve_live_agent_fetch_result(
             Ok((None, "embedded_pk_fallback".to_string()))
         }
     }
+}
+
+fn read_local_sibling_witness(did_log_path: &Path, jsonl: &str) -> Result<Option<String>, String> {
+    if !did_log_requires_witness(jsonl) {
+        return Ok(None);
+    }
+    let witness_path = did_log_path.with_file_name("did-witness.json");
+    let raw = fs::read(&witness_path).map_err(|e| {
+        format!(
+            "did:webvh log {} activates witnesses but sibling {} could not be read: {e}",
+            did_log_path.display(),
+            witness_path.display()
+        )
+    })?;
+    if raw.len() > MAX_LIVE_DID_LOG_BYTES {
+        return Err(format!(
+            "sibling witness file {} exceeds {MAX_LIVE_DID_LOG_BYTES}-byte limit",
+            witness_path.display()
+        ));
+    }
+    let witness_json = String::from_utf8(raw).map_err(|e| {
+        format!(
+            "sibling witness file {} is not valid UTF-8: {e}",
+            witness_path.display()
+        )
+    })?;
+    Ok(Some(witness_json))
 }
 
 fn select_key_window<'a>(
@@ -913,7 +976,7 @@ async fn resolve_public_socket_addrs(
     Ok(resolved)
 }
 
-async fn fetch_live_did_jsonl(did: &str) -> Result<String, LiveFetchError> {
+async fn fetch_live_did_log_bundle(did: &str) -> Result<(String, Option<String>), LiveFetchError> {
     let url_str = derive_live_did_https_url(did).map_err(LiveFetchError::Integrity)?;
     let url = reqwest::Url::parse(&url_str)
         .map_err(|e| LiveFetchError::Integrity(format!("invalid URL '{url_str}': {e}")))?;
@@ -923,7 +986,37 @@ async fn fetch_live_did_jsonl(did: &str) -> Result<String, LiveFetchError> {
     let addrs = resolve_public_socket_addrs(&url).await?;
     let client =
         build_pinned_live_did_http_client(host, &addrs).map_err(LiveFetchError::Integrity)?;
-    fetch_did_jsonl_from_url(&client, &url_str).await
+    fetch_did_log_and_witness_from_url(&client, &url_str).await
+}
+
+/// Fetch a `did.jsonl` payload over HTTP(S) using `client`, and lazily fetch its sibling
+/// `did-witness.json` under the same client and guards only if the log activates `parameters.witness`.
+///
+/// Once `did.jsonl` activates a witness policy, ANY failure retrieving the required sibling
+/// `did-witness.json` (including HTTP 5xx or transport errors) is returned as
+/// [`LiveFetchError::Integrity`] so callers fail closed and never fall back to embedded `pk=1`.
+pub async fn fetch_did_log_and_witness_from_url(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(String, Option<String>), LiveFetchError> {
+    let jsonl = fetch_did_jsonl_from_url(client, url).await?;
+    if !did_log_requires_witness(&jsonl) {
+        return Ok((jsonl, None));
+    }
+    let witness_url = derive_sibling_witness_url(url).ok_or_else(|| {
+        LiveFetchError::Integrity(format!(
+            "cannot derive sibling did-witness.json URL from '{url}'"
+        ))
+    })?;
+    let witness_json =
+        fetch_bounded_utf8_from_url(client, &witness_url, "did-witness.json", "application/json")
+            .await
+            .map_err(|e| {
+                LiveFetchError::Integrity(format!(
+                    "required did-witness.json fetch failed (prohibiting key fallback): {e}"
+                ))
+            })?;
+    Ok((jsonl, Some(witness_json)))
 }
 
 /// Fetch a `did.jsonl` payload over HTTP(S) using `client`, classifying protocol/integrity
@@ -933,9 +1026,24 @@ pub async fn fetch_did_jsonl_from_url(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<String, LiveFetchError> {
+    fetch_bounded_utf8_from_url(
+        client,
+        url,
+        "did.jsonl",
+        "application/jsonl+json, text/plain",
+    )
+    .await
+}
+
+async fn fetch_bounded_utf8_from_url(
+    client: &reqwest::Client,
+    url: &str,
+    label: &str,
+    accept: &str,
+) -> Result<String, LiveFetchError> {
     let mut resp = client
         .get(url)
-        .header("Accept", "application/jsonl+json, text/plain")
+        .header("Accept", accept)
         .send()
         .await
         .map_err(|e| LiveFetchError::Unavailable(format!("GET {url} failed: {e}")))?;
@@ -959,9 +1067,9 @@ pub async fn fetch_did_jsonl_from_url(
             status.as_u16()
         )));
     }
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(LiveFetchError::Integrity(format!(
-            "GET {url} returned unexpected HTTP status {}",
+            "GET {url} returned non-200 HTTP status {} (expected 200 OK)",
             status.as_u16()
         )));
     }
@@ -970,7 +1078,7 @@ pub async fn fetch_did_jsonl_from_url(
         .is_some_and(|len| len > MAX_LIVE_DID_LOG_BYTES as u64)
     {
         return Err(LiveFetchError::Integrity(format!(
-            "did.jsonl from {url} exceeds {MAX_LIVE_DID_LOG_BYTES}-byte limit"
+            "{label} from {url} exceeds {MAX_LIVE_DID_LOG_BYTES}-byte limit"
         )));
     }
 
@@ -982,14 +1090,14 @@ pub async fn fetch_did_jsonl_from_url(
     {
         if chunk.len() > MAX_LIVE_DID_LOG_BYTES.saturating_sub(bytes.len()) {
             return Err(LiveFetchError::Integrity(format!(
-                "did.jsonl from {url} exceeds {MAX_LIVE_DID_LOG_BYTES}-byte limit"
+                "{label} from {url} exceeds {MAX_LIVE_DID_LOG_BYTES}-byte limit"
             )));
         }
         bytes.extend_from_slice(&chunk);
     }
 
     String::from_utf8(bytes).map_err(|e| {
-        LiveFetchError::Integrity(format!("did.jsonl from {url} is not valid UTF-8: {e}"))
+        LiveFetchError::Integrity(format!("{label} from {url} is not valid UTF-8: {e}"))
     })
 }
 

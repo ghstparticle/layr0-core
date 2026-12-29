@@ -23,12 +23,13 @@ pub mod policy;
 pub mod relay_http;
 pub mod sealed_replay;
 pub mod socket;
+pub mod webvh_tips;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,12 +75,20 @@ use layr0_sdk::delegation_v1::{
 use layr0_sdk::delegation_v2::{parse_proof_multihash, DelegationV2Payload, PolicyPredicate};
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HEADER_LAYR0_SESSION, HTTPSIG_MAX_REQUEST_TTL_SECS};
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
-use layr0_sdk::standalone::RELAY_FRAGMENT_BUDGET;
-use layr0_sdk::webvh::{verify_did_log, ParsedWebvhDid, VerifiedDidLog};
+use layr0_sdk::standalone::{RELAY_FRAGMENT_BUDGET, UDP_FRAGMENT_BUDGET};
+use layr0_sdk::webvh::resolve::MAX_LOG_ENTRIES as MAX_WEBVH_LOG_ENTRIES;
+use layr0_sdk::webvh::scid::validate_sha256_multihash_b58;
+use layr0_sdk::webvh::{
+    fetch_verified_did_log as sdk_fetch_verified_did_log, verify_did_log, DidLogFetchError,
+    ParsedWebvhDid, VerifiedDidLog,
+};
+use layr0_sdk::ValidatedPeerDid;
 
 use crate::agent::approval_nonce::{ApprovalNonceError, ApprovalNonceStore};
 use crate::agent::audit::AuditLog;
-use crate::agent::ops::{AgentOp, AgentResponse, DaemonInboxMessage, WebvhUpdateAction};
+use crate::agent::ops::{
+    AgentOp, AgentResponse, DaemonInboxMessage, WebvhLogBundle, WebvhUpdateAction,
+};
 use crate::agent::owner_auth::{
     approval_summary_json, bind_inbound_approval_context, delegation_summary_json,
     encode_authorized_message_v1, has_local_owner_delegation, load_local_did_logs,
@@ -96,7 +105,10 @@ use crate::agent::sealed_replay::{SealedReplayCache, SealedReplayError};
 use crate::agent::socket::{
     extract_peer_credentials, read_cbor_frame, write_cbor_frame, PeerCredentials,
 };
-use crate::custody::{atomic_write_bytes, CustodyError, CustodyIdentity, StateDirLock};
+use crate::agent::webvh_tips::{TipUpdateOptions, WebvhTipError, WebvhTipStore};
+use crate::custody::{
+    atomic_write_bytes_checked, AtomicWriteError, CustodyError, CustodyIdentity, StateDirLock,
+};
 use crate::verify::is_globally_routable_ip;
 use crate::verify_delegation_v1::MAX_ACTION_PAYLOAD_BYTES;
 
@@ -128,18 +140,21 @@ const MAX_SENDER_KEY_CACHE_ENTRIES: usize = 256;
 const SENDER_KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Negative backoff TTL for failed/unreachable sender `did:webvh` resolutions (30 seconds).
 const SENDER_KEY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
-/// Hard response cap when fetching a sender's `did.jsonl` (`256 KiB`).
-const MAX_SENDER_DID_LOG_BYTES: usize = 262_144;
-/// Tight per-fetch HTTP timeout for outbound `did.jsonl` verification fetches (P1-2).
-const SENDER_DID_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
-/// Tight per-fetch DNS lookup timeout for outbound `did.jsonl` resolution (P1-2).
-const SENDER_DID_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum uncached remote `did:webvh` HTTP fetches performed in a single relay poll pass (P1-2).
 const MAX_SENDER_DID_FETCHES_PER_POLL: usize = 2;
 /// Maximum tracked transiently-unresolvable `sealed_pq_v1` envelope IDs before dropping excess.
 const MAX_SEALED_TRANSIENT_STRIKES: usize = 2048;
 /// Number of transient resolution failures before a `sealed_pq_v1` envelope is dropped & ACKed.
 const SEALED_TRANSIENT_DROP_THRESHOLD: u8 = 3;
+/// Minimum elapsed wall-clock interval before a subsequent transient required-witness outage
+/// increments the strike counter for the same `sealed_pq_v1` envelope (P2-6).
+///
+/// Terminal policy: rapid client polling within `SEALED_WITNESS_STRIKE_COOLDOWN` (30 s) leaves
+/// valid sealed mail unacked without burning strikes, while `MAX_SENDER_DID_FETCHES_PER_POLL`
+/// preserves bounded per-poll work and fairness. Persistent witness outages that span
+/// `SEALED_TRANSIENT_DROP_THRESHOLD` (3) cooldown-spaced strikes (>= 60 s) are dropped and
+/// ACKed so relay inboxes cannot stall indefinitely.
+const SEALED_WITNESS_STRIKE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Minimum cooldown before re-initiating a Wire v2 `0x07` handshake for an unconfirmed peer (P2-2).
 const HANDSHAKE_REINIT_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -218,6 +233,23 @@ pub struct PersistedPinEntry {
     pub min_wire: u16,
 }
 
+/// Maximum size of a `did.jsonl` or `did-witness.json` payload accepted in `WebvhLogBundle`.
+const MAX_RPC_WEBVH_LOG_BYTES: usize = 256 * 1024;
+/// Maximum non-empty entries accepted in a `did.jsonl` supplied over RPC.
+const MAX_RPC_WEBVH_LOG_ENTRIES: usize = 100;
+
+/// Provenance of a peer's stored public keys in `peers.cbor`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerKeySource {
+    /// Keys supplied manually without a daemon-verified `did:webvh` log (including legacy
+    /// `peers.cbor` entries and `did:key` peers).
+    #[default]
+    Manual,
+    /// Keys derived atomically from a daemon-verified `did:webvh` log.
+    VerifiedWebvhLog,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedPeerBookEntry {
     pub did: String,
@@ -230,6 +262,12 @@ pub struct PersistedPeerBookEntry {
     pub wire_version: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    #[serde(default)]
+    pub key_source: PeerKeySource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_webvh_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_webvh_version_id: Option<String>,
 }
 
 /// Estimate distinct peers pinned to wire v2 (`min_wire >= 2`).
@@ -371,6 +409,7 @@ impl AgentDaemonConfig {
     }
 }
 
+#[derive(Clone)]
 struct PeerBookEntry {
     peer_id: PeerId,
     did: String,
@@ -379,6 +418,9 @@ struct PeerBookEntry {
     mldsa65_pub: Option<MlDsa65PublicKey>,
     addr: Option<SocketAddr>,
     wire_version: u16,
+    key_source: PeerKeySource,
+    last_webvh_seq: Option<u64>,
+    last_webvh_version_id: Option<String>,
     awaiting_confirm: bool,
     last_handshake_init_at: Option<Instant>,
     /// Our latest `0x07`, kept to repeat it once if the peer's own `0x07` crosses it.
@@ -389,15 +431,68 @@ struct PeerBookEntry {
 
 #[derive(Clone)]
 enum SenderKeyCacheEntry {
-    Verified(Vec<MlDsa65PublicKey>),
+    Verified {
+        keys: Vec<MlDsa65PublicKey>,
+        version_ids: Vec<String>,
+    },
     Negative,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SealedTransientStrike {
+    strikes: u8,
+    last_strike_at: Instant,
+    /// Sticky once this envelope observes a required-witness transient outage so mixed outages
+    /// (e.g. witness 500 followed by log 503 and negative-cache hits) stay on the time-based
+    /// witness cooldown and never count negative-cache hits as fresh strikes (P2 #3).
+    witness_cooldown: bool,
+}
+
 enum SenderKeyResolution {
-    Keys(Vec<MlDsa65PublicKey>),
+    /// Verified ML-DSA-65 signing keys plus optional `versionId` history to durably pin into
+    /// `webvh_tips.cbor` once the envelope's signature verifies.
+    Keys {
+        keys: Vec<MlDsa65PublicKey>,
+        pending_tip_version_ids: Option<Vec<String>>,
+    },
     UntrustedOrInvalid(&'static str),
+    /// Fresh transient `did.jsonl` network/5xx/persistence failure.
     TransientUnavailable,
+    /// Negative-cache hit for a recently unreachable `did.jsonl` (no HTTP request issued).
+    TransientCached,
+    /// Transient required `did-witness.json` outage (HTTP 5xx, connect/body timeout).
+    /// Prohibits key fallback and applies time-based strike cooldown (`SEALED_WITNESS_STRIKE_COOLDOWN`)
+    /// so rapid client polling during brief outages never discards valid sealed mail.
+    TransientWitnessUnavailable,
     DeferredBudget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DidLogApplyMode {
+    /// Live observation (delegation, owner-auth, inbound sealed-sender lookup):
+    /// - Updates/retires `VerifiedWebvhLog` peers and advances/protects already-known
+    ///   protected/quarantined tips on deactivation or X25519 withdrawal.
+    /// - Retires `Manual` peers ONLY on DID deactivation (preserving independent `Manual`
+    ///   provenance on active logs without attaching `last_webvh_seq`).
+    LiveObservation { persist_unpinned_tip: bool },
+    /// Explicit transport update (`Connect`, `EnsurePeer`, `ObserveWebvhLog`):
+    /// - Same as `LiveObservation { persist_unpinned_tip: false }`, PLUS retires an existing
+    ///   `Manual` peer when the submitted verified log withdraws all X25519 keys (P2 #4),
+    ///   while never mutating state for truly unknown first-contact DIDs.
+    ExplicitTransportUpdate,
+}
+
+enum DidFetchFailure {
+    /// Genuine network/DNS/5xx unavailability of `did.jsonl` (eligible for optional inline fallback).
+    Transient,
+    /// Cryptographic, witness, SSRF, pin rollback/fork, or persistence failure (MUST NOT fall back).
+    Integrity(&'static str),
+}
+
+#[derive(Debug)]
+enum WebvhApplyError {
+    PinViolation(String),
+    PersistenceFailed(String),
 }
 
 struct StagedSealedEnvelope {
@@ -582,11 +677,21 @@ pub struct AgentDaemon {
     relay_poll_interval: Duration,
     relay_poll_notify: Notify,
     unregistered_setup_strikes: Mutex<HashMap<String, u8>>,
-    sealed_transient_strikes: Mutex<HashMap<String, u8>>,
+    sealed_transient_strikes: Mutex<HashMap<String, SealedTransientStrike>>,
     deferred_acks: Mutex<DeferredAckQueue>,
     pending_fragment_envelopes: Mutex<PendingFragmentTracker>,
     sealed_replay: Mutex<SealedReplayCache>,
     approval_nonces: Mutex<ApprovalNonceStore>,
+    webvh_tips: WebvhTipStore,
+    /// Serializes every `peers.cbor` snapshot -> temp write -> fsync -> rename so concurrent
+    /// UDP/RPC/background updates can never reorder or clobber newer pins.
+    /// Lock ordering: ALWAYS acquire `peers_persist_lock` BEFORE `peers_by_did`.
+    peers_persist_lock: Mutex<()>,
+    /// Set to `true` if a `rename()` succeeded on disk and the subsequent parent-directory
+    /// `sync_all()` failed. While set, peer/tip mutations fail closed until daemon restart.
+    persistence_quarantined: AtomicBool,
+    #[cfg(test)]
+    connect_before_commit_lock_notify: Mutex<Option<Arc<Notify>>>,
     sender_key_cache: Mutex<HashMap<String, (SenderKeyCacheEntry, Instant)>>,
     /// Daemon-owned canonical ULID session IDs keyed by OS-authenticated peer UID.
     /// Sticky per UID for the daemon's lifetime so untrusted clients cannot reconnect
@@ -669,7 +774,11 @@ impl AgentDaemon {
         );
 
         let session_manager = SessionManager::with_require_pq(x25519_for_sm, config.require_pq);
-        let restored_peers = load_persisted_peers(&config.state_dir, &session_manager);
+        let restored_peers = load_persisted_peers(&config.state_dir, &session_manager)?;
+        let webvh_tips = WebvhTipStore::load(&config.state_dir)?;
+        let reconcile = webvh_tips.reconcile_with_persisted_peers(&restored_peers)?;
+        let quarantined_peers = reconcile.quarantined_peers;
+        let suppress_manual_signer_peers = reconcile.suppress_manual_signer_peers;
 
         let now_unix = Utc::now().timestamp().max(0) as u64;
         let sealed_replay = SealedReplayCache::load_or_new(&config.state_dir, now_unix)?;
@@ -709,27 +818,97 @@ impl AgentDaemon {
                 );
                 continue;
             }
-            let Ok(x_bytes) = BASE64_STANDARD.decode(entry.x25519_pub_b64.trim()) else {
+            // P1-2 & P1-3: Never restore stale or deactivated peers whose `peers.cbor` entry
+            // lags behind or conflicts with `webvh_tips.cbor` (e.g., after a split crash).
+            if quarantined_peers.contains(&entry.did) {
+                let safe_did = sanitize_audit_token(&entry.did, 160);
+                tracing::warn!(
+                    peer_did = %safe_did,
+                    "quarantining persisted peer from peers.cbor due to newer/deactivated tip in webvh_tips.cbor"
+                );
+                let _ = audit.record(
+                    0,
+                    daemon_uid,
+                    "startup_peer_quarantined",
+                    "quarantined",
+                    Some(&format!("peer={safe_did}")),
+                );
                 continue;
-            };
-            let Ok(x_arr) = <[u8; 32]>::try_from(x_bytes.as_slice()) else {
-                continue;
-            };
+            }
+            let x_bytes = BASE64_STANDARD
+                .decode(entry.x25519_pub_b64.trim())
+                .map_err(|e| {
+                    CustodyError::Codec(format!(
+                        "corrupt peers.cbor x25519 for '{}': {e}",
+                        entry.did
+                    ))
+                })?;
+            let x_arr = <[u8; 32]>::try_from(x_bytes.as_slice()).map_err(|_| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor x25519 length for '{}'",
+                    entry.did
+                ))
+            })?;
             let peer_pub = x25519_dalek::PublicKey::from(x_arr);
-            let mlkem768_pub = entry
-                .mlkem768_pub_b64
-                .as_deref()
-                .and_then(|b64| BASE64_STANDARD.decode(b64.trim()).ok())
-                .and_then(|raw| validate_encapsulation_key(&raw).ok());
-            let mldsa65_pub = entry
-                .mldsa65_pub_b64
-                .as_deref()
-                .and_then(|b64| BASE64_STANDARD.decode(b64.trim()).ok())
-                .and_then(|raw| MlDsa65PublicKey::from_bytes(&raw).ok());
-            let parsed_addr = entry
-                .addr
-                .as_deref()
-                .and_then(|s| s.parse::<SocketAddr>().ok());
+            let mlkem768_pub = match entry.mlkem768_pub_b64.as_deref() {
+                Some(b64) => {
+                    let raw = BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
+                        CustodyError::Codec(format!(
+                            "corrupt peers.cbor mlkem768 for '{}': {e}",
+                            entry.did
+                        ))
+                    })?;
+                    Some(validate_encapsulation_key(&raw).map_err(|_| {
+                        CustodyError::Codec(format!(
+                            "corrupt peers.cbor invalid mlkem768 key for '{}'",
+                            entry.did
+                        ))
+                    })?)
+                }
+                None => None,
+            };
+            let mldsa65_pub = if suppress_manual_signer_peers.contains(&entry.did) {
+                let safe_did = sanitize_audit_token(&entry.did, 160);
+                tracing::warn!(
+                    peer_did = %safe_did,
+                    "suppressing stale Manual ML-DSA-65 signer due to pending_signing_key_removal in webvh_tips.cbor"
+                );
+                let _ = audit.record(
+                    0,
+                    daemon_uid,
+                    "startup_manual_signer_suppressed",
+                    "suppressed",
+                    Some(&format!("peer={safe_did}")),
+                );
+                None
+            } else {
+                match entry.mldsa65_pub_b64.as_deref() {
+                    Some(b64) => {
+                        let raw = BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
+                            CustodyError::Codec(format!(
+                                "corrupt peers.cbor mldsa65 for '{}': {e}",
+                                entry.did
+                            ))
+                        })?;
+                        Some(MlDsa65PublicKey::from_bytes(&raw).map_err(|_| {
+                            CustodyError::Codec(format!(
+                                "corrupt peers.cbor invalid mldsa65 key for '{}'",
+                                entry.did
+                            ))
+                        })?)
+                    }
+                    None => None,
+                }
+            };
+            let parsed_addr = match entry.addr.as_deref() {
+                Some(s) => Some(s.parse::<SocketAddr>().map_err(|e| {
+                    CustodyError::Codec(format!(
+                        "corrupt peers.cbor addr '{s}' for '{}': {e}",
+                        entry.did
+                    ))
+                })?),
+                None => None,
+            };
             let peer_id = PeerId(next_peer_id.fetch_add(1, Ordering::Relaxed));
 
             if let Ok(static_shared) = kdf::compute_static_shared(&our_secret, &peer_pub) {
@@ -744,6 +923,8 @@ impl AgentDaemon {
                 );
             }
 
+            // Preserve explicit persisted provenance (do not infer VerifiedWebvhLog from sequence).
+            let key_source = entry.key_source;
             did_by_peer_id.insert(peer_id.0, entry.did.clone());
             peers_by_did.insert(
                 entry.did.clone(),
@@ -759,6 +940,9 @@ impl AgentDaemon {
                     } else {
                         entry.wire_version
                     },
+                    key_source,
+                    last_webvh_seq: entry.last_webvh_seq,
+                    last_webvh_version_id: entry.last_webvh_version_id,
                     awaiting_confirm: false,
                     last_handshake_init_at: None,
                     repeatable_init: None,
@@ -807,6 +991,11 @@ impl AgentDaemon {
             pending_fragment_envelopes: Mutex::new(PendingFragmentTracker::default()),
             sealed_replay: Mutex::new(sealed_replay),
             approval_nonces: Mutex::new(approval_nonces),
+            webvh_tips,
+            peers_persist_lock: Mutex::new(()),
+            persistence_quarantined: AtomicBool::new(false),
+            #[cfg(test)]
+            connect_before_commit_lock_notify: Mutex::new(None),
             sender_key_cache: Mutex::new(HashMap::new()),
             client_sessions: Mutex::new(HashMap::new()),
             peers_by_did: Mutex::new(peers_by_did),
@@ -843,29 +1032,76 @@ impl AgentDaemon {
         &self.session_manager
     }
 
-    pub fn persist_peers(&self) -> Result<(), CustodyError> {
-        let peers = {
-            let map = self.peers_by_did.lock();
-            map.values()
-                .map(|e| PersistedPeerBookEntry {
-                    did: e.did.clone(),
-                    x25519_pub_b64: BASE64_STANDARD.encode(e.x25519_pub.as_bytes()),
-                    mlkem768_pub_b64: e.mlkem768_pub.map(|k| BASE64_STANDARD.encode(k)),
-                    mldsa65_pub_b64: e
-                        .mldsa65_pub
-                        .as_ref()
-                        .map(|k| BASE64_STANDARD.encode(k.as_bytes())),
-                    wire_version: e.wire_version,
-                    addr: e.addr.map(|a| a.to_string()),
-                })
-                .collect()
-        };
+    fn peer_entry_to_persisted(e: &PeerBookEntry) -> PersistedPeerBookEntry {
+        PersistedPeerBookEntry {
+            did: e.did.clone(),
+            x25519_pub_b64: BASE64_STANDARD.encode(e.x25519_pub.as_bytes()),
+            mlkem768_pub_b64: e.mlkem768_pub.map(|k| BASE64_STANDARD.encode(k)),
+            mldsa65_pub_b64: e
+                .mldsa65_pub
+                .as_ref()
+                .map(|k| BASE64_STANDARD.encode(k.as_bytes())),
+            wire_version: e.wire_version,
+            addr: e.addr.map(|a| a.to_string()),
+            key_source: e.key_source,
+            last_webvh_seq: e.last_webvh_seq,
+            last_webvh_version_id: e.last_webvh_version_id.clone(),
+        }
+    }
+
+    fn write_persisted_peers_locked(
+        &self,
+        peers: Vec<PersistedPeerBookEntry>,
+    ) -> Result<(), AtomicWriteError> {
         let persisted =
             PersistedPeerState::from_session_manager_and_peers(&self.session_manager, peers);
         let mut buf = Vec::new();
-        ciborium::into_writer(&persisted, &mut buf)
-            .map_err(|e| CustodyError::Codec(format!("encode peers.cbor: {e}")))?;
-        atomic_write_bytes(&self.lock.state_dir().join("peers.cbor"), &buf, 0o600)
+        ciborium::into_writer(&persisted, &mut buf).map_err(|e| {
+            AtomicWriteError::BeforeRename(CustodyError::Codec(format!("encode peers.cbor: {e}")))
+        })?;
+        atomic_write_bytes_checked(&self.lock.state_dir().join("peers.cbor"), &buf, 0o600)
+    }
+
+    pub(super) fn is_current_peer_id(&self, peer_did: &str, peer_id: PeerId) -> bool {
+        self.peers_by_did
+            .lock()
+            .get(peer_did)
+            .is_some_and(|e| e.peer_id == peer_id)
+    }
+
+    /// Evict a peer's transport registration and retire its session/caches in RAM (used when
+    /// a peer is deactivated, loses all X25519 keys, or hits a split-persistence error).
+    fn quarantine_peer_in_ram_locked(
+        &self,
+        book: &mut HashMap<String, PeerBookEntry>,
+        peer_did: &str,
+    ) {
+        if let Some(removed) = book.remove(peer_did) {
+            let _ = self.retire_peer(removed.peer_id);
+        }
+        self.pending_fragment_envelopes.lock().clear_peer(peer_did);
+        self.sender_key_cache.lock().remove(peer_did);
+    }
+
+    pub fn persist_peers(&self) -> Result<(), CustodyError> {
+        let _persist_guard = self.peers_persist_lock.lock();
+        if self.persistence_quarantined.load(Ordering::SeqCst) {
+            return Err(CustodyError::Io(
+                "daemon persistence state is quarantined after post-rename sync failure".into(),
+            ));
+        }
+        let peers = {
+            let map = self.peers_by_did.lock();
+            map.values().map(Self::peer_entry_to_persisted).collect()
+        };
+        match self.write_persisted_peers_locked(peers) {
+            Ok(()) => Ok(()),
+            Err(AtomicWriteError::BeforeRename(e)) => Err(e),
+            Err(AtomicWriteError::AfterRenameSync(e)) => {
+                self.persistence_quarantined.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        }
     }
 
     /// Return the daemon-owned canonical 26-char Crockford Base32 ULID session ID
@@ -1565,6 +1801,7 @@ impl AgentDaemon {
                 peer_addr,
                 peer_mlkem768_pub_b64,
                 peer_mldsa65_pub_b64,
+                peer_webvh_log,
             } => {
                 self.op_connect(
                     creds,
@@ -1574,6 +1811,7 @@ impl AgentDaemon {
                     peer_addr,
                     peer_mlkem768_pub_b64,
                     peer_mldsa65_pub_b64,
+                    peer_webvh_log,
                 )
                 .await
             }
@@ -1596,6 +1834,7 @@ impl AgentDaemon {
                 peer_x25519_pub_b64,
                 peer_mlkem768_pub_b64,
                 peer_mldsa65_pub_b64,
+                peer_webvh_log,
             } => {
                 self.op_ensure_peer(
                     creds,
@@ -1603,8 +1842,17 @@ impl AgentDaemon {
                     peer_x25519_pub_b64,
                     peer_mlkem768_pub_b64,
                     peer_mldsa65_pub_b64,
+                    peer_webvh_log,
                 )
                 .await
+            }
+
+            AgentOp::ObserveWebvhLog {
+                peer_did,
+                peer_webvh_log,
+            } => {
+                self.op_observe_webvh_log(creds, peer_did, peer_webvh_log)
+                    .await
             }
 
             AgentOp::WaitInbox {
@@ -2171,6 +2419,7 @@ impl AgentDaemon {
         peer_addr: Option<String>,
         peer_mlkem768_pub_b64: Option<String>,
         peer_mldsa65_pub_b64: Option<String>,
+        peer_webvh_log: Option<WebvhLogBundle>,
     ) -> AgentResponse {
         match self.policy.evaluate_peer(&peer_did) {
             PolicyDecision::Allowed => {}
@@ -2272,30 +2521,204 @@ impl AgentDaemon {
             None => None,
         };
 
+        if self.persistence_quarantined.load(Ordering::SeqCst) {
+            return AgentResponse::Error {
+                code: "persistence_failed".to_string(),
+                message: "daemon persistence state is quarantined after a post-rename sync failure; restart daemon to reconcile".to_string(),
+            };
+        }
+
+        // If a `did:webvh` log bundle was supplied, verify it independently inside the custody
+        // daemon and bind both active keys and version history atomically to the verified log
+        // (committing verified deactivation / X25519 withdrawal for existing peers before failing).
+        let verified_bundle = match peer_webvh_log {
+            Some(bundle) => match self
+                .verify_and_bind_rpc_webvh(
+                    &peer_did,
+                    &bundle,
+                    peer_pub,
+                    peer_mlkem768_pub,
+                    peer_mldsa65_pub.as_ref(),
+                )
+                .await
+            {
+                Ok(bound) => Some(bound),
+                Err((code, message)) => {
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        "connect",
+                        "denied_webvh_log",
+                        Some(&message),
+                    );
+                    return AgentResponse::Error { code, message };
+                }
+            },
+            None => None,
+        };
+
+        let effective_peer_pub = verified_bundle.as_ref().map_or(peer_pub, |b| b.x25519_pub);
+
         let our_secret = x25519_dalek::StaticSecret::from(*self.x25519_secret_bytes);
-        let hint_key = kdf::compute_static_shared(&our_secret, &peer_pub)
+        let hint_key = kdf::compute_static_shared(&our_secret, &effective_peer_pub)
             .ok()
             .map(|shared| Zeroizing::new(mac::compute_hint_key(&shared)));
 
-        // Replace any previous registration in one critical section so concurrent
-        // `Connect`s for the same DID cannot leave a second live peer id behind.
+        // Serialize snapshot -> durable write (`webvh_tips.cbor` + `peers.cbor`) -> in-memory
+        // commit under `peers_persist_lock` so concurrent saves can never reorder/clobber newer
+        // pins and persistence failures leave in-memory state untouched.
+        enum ReplaceOutcome {
+            Ok { peer_id: PeerId, had_previous: bool },
+            WebvhPinViolation(String),
+            KeyChangeRequiresLog(String),
+            PersistenceFailed(String),
+            RetireFailed(String),
+        }
+
+        struct StagedConnect {
+            entry: PeerBookEntry,
+            old_id: Option<PeerId>,
+            version_ids: Option<Vec<String>>,
+            protected_dids: HashSet<String>,
+        }
+
         let replaced = {
-            let mut book = self.peers_by_did.lock();
-            let (old_id, prev_mlkem768, prev_mldsa65) = match book.get(&peer_did) {
-                Some(prev) if prev.x25519_pub == peer_pub => (
-                    Some(prev.peer_id),
-                    prev.mlkem768_pub,
-                    prev.mldsa65_pub.clone(),
-                ),
-                Some(prev) => (Some(prev.peer_id), None, None),
-                None => (None, None, None),
-            };
-            match old_id.map_or(Ok(()), |id| self.retire_peer(id)) {
-                Ok(()) => {
-                    let peer_id = PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
-                    book.insert(
-                        peer_did.clone(),
-                        PeerBookEntry {
+            #[cfg(test)]
+            if let Some(notify) = self.connect_before_commit_lock_notify.lock().clone() {
+                notify.notify_one();
+            }
+            let _persist_guard = self.peers_persist_lock.lock();
+            // P2 #5: Re-check persistence quarantine INSIDE the shared commit lock so a writer
+            // queued before an `AfterRenameSync` freeze can never bypass it.
+            if self.persistence_quarantined.load(Ordering::SeqCst) {
+                ReplaceOutcome::PersistenceFailed(
+                    "daemon persistence state is quarantined after a post-rename sync failure; restart daemon to reconcile".to_string(),
+                )
+            } else {
+                let mut book = self.peers_by_did.lock();
+
+                let staged_result: Result<StagedConnect, ReplaceOutcome> = if let Some(bound) =
+                    verified_bundle
+                {
+                    let existing_pin = book
+                        .get(&peer_did)
+                        .map(|e| (e.last_webvh_seq, e.last_webvh_version_id.as_deref()));
+                    match resolve_next_webvh_pin(&peer_did, existing_pin, Some(&bound.version_ids))
+                    {
+                        Err(reason) => Err(ReplaceOutcome::WebvhPinViolation(reason)),
+                        Ok((next_webvh_seq, next_webvh_version_id)) => {
+                            if let Err(reason) =
+                                self.webvh_tips.check_only(&peer_did, &bound.version_ids)
+                            {
+                                Err(ReplaceOutcome::WebvhPinViolation(reason))
+                            } else {
+                                let old_id = book.get(&peer_did).map(|prev| prev.peer_id);
+                                let peer_id =
+                                    PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
+                                // Log-derived updates replace the ENTIRE key set atomically so
+                                // withdrawn keys (e.g. removed ML-KEM or ML-DSA-65) are explicitly
+                                // cleared to `None` instead of inheriting stale keys.
+                                let staged_entry = PeerBookEntry {
+                                    peer_id,
+                                    did: peer_did.clone(),
+                                    x25519_pub: bound.x25519_pub,
+                                    mlkem768_pub: bound.mlkem768_pub,
+                                    mldsa65_pub: bound.mldsa65_pub,
+                                    addr: parsed_addr,
+                                    wire_version: selected,
+                                    key_source: PeerKeySource::VerifiedWebvhLog,
+                                    last_webvh_seq: next_webvh_seq,
+                                    last_webvh_version_id: next_webvh_version_id,
+                                    awaiting_confirm: false,
+                                    last_handshake_init_at: None,
+                                    repeatable_init: None,
+                                    answered_init: None,
+                                };
+                                let mut protected: HashSet<String> = book.keys().cloned().collect();
+                                protected.insert(peer_did.clone());
+                                Ok(StagedConnect {
+                                    entry: staged_entry,
+                                    old_id,
+                                    version_ids: Some(bound.version_ids),
+                                    protected_dids: protected,
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    // Manual Connect (no verified `did:webvh` log bundle).
+                    let tip_store_record = if peer_did.starts_with("did:webvh:") {
+                        self.webvh_tips.get_record(&peer_did)
+                    } else {
+                        None
+                    };
+                    let tip_deactivated = tip_store_record
+                        .as_ref()
+                        .is_some_and(|r| r.deactivated || r.transport_revoked);
+                    let existing = book.get(&peer_did);
+                    let is_pinned_webvh = peer_did.starts_with("did:webvh:")
+                        && (tip_store_record.is_some()
+                            || existing.is_some_and(|e| {
+                                e.last_webvh_seq.is_some()
+                                    || e.key_source == PeerKeySource::VerifiedWebvhLog
+                            }));
+
+                    if is_pinned_webvh {
+                        // For a pinned `did:webvh` peer, manual Connect may ONLY perform an
+                        // unchanged reconnect (exact same X25519 and no conflicting PQ keys)
+                        // when the DID has NOT been deactivated; changing keys requires a
+                        // daemon-verified `did:webvh` log.
+                        match existing {
+                            Some(prev)
+                                if !tip_deactivated
+                                    && prev.x25519_pub == peer_pub
+                                    && peer_mlkem768_pub
+                                        .is_none_or(|k| Some(k) == prev.mlkem768_pub)
+                                    && peer_mldsa65_pub
+                                        .as_ref()
+                                        .is_none_or(|k| prev.mldsa65_pub.as_ref() == Some(k)) =>
+                            {
+                                let peer_id =
+                                    PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
+                                let staged_entry = PeerBookEntry {
+                                    peer_id,
+                                    did: peer_did.clone(),
+                                    x25519_pub: prev.x25519_pub,
+                                    mlkem768_pub: prev.mlkem768_pub,
+                                    mldsa65_pub: prev.mldsa65_pub.clone(),
+                                    addr: parsed_addr,
+                                    wire_version: selected,
+                                    key_source: prev.key_source,
+                                    last_webvh_seq: prev.last_webvh_seq,
+                                    last_webvh_version_id: prev.last_webvh_version_id.clone(),
+                                    awaiting_confirm: false,
+                                    last_handshake_init_at: None,
+                                    repeatable_init: None,
+                                    answered_init: None,
+                                };
+                                Ok(StagedConnect {
+                                    entry: staged_entry,
+                                    old_id: Some(prev.peer_id),
+                                    version_ids: None,
+                                    protected_dids: HashSet::new(),
+                                })
+                            }
+                            _ => Err(ReplaceOutcome::KeyChangeRequiresLog(format!(
+                                "manual key override rejected for pinned did:webvh peer '{peer_did}'; supply a verified did:webvh log to rotate keys"
+                            ))),
+                        }
+                    } else {
+                        let (old_id, prev_mlkem768, prev_mldsa65) = match existing {
+                            Some(prev) if prev.x25519_pub == peer_pub => (
+                                Some(prev.peer_id),
+                                prev.mlkem768_pub,
+                                prev.mldsa65_pub.clone(),
+                            ),
+                            Some(prev) => (Some(prev.peer_id), None, None),
+                            None => (None, None, None),
+                        };
+                        let peer_id = PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
+                        let staged_entry = PeerBookEntry {
                             peer_id,
                             did: peer_did.clone(),
                             x25519_pub: peer_pub,
@@ -2303,58 +2726,193 @@ impl AgentDaemon {
                             mldsa65_pub: peer_mldsa65_pub.or(prev_mldsa65),
                             addr: parsed_addr,
                             wire_version: selected,
+                            key_source: PeerKeySource::Manual,
+                            last_webvh_seq: None,
+                            last_webvh_version_id: None,
                             awaiting_confirm: false,
                             last_handshake_init_at: None,
                             repeatable_init: None,
                             answered_init: None,
-                        },
-                    );
-                    // Map the DID before admitting handshakes: a session must
-                    // never exist without one.
-                    self.did_by_peer_id
-                        .lock()
-                        .insert(peer_id.0, peer_did.clone());
-                    if let Some(hint_key) = hint_key {
-                        self.v2_peer_dir.register_peer(
-                            peer_id,
-                            peer_pub,
-                            Some(peer_did.clone()),
-                            parsed_addr.unwrap_or(self.listen_addr),
-                            hint_key,
-                        );
+                        };
+                        Ok(StagedConnect {
+                            entry: staged_entry,
+                            old_id,
+                            version_ids: None,
+                            protected_dids: HashSet::new(),
+                        })
                     }
-                    Ok((peer_id, old_id.is_some()))
+                };
+
+                match staged_result {
+                    Err(outcome) => outcome,
+                    Ok(StagedConnect {
+                        entry: staged_entry,
+                        old_id,
+                        version_ids: maybe_version_ids,
+                        protected_dids,
+                    }) => {
+                        // 1. Durably persist `webvh_tips.cbor` FIRST (when log-verified), marking
+                        //    `peer_verified = true` so an interrupted first upgrade of a `Manual` peer
+                        //    (crash between `webvh_tips.cbor` and `peers.cbor`) is quarantined on
+                        //    startup and protected from capacity eviction.
+                        let tip_persist_res = if let Some(ref vids) = maybe_version_ids {
+                            self.webvh_tips
+                                .check_and_persist(
+                                    self.state_dir(),
+                                    &peer_did,
+                                    vids,
+                                    TipUpdateOptions {
+                                        peer_verified: true,
+                                        clear_transport_revoked: true,
+                                        clear_pending_signing_key_removal: true,
+                                        ..Default::default()
+                                    },
+                                    &protected_dids,
+                                )
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        match tip_persist_res {
+                            Err(WebvhTipError::PinViolation(reason)) => {
+                                ReplaceOutcome::WebvhPinViolation(reason)
+                            }
+                            Err(WebvhTipError::PersistenceFailed(e)) => {
+                                ReplaceOutcome::PersistenceFailed(e)
+                            }
+                            Err(WebvhTipError::PostRenameSyncFailed(e)) => {
+                                self.persistence_quarantined.store(true, Ordering::SeqCst);
+                                self.quarantine_peer_in_ram_locked(&mut book, &peer_did);
+                                ReplaceOutcome::PersistenceFailed(e)
+                            }
+                            Ok(()) => {
+                                // 2. Durably persist staged `peers.cbor` BEFORE mutating in-memory
+                                //    peer book or retiring existing sessions.
+                                let mut staged_peers: Vec<PersistedPeerBookEntry> = book
+                                    .values()
+                                    .filter(|e| e.did != peer_did)
+                                    .map(Self::peer_entry_to_persisted)
+                                    .collect();
+                                staged_peers.push(Self::peer_entry_to_persisted(&staged_entry));
+
+                                match self.write_persisted_peers_locked(staged_peers) {
+                                    Err(AtomicWriteError::BeforeRename(e)) => {
+                                        // If `webvh_tips.cbor` already advanced for this peer and
+                                        // `peers.cbor` failed, quarantine the peer in RAM so stale
+                                        // v1 keys can NEVER coexist with the newer v2 tip.
+                                        if maybe_version_ids.is_some() {
+                                            self.quarantine_peer_in_ram_locked(
+                                                &mut book, &peer_did,
+                                            );
+                                        }
+                                        ReplaceOutcome::PersistenceFailed(e.to_string())
+                                    }
+                                    Err(AtomicWriteError::AfterRenameSync(e)) => {
+                                        self.persistence_quarantined.store(true, Ordering::SeqCst);
+                                        self.quarantine_peer_in_ram_locked(&mut book, &peer_did);
+                                        ReplaceOutcome::PersistenceFailed(e.to_string())
+                                    }
+                                    Ok(()) => {
+                                        match old_id.map_or(Ok(()), |id| self.retire_peer(id)) {
+                                            Ok(()) => {
+                                                let peer_id = staged_entry.peer_id;
+                                                book.insert(peer_did.clone(), staged_entry);
+                                                // Map the DID before admitting handshakes: a session must
+                                                // never exist without one.
+                                                self.did_by_peer_id
+                                                    .lock()
+                                                    .insert(peer_id.0, peer_did.clone());
+                                                if let Some(hint_key) = hint_key {
+                                                    self.v2_peer_dir.register_peer(
+                                                        peer_id,
+                                                        effective_peer_pub,
+                                                        Some(peer_did.clone()),
+                                                        parsed_addr.unwrap_or(self.listen_addr),
+                                                        hint_key,
+                                                    );
+                                                }
+                                                if maybe_version_ids.is_some() {
+                                                    self.sender_key_cache.lock().remove(&peer_did);
+                                                }
+                                                ReplaceOutcome::Ok {
+                                                    peer_id,
+                                                    had_previous: old_id.is_some(),
+                                                }
+                                            }
+                                            Err(e) => ReplaceOutcome::RetireFailed(e.to_string()),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                Err(e) => Err(e),
             }
         };
         let peer_id = match replaced {
-            Ok((peer_id, had_previous)) => {
+            ReplaceOutcome::Ok {
+                peer_id,
+                had_previous,
+            } => {
                 if had_previous {
                     self.pending_fragment_envelopes.lock().clear_peer(&peer_did);
                 }
                 peer_id
             }
-            Err(e) => {
+            ReplaceOutcome::WebvhPinViolation(reason) => {
                 let _ = self.audit.record(
                     creds.pid,
                     creds.uid,
                     "connect",
-                    "error",
-                    Some(&e.to_string()),
+                    "denied_webvh_pin",
+                    Some(&reason),
                 );
+                return AgentResponse::Error {
+                    code: "webvh_pin_violation".to_string(),
+                    message: reason,
+                };
+            }
+            ReplaceOutcome::KeyChangeRequiresLog(reason) => {
+                let _ = self.audit.record(
+                    creds.pid,
+                    creds.uid,
+                    "connect",
+                    "denied_webvh_key_override",
+                    Some(&reason),
+                );
+                return AgentResponse::Error {
+                    code: "webvh_key_change_requires_log".to_string(),
+                    message: reason,
+                };
+            }
+            ReplaceOutcome::PersistenceFailed(reason) => {
+                let _ = self.audit.record(
+                    creds.pid,
+                    creds.uid,
+                    "connect",
+                    "error_persistence",
+                    Some(&reason),
+                );
+                return AgentResponse::Error {
+                    code: "persistence_failed".to_string(),
+                    message: format!("failed to persist peer state: {reason}"),
+                };
+            }
+            ReplaceOutcome::RetireFailed(e) => {
+                let _ = self
+                    .audit
+                    .record(creds.pid, creds.uid, "connect", "error", Some(&e));
                 return AgentResponse::Error {
                     code: "session_retire_failed".to_string(),
                     message: format!("could not retire the previous session: {e}"),
                 };
             }
         };
-        let _ = self.persist_peers();
 
         let mut session_ready = false;
         if selected >= WIRE_VERSION_2 {
             if let Some(addr) = parsed_addr {
-                match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
+                match self.initiate_peer_handshake(&peer_did, &effective_peer_pub, peer_id) {
                     Ok(init_pkt) => {
                         let _ = self.udp.send_to(&init_pkt, addr).await;
                     }
@@ -2389,8 +2947,10 @@ impl AgentDaemon {
                 }
                 if session_ready {
                     if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                        entry.awaiting_confirm = false;
-                        entry.last_handshake_init_at = None;
+                        if entry.peer_id == peer_id {
+                            entry.awaiting_confirm = false;
+                            entry.last_handshake_init_at = None;
+                        }
                     }
                 }
                 let _ = self.persist_peers();
@@ -2401,27 +2961,48 @@ impl AgentDaemon {
                 // Held until our 0x07 is posted, so that it reaches the relay before any 0x08
                 // we send. The peer confirms a crossed session only if it has seen our 0x07.
                 let poll_guard = self.relay_poll_lock.lock().await;
+                if !self.is_current_peer_id(&peer_did, peer_id) {
+                    return AgentResponse::Error {
+                        code: "peer_replaced".to_string(),
+                        message: format!(
+                            "peer '{peer_did}' registration was superseded while connecting"
+                        ),
+                    };
+                }
                 if self.session_manager.session_wire_version(peer_id).is_none() {
-                    match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
+                    match self.initiate_peer_handshake(&peer_did, &effective_peer_pub, peer_id) {
                         Ok(init_pkt) => {
-                            let recv_idx = self
-                                .session_manager
-                                .receiver_index_for_peer(peer_id)
-                                .map(|r| r.0);
+                            let failed_idx = HandshakeInitPQ::decode_from(&init_pkt)
+                                .ok()
+                                .map(|pkt| pkt.sender_index)
+                                .or_else(|| self.session_manager.receiver_index_for_peer(peer_id));
                             if let Err(e) = relay
                                 .send_session_setup(
                                     &self.identity,
                                     &peer_did,
-                                    recv_idx,
+                                    failed_idx.map(|r| r.0),
                                     None,
                                     &init_pkt,
                                 )
                                 .await
                             {
-                                let _ = self.session_manager.remove_peer(peer_id);
-                                if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                    entry.awaiting_confirm = false;
-                                    entry.last_handshake_init_at = None;
+                                if let Some(failed_idx) = failed_idx {
+                                    let _ = self
+                                        .session_manager
+                                        .cancel_pending_v2_handshake(peer_id, failed_idx);
+                                }
+                                if let Some(entry) = self
+                                    .peers_by_did
+                                    .lock()
+                                    .get_mut(&peer_did)
+                                    .filter(|e| e.peer_id == peer_id)
+                                {
+                                    if entry.repeatable_init.as_deref() == Some(init_pkt.as_slice())
+                                    {
+                                        entry.awaiting_confirm = false;
+                                        entry.last_handshake_init_at = None;
+                                        entry.repeatable_init = None;
+                                    }
                                 }
                                 let _ = self.audit.record(
                                     creds.pid,
@@ -2442,8 +3023,10 @@ impl AgentDaemon {
                                 .await;
                             if session_ready {
                                 if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                    entry.awaiting_confirm = false;
-                                    entry.last_handshake_init_at = None;
+                                    if entry.peer_id == peer_id {
+                                        entry.awaiting_confirm = false;
+                                        entry.last_handshake_init_at = None;
+                                    }
                                 }
                             }
                             let _ = self.persist_peers();
@@ -2473,13 +3056,24 @@ impl AgentDaemon {
                     session_ready = self.session_manager.is_session_upgraded(peer_id);
                     if session_ready {
                         if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                            entry.awaiting_confirm = false;
-                            entry.last_handshake_init_at = None;
+                            if entry.peer_id == peer_id {
+                                entry.awaiting_confirm = false;
+                                entry.last_handshake_init_at = None;
+                            }
                         }
                     }
                     let _ = self.persist_peers();
                 }
             }
+        }
+
+        // P2-5: Recheck that `peer_id` is still the active registration for `peer_did` after
+        // handshake awaits so a concurrent Connect never causes us to return a retired ID.
+        if !self.is_current_peer_id(&peer_did, peer_id) {
+            return AgentResponse::Error {
+                code: "peer_replaced".to_string(),
+                message: format!("peer '{peer_did}' registration was superseded while connecting"),
+            };
         }
 
         let _ = self.audit.record(
@@ -2614,7 +3208,7 @@ impl AgentDaemon {
             let packets = match self.session_manager.prepare_outbound_fragmented(
                 peer_id,
                 &payload,
-                RELAY_FRAGMENT_BUDGET,
+                UDP_FRAGMENT_BUDGET,
             ) {
                 Ok(pkts) => pkts,
                 Err(e) => {
@@ -2707,32 +3301,80 @@ impl AgentDaemon {
                 // Held until our 0x07 is posted, as in `op_connect`.
                 let poll_guard = self.relay_poll_lock.lock().await;
                 if should_reinitiate && !self.session_manager.is_session_upgraded(peer_id) {
-                    let init = if self.has_only_accepted_session(peer_id) {
-                        self.reinitiate_peer_handshake(&peer_did, peer_id)
+                    let init = if self.awaits_confirmation(peer_id) {
+                        match self.reinitiate_peer_handshake(&peer_did, peer_id) {
+                            Ok(pkt) => Ok(Some(pkt)),
+                            Err(ProofNetError::InvalidStateTransition { .. })
+                                if self.session_manager.is_session_upgraded(peer_id) =>
+                            {
+                                Ok(None)
+                            }
+                            Err(ProofNetError::InvalidStateTransition { .. })
+                                if !self.awaits_confirmation(peer_id) =>
+                            {
+                                if let Some(old_idx) =
+                                    self.session_manager.receiver_index_for_peer(peer_id)
+                                {
+                                    let _ = self
+                                        .session_manager
+                                        .cancel_pending_v2_handshake(peer_id, old_idx);
+                                }
+                                let _ = self.session_manager.remove_peer_if_expired(peer_id);
+                                self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id)
+                                    .map(Some)
+                            }
+                            Err(e) => Err(e),
+                        }
                     } else {
-                        let _ = self.session_manager.remove_peer(peer_id);
-                        self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id)
+                        if let Some(old_idx) = self.session_manager.receiver_index_for_peer(peer_id)
+                        {
+                            let _ = self
+                                .session_manager
+                                .cancel_pending_v2_handshake(peer_id, old_idx);
+                        }
+                        let _ = self.session_manager.remove_peer_if_expired(peer_id);
+                        match self.initiate_peer_handshake(&peer_did, &peer_pub, peer_id) {
+                            Ok(pkt) => Ok(Some(pkt)),
+                            Err(_) if self.session_manager.is_session_upgraded(peer_id) => Ok(None),
+                            Err(_) if self.awaits_confirmation(peer_id) => {
+                                self.reinitiate_peer_handshake(&peer_did, peer_id).map(Some)
+                            }
+                            Err(e) => Err(e),
+                        }
                     };
                     match init {
-                        Ok(init_pkt) => {
-                            let recv_idx = self
-                                .session_manager
-                                .receiver_index_for_peer(peer_id)
-                                .map(|r| r.0);
+                        Ok(Some(init_pkt)) => {
+                            let failed_idx = HandshakeInitPQ::decode_from(&init_pkt)
+                                .ok()
+                                .map(|pkt| pkt.sender_index)
+                                .or_else(|| self.session_manager.receiver_index_for_peer(peer_id));
                             if let Err(e) = relay
                                 .send_session_setup(
                                     &self.identity,
                                     &peer_did,
-                                    recv_idx,
+                                    failed_idx.map(|r| r.0),
                                     None,
                                     &init_pkt,
                                 )
                                 .await
                             {
-                                let _ = self.session_manager.remove_peer(peer_id);
-                                if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                    entry.awaiting_confirm = false;
-                                    entry.last_handshake_init_at = None;
+                                if let Some(failed_idx) = failed_idx {
+                                    let _ = self
+                                        .session_manager
+                                        .cancel_pending_v2_handshake(peer_id, failed_idx);
+                                }
+                                if let Some(entry) = self
+                                    .peers_by_did
+                                    .lock()
+                                    .get_mut(&peer_did)
+                                    .filter(|e| e.peer_id == peer_id)
+                                {
+                                    if entry.repeatable_init.as_deref() == Some(init_pkt.as_slice())
+                                    {
+                                        entry.awaiting_confirm = false;
+                                        entry.last_handshake_init_at = None;
+                                        entry.repeatable_init = None;
+                                    }
                                 }
                                 let _ = self.audit.record(
                                     creds.pid,
@@ -2748,6 +3390,7 @@ impl AgentDaemon {
                             }
                             self.relay_poll_notify.notify_one();
                         }
+                        Ok(None) => {}
                         Err(e) => {
                             let _ = self.audit.record(
                                 creds.pid,
@@ -4051,65 +4694,119 @@ impl AgentDaemon {
             .lock()
             .get(&env.from)
             .and_then(|e| e.mldsa65_pub.clone());
-        let candidate_keys = match pinned_key {
+        let (candidate_keys, pending_tip_version_ids) = match pinned_key {
             Some(pk) => {
                 self.sealed_transient_strikes.lock().remove(&env.id);
-                vec![pk]
+                (vec![pk], None)
             }
-            None => match self
-                .resolve_sender_mldsa65_keys(&env.from, did_fetches_used)
-                .await
-            {
-                SenderKeyResolution::Keys(keys) => {
-                    self.sealed_transient_strikes.lock().remove(&env.id);
-                    keys
-                }
-                SenderKeyResolution::UntrustedOrInvalid(reason) => {
-                    self.sealed_transient_strikes.lock().remove(&env.id);
-                    self.record_relay_poison(&env.id, &env.from, reason);
-                    Self::push_pending_ack(pending_acks, env.id.clone());
-                    return false;
-                }
-                SenderKeyResolution::DeferredBudget => {
-                    // Per-poll remote DID fetch budget exhausted; leave un-acked without
-                    // burning strikes so other peers and handshakes are never starved (P1-2).
-                    return false;
-                }
-                SenderKeyResolution::TransientUnavailable => {
-                    let should_drop = {
-                        let mut strikes = self.sealed_transient_strikes.lock();
-                        if !strikes.contains_key(&env.id)
-                            && strikes.len() >= MAX_SEALED_TRANSIENT_STRIKES
-                        {
-                            // Strike table at capacity: NEVER clear tracked strikes.
-                            true
-                        } else {
-                            let count = strikes.entry(env.id.clone()).or_insert(0);
-                            *count = count.saturating_add(1);
-                            if *count >= SEALED_TRANSIENT_DROP_THRESHOLD {
-                                strikes.remove(&env.id);
+            None => {
+                let resolution_kind = self
+                    .resolve_sender_mldsa65_keys(&env.from, did_fetches_used)
+                    .await;
+                match resolution_kind {
+                    SenderKeyResolution::Keys {
+                        keys,
+                        pending_tip_version_ids,
+                    } => {
+                        self.sealed_transient_strikes.lock().remove(&env.id);
+                        (keys, pending_tip_version_ids)
+                    }
+                    SenderKeyResolution::UntrustedOrInvalid(reason) => {
+                        self.sealed_transient_strikes.lock().remove(&env.id);
+                        self.record_relay_poison(&env.id, &env.from, reason);
+                        Self::push_pending_ack(pending_acks, env.id.clone());
+                        return false;
+                    }
+                    SenderKeyResolution::DeferredBudget => {
+                        // Per-poll remote DID fetch budget exhausted; leave un-acked without
+                        // burning strikes so other peers and handshakes are never starved (P1-2).
+                        return false;
+                    }
+                    SenderKeyResolution::TransientUnavailable
+                    | SenderKeyResolution::TransientCached
+                    | SenderKeyResolution::TransientWitnessUnavailable => {
+                        let is_witness = matches!(
+                            resolution_kind,
+                            SenderKeyResolution::TransientWitnessUnavailable
+                        );
+                        let is_cached =
+                            matches!(resolution_kind, SenderKeyResolution::TransientCached);
+                        let should_drop = {
+                            let mut strikes = self.sealed_transient_strikes.lock();
+                            let now = Instant::now();
+                            if !strikes.contains_key(&env.id)
+                                && strikes.len() >= MAX_SEALED_TRANSIENT_STRIKES
+                            {
+                                let stale_ttl = SEALED_WITNESS_STRIKE_COOLDOWN
+                                    .saturating_mul(u32::from(SEALED_TRANSIENT_DROP_THRESHOLD));
+                                strikes.retain(|_, s| s.last_strike_at.elapsed() < stale_ttl);
+                            }
+                            if !strikes.contains_key(&env.id)
+                                && strikes.len() >= MAX_SEALED_TRANSIENT_STRIKES
+                            {
+                                // Strike table at capacity: NEVER clear active strikes.
                                 true
+                            } else if let Some(entry) = strikes.get_mut(&env.id) {
+                                if is_witness {
+                                    entry.witness_cooldown = true;
+                                }
+                                if entry.witness_cooldown {
+                                    // P2 #3 & P2 #6: Once this envelope hits a required-witness
+                                    // outage, keep the time-based cooldown across ALL error classes
+                                    // (e.g. witness 500 -> log 503 -> cached hit) and NEVER count
+                                    // negative-cache hits as fresh strikes!
+                                    if !is_cached
+                                        && entry.last_strike_at.elapsed()
+                                            >= SEALED_WITNESS_STRIKE_COOLDOWN
+                                    {
+                                        entry.strikes = entry.strikes.saturating_add(1);
+                                        entry.last_strike_at = now;
+                                    }
+                                } else {
+                                    entry.strikes = entry.strikes.saturating_add(1);
+                                    entry.last_strike_at = now;
+                                }
+                                if entry.strikes >= SEALED_TRANSIENT_DROP_THRESHOLD {
+                                    strikes.remove(&env.id);
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
+                                strikes.insert(
+                                    env.id.clone(),
+                                    SealedTransientStrike {
+                                        strikes: 1,
+                                        last_strike_at: now,
+                                        witness_cooldown: is_witness,
+                                    },
+                                );
                                 false
                             }
+                        };
+                        if should_drop {
+                            let reason = if is_witness {
+                                "sealed_pq_v1 sender required witness persistently unavailable"
+                            } else {
+                                "sealed_pq_v1 sender did:webvh persistently unavailable"
+                            };
+                            self.record_relay_poison(&env.id, &env.from, reason);
+                            Self::push_pending_ack(pending_acks, env.id.clone());
+                        } else if is_witness {
+                            tracing::warn!(
+                                msg_id = %sanitize_audit_token(&env.id, 64),
+                                "transient required witness outage for sealed_pq_v1 sender; leaving un-acked"
+                            );
+                        } else {
+                            tracing::warn!(
+                                msg_id = %sanitize_audit_token(&env.id, 64),
+                                "transient did:webvh resolution failure for sealed_pq_v1 sender; leaving un-acked"
+                            );
                         }
-                    };
-                    if should_drop {
-                        self.record_relay_poison(
-                            &env.id,
-                            &env.from,
-                            "sealed_pq_v1 sender did:webvh persistently unavailable",
-                        );
-                        Self::push_pending_ack(pending_acks, env.id.clone());
-                    } else {
-                        tracing::warn!(
-                            msg_id = %sanitize_audit_token(&env.id, 64),
-                            "transient did:webvh resolution failure for sealed_pq_v1 sender; leaving un-acked"
-                        );
+                        return false;
                     }
-                    return false;
                 }
-            },
+            }
         };
 
         // 5. Verify header, clock skew/TTL, and ML-DSA-65 signature BEFORE touching replay cache
@@ -4144,6 +4841,66 @@ impl AgentDaemon {
             self.record_relay_poison(&env.id, &env.from, last_reason);
             Self::push_pending_ack(pending_acks, env.id.clone());
             return false;
+        }
+
+        // 5b. Durably record the authenticated unpinned `did:webvh` sender's verified log tip
+        //     into `webvh_tips.cbor` ONLY AFTER signature verification succeeds — on BOTH cache
+        //     misses AND cache hits — serialized under `peers_persist_lock` with an inside-lock
+        //     quarantine recheck (P2 #5) so a retry after a transient tip-write failure can NEVER
+        //     deliver without first committing the sender's rollback floor to disk!
+        if let Some(version_ids) = pending_tip_version_ids {
+            let persist_res = {
+                let _persist_guard = self.peers_persist_lock.lock();
+                if self.persistence_quarantined.load(Ordering::SeqCst) {
+                    Err(WebvhTipError::PersistenceFailed(
+                        "daemon persistence state is quarantined after post-rename sync failure"
+                            .to_string(),
+                    ))
+                } else {
+                    let protected_dids: HashSet<String> =
+                        self.peers_by_did.lock().keys().cloned().collect();
+                    let res = self.webvh_tips.check_and_persist(
+                        self.state_dir(),
+                        &env.from,
+                        &version_ids,
+                        TipUpdateOptions::default(),
+                        &protected_dids,
+                    );
+                    if matches!(res, Err(WebvhTipError::PostRenameSyncFailed(_))) {
+                        self.persistence_quarantined.store(true, Ordering::SeqCst);
+                    }
+                    res
+                }
+            };
+            match persist_res {
+                Ok(_) => {}
+                Err(WebvhTipError::PinViolation(_)) => {
+                    self.sender_key_cache.lock().remove(&env.from);
+                    self.record_relay_poison(
+                        &env.id,
+                        &env.from,
+                        "sealed_pq_v1 sender did:webvh rollback or forked history rejected",
+                    );
+                    Self::push_pending_ack(pending_acks, env.id.clone());
+                    return false;
+                }
+                Err(WebvhTipError::PersistenceFailed(e)) => {
+                    tracing::error!(
+                        from = %sanitize_audit_token(&env.from, 160),
+                        error = %sanitize_audit_token(&e, 200),
+                        "failed to persist authenticated did:webvh tip; leaving sealed envelope unacked for retry"
+                    );
+                    return false;
+                }
+                Err(WebvhTipError::PostRenameSyncFailed(e)) => {
+                    tracing::error!(
+                        from = %sanitize_audit_token(&env.from, 160),
+                        error = %sanitize_audit_token(&e, 200),
+                        "post-rename fsync failed for webvh_tips.cbor; quarantining persistence and leaving sealed envelope unacked"
+                    );
+                    return false;
+                }
+            }
         }
 
         // 6. Check persistent cross-restart replay cache AND intra-page staged duplicates
@@ -4202,7 +4959,7 @@ impl AgentDaemon {
         let mut cache = self.sender_key_cache.lock();
         if cache.len() >= MAX_SENDER_KEY_CACHE_ENTRIES {
             cache.retain(|_, (val, ts)| match val {
-                SenderKeyCacheEntry::Verified(_) => ts.elapsed() < SENDER_KEY_CACHE_TTL,
+                SenderKeyCacheEntry::Verified { .. } => ts.elapsed() < SENDER_KEY_CACHE_TTL,
                 SenderKeyCacheEntry::Negative => ts.elapsed() < SENDER_KEY_NEGATIVE_CACHE_TTL,
             });
             if cache.len() >= MAX_SENDER_KEY_CACHE_ENTRIES {
@@ -4224,19 +4981,26 @@ impl AgentDaemon {
         did_fetches_used: &mut usize,
     ) -> SenderKeyResolution {
         // 1. Check bounded positive & negative TTL cache first (P1-2).
+        //    Positive hits ALWAYS return `pending_tip_version_ids` and re-check against
+        //    `webvh_tips` so retries after a tip-write failure never bypass durable pinning.
         {
             let mut cache = self.sender_key_cache.lock();
             if let Some((entry, cached_at)) = cache.get(sender_did) {
                 match entry {
-                    SenderKeyCacheEntry::Verified(keys)
+                    SenderKeyCacheEntry::Verified { keys, version_ids }
                         if cached_at.elapsed() < SENDER_KEY_CACHE_TTL =>
                     {
-                        return SenderKeyResolution::Keys(keys.clone());
+                        if self.webvh_tips.check_only(sender_did, version_ids).is_ok() {
+                            return SenderKeyResolution::Keys {
+                                keys: keys.clone(),
+                                pending_tip_version_ids: Some(version_ids.clone()),
+                            };
+                        }
                     }
                     SenderKeyCacheEntry::Negative
                         if cached_at.elapsed() < SENDER_KEY_NEGATIVE_CACHE_TTL =>
                     {
-                        return SenderKeyResolution::TransientUnavailable;
+                        return SenderKeyResolution::TransientCached;
                     }
                     _ => {}
                 }
@@ -4246,10 +5010,14 @@ impl AgentDaemon {
 
         // 2. Strictly validate `did:webvh` syntax, URL components, and static SSRF rules
         //    BEFORE spending remote fetch budget (P2-3).
-        let validated = match validate_sender_webvh_url(sender_did, self.allow_insecure_local_relay)
+        if let Err(reason) = validate_sender_webvh_url(sender_did, self.allow_insecure_local_relay)
         {
-            Ok(v) => v,
-            Err(reason) => return SenderKeyResolution::UntrustedOrInvalid(reason),
+            return SenderKeyResolution::UntrustedOrInvalid(reason);
+        }
+        let Ok(validated_did) = ValidatedPeerDid::parse(sender_did) else {
+            return SenderKeyResolution::UntrustedOrInvalid(
+                "sealed_pq_v1 sender DID is not a valid did:webvh",
+            );
         };
 
         // 3. Enforce per-poll remote DID fetch budget so attacker-flooded uncached domains
@@ -4259,115 +5027,90 @@ impl AgentDaemon {
         }
         *did_fetches_used += 1;
 
-        let pinned_addrs = if validated.needs_dns_pin {
-            let resolved = match tokio::time::timeout(
-                SENDER_DID_DNS_TIMEOUT,
-                tokio::net::lookup_host((validated.host.as_str(), validated.port)),
-            )
-            .await
+        let verified =
+            match sdk_fetch_verified_did_log(&validated_did, self.allow_insecure_local_relay).await
             {
-                Ok(Ok(iter)) => iter.collect::<Vec<SocketAddr>>(),
-                _ => {
+                Ok(log) => log,
+                Err(DidLogFetchError::Unavailable(_)) => {
                     self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
                     return SenderKeyResolution::TransientUnavailable;
+                }
+                Err(DidLogFetchError::WitnessUnavailable(_)) => {
+                    // P1 #4 & P2 #6: Required witness hit a transient outage (HTTP 5xx / timeout
+                    // / stalled body). Prohibit key fallback AND leave envelope unacked with
+                    // time-based strike cooldown (do not negative-cache so recovery delivers
+                    // immediately on the next poll).
+                    return SenderKeyResolution::TransientWitnessUnavailable;
+                }
+                Err(DidLogFetchError::Blocked(_)) => {
+                    return SenderKeyResolution::UntrustedOrInvalid(
+                        "sealed_pq_v1 sender did:webvh blocked by SSRF policy",
+                    );
+                }
+                Err(DidLogFetchError::WitnessFetchFailed(_)) => {
+                    return SenderKeyResolution::UntrustedOrInvalid(
+                        "sealed_pq_v1 sender required did-witness.json fetch failed",
+                    );
+                }
+                Err(DidLogFetchError::Invalid(_)) => {
+                    return SenderKeyResolution::UntrustedOrInvalid(
+                        "sealed_pq_v1 sender did.jsonl verification failed",
+                    );
                 }
             };
-            if resolved.is_empty() {
-                self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
-                return SenderKeyResolution::TransientUnavailable;
-            }
-            if resolved.iter().any(|a| !is_globally_routable_ip(a.ip())) {
-                return SenderKeyResolution::UntrustedOrInvalid(
-                    "sealed_pq_v1 sender did:webvh resolved to non-public address",
-                );
-            }
-            Some(resolved)
-        } else {
-            None
-        };
+        // Reject portable logs that moved away from `sender_did` without mutating state.
+        let current_doc_id = verified
+            .latest_document()
+            .get("id")
+            .and_then(|v| v.as_str());
+        if current_doc_id != Some(sender_did) {
+            return SenderKeyResolution::UntrustedOrInvalid(
+                "sealed_pq_v1 sender did:webvh moved to another DID",
+            );
+        }
 
-        layr0_sdk::install_pq_tls_provider();
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(SENDER_DID_FETCH_TIMEOUT)
-            .timeout(SENDER_DID_FETCH_TIMEOUT);
-        if validated.is_https {
-            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_3);
-        }
-        if let Some(ref addrs) = pinned_addrs {
-            builder = builder.resolve_to_addrs(&validated.host, addrs);
-        }
-        let Ok(client) = builder.build() else {
-            self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
-            return SenderKeyResolution::TransientUnavailable;
-        };
-
-        let mut resp = match client
-            .get(&validated.fetch_url)
-            .header("Accept", "application/jsonl+json, text/plain")
-            .send()
-            .await
+        let version_ids = verified.version_ids();
+        let is_signing_withdrawn = verified.current_mldsa65_keys().is_empty();
+        let is_registered_peer = self.peers_by_did.lock().contains_key(sender_did);
+        let tip_record = self.webvh_tips.get_record(sender_did);
+        let has_protected_tip = tip_record.as_ref().is_some_and(|t| t.is_protected());
+        let has_existing_tip = tip_record.is_some();
+        // P1 #1 & P1 #2 (Rounds 4-6): For an existing registered peer, a quarantined /
+        // previously-verified peer, OR any already-authenticated sender tip observing
+        // deactivation or final ML-DSA-65 signing-key withdrawal, commit the update via the
+        // shared retirement/protection path BEFORE rejecting the message. Truly unknown
+        // first-contact senders stay read-only until envelope signature verification succeeds
+        // in step 5b.
+        if is_registered_peer
+            || has_protected_tip
+            || ((verified.is_deactivated() || is_signing_withdrawn) && has_existing_tip)
         {
-            Ok(r) => r,
-            Err(_) => {
-                self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
-                return SenderKeyResolution::TransientUnavailable;
-            }
-        };
-        let status = resp.status();
-        if status.is_redirection() {
-            return SenderKeyResolution::UntrustedOrInvalid(
-                "sealed_pq_v1 sender did:webvh returned forbidden redirect",
-            );
-        }
-        if status.is_client_error() {
-            return SenderKeyResolution::UntrustedOrInvalid(
-                "sealed_pq_v1 sender did:webvh not found or rejected",
-            );
-        }
-        if !status.is_success() {
-            self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
-            return SenderKeyResolution::TransientUnavailable;
-        }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_SENDER_DID_LOG_BYTES as u64)
-        {
-            return SenderKeyResolution::UntrustedOrInvalid(
-                "sealed_pq_v1 sender did.jsonl exceeds size cap",
-            );
-        }
-        let mut raw = Vec::new();
-        loop {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    if chunk.len() > MAX_SENDER_DID_LOG_BYTES.saturating_sub(raw.len()) {
-                        return SenderKeyResolution::UntrustedOrInvalid(
-                            "sealed_pq_v1 sender did.jsonl exceeds size cap",
-                        );
-                    }
-                    raw.extend_from_slice(&chunk);
+            match self.apply_verified_did_log_with_mode(
+                sender_did,
+                &verified,
+                DidLogApplyMode::LiveObservation {
+                    persist_unpinned_tip: true,
+                },
+            ) {
+                Ok(()) => {}
+                Err(WebvhApplyError::PinViolation(_)) => {
+                    return SenderKeyResolution::UntrustedOrInvalid(
+                        "sealed_pq_v1 sender did:webvh rollback or forked history rejected",
+                    );
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
+                Err(WebvhApplyError::PersistenceFailed(_)) => {
                     return SenderKeyResolution::TransientUnavailable;
                 }
             }
+        } else if self
+            .webvh_tips
+            .check_only(sender_did, &version_ids)
+            .is_err()
+        {
+            return SenderKeyResolution::UntrustedOrInvalid(
+                "sealed_pq_v1 sender did:webvh rollback or forked history rejected",
+            );
         }
-        let Ok(jsonl) = String::from_utf8(raw) else {
-            return SenderKeyResolution::UntrustedOrInvalid(
-                "sealed_pq_v1 sender did.jsonl is not valid UTF-8",
-            );
-        };
-
-        let now_ts = Utc::now().timestamp();
-        let Ok(verified) = verify_did_log(sender_did, &jsonl, None, now_ts) else {
-            return SenderKeyResolution::UntrustedOrInvalid(
-                "sealed_pq_v1 sender did.jsonl verification failed",
-            );
-        };
         if verified.is_deactivated() {
             return SenderKeyResolution::UntrustedOrInvalid(
                 "sealed_pq_v1 sender did:webvh is deactivated",
@@ -4380,8 +5123,371 @@ impl AgentDaemon {
             );
         }
 
-        self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Verified(keys.clone()));
-        SenderKeyResolution::Keys(keys)
+        self.insert_sender_key_cache(
+            sender_did,
+            SenderKeyCacheEntry::Verified {
+                keys: keys.clone(),
+                version_ids: version_ids.clone(),
+            },
+        );
+        SenderKeyResolution::Keys {
+            keys,
+            pending_tip_version_ids: Some(version_ids),
+        }
+    }
+
+    /// Enforce monotonic `(last_webvh_seq, last_webvh_version_id)` pinning against both
+    /// `webvh_tips.cbor` and `peers.cbor`, atomically replacing log-derived keys (clearing
+    /// withdrawals), removing transport registration on deactivation or final X25519 withdrawal,
+    /// invalidating stale sessions and `sender_key_cache` entries, and propagating any durable
+    /// persistence failure without leaving usable stale keys behind.
+    fn apply_verified_did_log(
+        &self,
+        did: &str,
+        verified: &VerifiedDidLog,
+        persist_unpinned_tip: bool,
+    ) -> Result<(), WebvhApplyError> {
+        self.apply_verified_did_log_with_mode(
+            did,
+            verified,
+            DidLogApplyMode::LiveObservation {
+                persist_unpinned_tip,
+            },
+        )
+    }
+
+    fn apply_verified_did_log_with_mode(
+        &self,
+        did: &str,
+        verified: &VerifiedDidLog,
+        mode: DidLogApplyMode,
+    ) -> Result<(), WebvhApplyError> {
+        let version_ids = verified.version_ids();
+        let is_deactivated = verified.is_deactivated();
+        let active_x25519 = verified.current_x25519_keys();
+        let active_mldsa65 = verified.current_mldsa65_keys();
+        let is_transport_disabling = is_deactivated || active_x25519.is_empty();
+        let is_signing_withdrawn = !is_deactivated && active_mldsa65.is_empty();
+        let is_any_withdrawal = is_transport_disabling || is_signing_withdrawn;
+        let _persist_guard = self.peers_persist_lock.lock();
+        // P2 #5: Check persistence quarantine INSIDE the shared commit lock before touching disk.
+        if self.persistence_quarantined.load(Ordering::SeqCst) {
+            return Err(WebvhApplyError::PersistenceFailed(
+                "daemon persistence state is quarantined after post-rename sync failure"
+                    .to_string(),
+            ));
+        }
+        let mut book = self.peers_by_did.lock();
+
+        let is_registered = book.contains_key(did);
+        let tip_record = self.webvh_tips.get_record(did);
+        let has_protected_tip = tip_record.as_ref().is_some_and(|t| t.is_protected());
+        let has_any_tip = tip_record.is_some();
+        // P1 #2 (Round 4): Treat any peer with a protected/previously-verified tip (including
+        // quarantined or previously retired peers absent from `peers_by_did`) as a known peer
+        // inside the shared commit lock so later withdrawal/deactivation evidence advances disk!
+        let is_known_peer = is_registered || has_protected_tip;
+        let protected_dids: HashSet<String> = book.keys().cloned().collect();
+
+        enum StagedPeerAction {
+            NoPeerChange,
+            /// Deactivated or all X25519 keys withdrawn: remove peer from `peers.cbor` & RAM!
+            DisableAndRemove,
+            Update {
+                updated: Box<PeerBookEntry>,
+                retire_session: bool,
+                reregister_x25519: bool,
+                is_manual_signing_removal: bool,
+            },
+        }
+
+        // 1. Validate against `peers_by_did` pin and plan peer-book action BEFORE touching disk.
+        let peer_action = if let Some(entry) = book.get(did) {
+            if entry.key_source == PeerKeySource::VerifiedWebvhLog {
+                let next_pin = resolve_next_webvh_pin(
+                    did,
+                    Some((entry.last_webvh_seq, entry.last_webvh_version_id.as_deref())),
+                    Some(&version_ids),
+                )
+                .map_err(WebvhApplyError::PinViolation)?;
+
+                if is_transport_disabling {
+                    // P1 #3: Deactivation or final X25519 withdrawal MUST remove the peer's
+                    // transport registration so stale X25519 keys can never be reconnected.
+                    StagedPeerAction::DisableAndRemove
+                } else {
+                    let active_mlkem768 = verified.current_mlkem768_keys();
+
+                    let mut updated = PeerBookEntry {
+                        peer_id: entry.peer_id,
+                        did: entry.did.clone(),
+                        x25519_pub: entry.x25519_pub,
+                        mlkem768_pub: entry
+                            .mlkem768_pub
+                            .filter(|k| active_mlkem768.contains(k))
+                            .or_else(|| active_mlkem768.into_iter().next()),
+                        mldsa65_pub: entry
+                            .mldsa65_pub
+                            .as_ref()
+                            .filter(|k| active_mldsa65.contains(k))
+                            .cloned()
+                            .or_else(|| active_mldsa65.first().cloned()),
+                        addr: entry.addr,
+                        wire_version: entry.wire_version,
+                        key_source: PeerKeySource::VerifiedWebvhLog,
+                        last_webvh_seq: next_pin.0,
+                        last_webvh_version_id: next_pin.1,
+                        awaiting_confirm: entry.awaiting_confirm,
+                        last_handshake_init_at: entry.last_handshake_init_at,
+                        repeatable_init: entry.repeatable_init.clone(),
+                        answered_init: entry.answered_init.clone(),
+                    };
+
+                    let mut retire_session = false;
+                    let mut reregister_x25519 = false;
+                    if !active_x25519.contains(&entry.x25519_pub.to_bytes()) {
+                        retire_session = true;
+                        let new_x = active_x25519[0];
+                        updated.x25519_pub = x25519_dalek::PublicKey::from(new_x);
+                        reregister_x25519 = true;
+                    }
+
+                    let changed = updated.last_webvh_seq != entry.last_webvh_seq
+                        || updated.last_webvh_version_id != entry.last_webvh_version_id
+                        || updated.x25519_pub != entry.x25519_pub
+                        || updated.mlkem768_pub != entry.mlkem768_pub
+                        || updated.mldsa65_pub != entry.mldsa65_pub;
+                    if changed {
+                        StagedPeerAction::Update {
+                            updated: Box::new(updated),
+                            retire_session,
+                            reregister_x25519,
+                            is_manual_signing_removal: false,
+                        }
+                    } else {
+                        StagedPeerAction::NoPeerChange
+                    }
+                }
+            } else {
+                // P2 #7, P2 #4 & Round 6 P1 #2: Preserve explicit `Manual` provenance for unrelated
+                // delegation observations (never silently promote a manual peer or attach
+                // `last_webvh_seq`). Always retire on DID deactivation, retire on final X25519
+                // withdrawal under `ExplicitTransportUpdate`, and clear a stale stored ML-DSA-65
+                // signer with a durable `pending_signing_key_removal` marker on explicit final
+                // signing withdrawal!
+                if is_deactivated
+                    || (active_x25519.is_empty()
+                        && mode == DidLogApplyMode::ExplicitTransportUpdate)
+                {
+                    StagedPeerAction::DisableAndRemove
+                } else if mode == DidLogApplyMode::ExplicitTransportUpdate
+                    && entry.mldsa65_pub.is_some()
+                    && is_signing_withdrawn
+                {
+                    let mut updated = entry.clone();
+                    updated.mldsa65_pub = None;
+                    StagedPeerAction::Update {
+                        updated: Box::new(updated),
+                        retire_session: false,
+                        reregister_x25519: false,
+                        is_manual_signing_removal: true,
+                    }
+                } else {
+                    StagedPeerAction::NoPeerChange
+                }
+            }
+        } else {
+            StagedPeerAction::NoPeerChange
+        };
+
+        // 2. Check and durably persist `webvh_tips.cbor` FIRST (recording `deactivated`,
+        //    `transport_revoked`, `pending_signing_key_removal`, and `protected` independently of
+        //    `peers_by_did`).
+        //    Round 6 P1 #1: Any existing authenticated tip (`has_any_tip`) observing deactivation,
+        //    final X25519 withdrawal, OR final ML-DSA-65 signing-key withdrawal advances & protects
+        //    its tip under the commit lock, while truly unknown DIDs (`!has_any_tip`) stay read-only.
+        let should_persist_tip = match mode {
+            DidLogApplyMode::LiveObservation {
+                persist_unpinned_tip,
+            } => is_known_peer || persist_unpinned_tip || (is_any_withdrawal && has_any_tip),
+            DidLogApplyMode::ExplicitTransportUpdate => {
+                is_known_peer || (is_any_withdrawal && has_any_tip)
+            }
+        };
+        if should_persist_tip {
+            let tip_opts = match &peer_action {
+                StagedPeerAction::DisableAndRemove => TipUpdateOptions {
+                    deactivated: is_deactivated,
+                    protected: true,
+                    transport_revoked: !is_deactivated && active_x25519.is_empty(),
+                    ..Default::default()
+                },
+                StagedPeerAction::Update {
+                    updated,
+                    is_manual_signing_removal,
+                    ..
+                } => {
+                    if *is_manual_signing_removal {
+                        TipUpdateOptions {
+                            protected: true,
+                            pending_signing_key_removal: true,
+                            ..Default::default()
+                        }
+                    } else {
+                        TipUpdateOptions {
+                            protected: is_signing_withdrawn,
+                            peer_verified: updated.key_source == PeerKeySource::VerifiedWebvhLog,
+                            clear_transport_revoked: !is_transport_disabling,
+                            ..Default::default()
+                        }
+                    }
+                }
+                StagedPeerAction::NoPeerChange => TipUpdateOptions {
+                    deactivated: is_deactivated,
+                    protected: is_deactivated
+                        || (is_any_withdrawal && (has_protected_tip || has_any_tip)),
+                    transport_revoked: !is_deactivated
+                        && active_x25519.is_empty()
+                        && (has_protected_tip
+                            || (has_any_tip && mode == DidLogApplyMode::ExplicitTransportUpdate)),
+                    ..Default::default()
+                },
+            };
+            self.webvh_tips
+                .check_and_persist(
+                    self.state_dir(),
+                    did,
+                    &version_ids,
+                    tip_opts,
+                    &protected_dids,
+                )
+                .map_err(|e| match e {
+                    WebvhTipError::PinViolation(m) => WebvhApplyError::PinViolation(m),
+                    WebvhTipError::PersistenceFailed(m) => WebvhApplyError::PersistenceFailed(m),
+                    WebvhTipError::PostRenameSyncFailed(m) => {
+                        self.persistence_quarantined.store(true, Ordering::SeqCst);
+                        self.quarantine_peer_in_ram_locked(&mut book, did);
+                        WebvhApplyError::PersistenceFailed(m)
+                    }
+                })?;
+        } else {
+            self.webvh_tips
+                .check_only(did, &version_ids)
+                .map_err(WebvhApplyError::PinViolation)?;
+        }
+
+        // 3. Stage & durably persist `peers.cbor` BEFORE committing in-memory peer updates.
+        match peer_action {
+            StagedPeerAction::NoPeerChange => {
+                self.sender_key_cache.lock().remove(did);
+            }
+            StagedPeerAction::DisableAndRemove => {
+                let staged_peers: Vec<PersistedPeerBookEntry> = book
+                    .values()
+                    .filter(|e| e.did != did)
+                    .map(Self::peer_entry_to_persisted)
+                    .collect();
+                let write_res = self.write_persisted_peers_locked(staged_peers);
+                // Always evict/retire the disabled peer from RAM regardless of disk result so
+                // deactivated or X25519-less peers can NEVER remain usable in memory.
+                self.quarantine_peer_in_ram_locked(&mut book, did);
+                match write_res {
+                    Ok(()) => {}
+                    Err(AtomicWriteError::BeforeRename(e)) => {
+                        return Err(WebvhApplyError::PersistenceFailed(e.to_string()));
+                    }
+                    Err(AtomicWriteError::AfterRenameSync(e)) => {
+                        self.persistence_quarantined.store(true, Ordering::SeqCst);
+                        return Err(WebvhApplyError::PersistenceFailed(e.to_string()));
+                    }
+                }
+            }
+            StagedPeerAction::Update {
+                updated,
+                retire_session,
+                reregister_x25519,
+                is_manual_signing_removal,
+            } => {
+                let mut staged_peers: Vec<PersistedPeerBookEntry> = book
+                    .values()
+                    .filter(|e| e.did != did)
+                    .map(Self::peer_entry_to_persisted)
+                    .collect();
+                staged_peers.push(Self::peer_entry_to_persisted(&updated));
+                match self.write_persisted_peers_locked(staged_peers) {
+                    Ok(()) => {
+                        let peer_id = updated.peer_id;
+                        let new_x25519 = updated.x25519_pub;
+                        let peer_addr = updated.addr;
+                        book.insert(did.to_string(), *updated);
+                        if retire_session {
+                            let _ = self.session_manager.remove_peer(peer_id);
+                            self.v2_peer_dir.remove_peer(peer_id);
+                            if reregister_x25519 {
+                                let our_secret =
+                                    x25519_dalek::StaticSecret::from(*self.x25519_secret_bytes);
+                                if let Ok(shared) =
+                                    kdf::compute_static_shared(&our_secret, &new_x25519)
+                                {
+                                    let hint_key = Zeroizing::new(mac::compute_hint_key(&shared));
+                                    self.v2_peer_dir.register_peer(
+                                        peer_id,
+                                        new_x25519,
+                                        Some(did.to_string()),
+                                        peer_addr.unwrap_or(self.listen_addr),
+                                        hint_key,
+                                    );
+                                }
+                            }
+                        }
+                        self.sender_key_cache.lock().remove(did);
+                        // Round 6 P1 #2: Only clear `pending_signing_key_removal` AFTER
+                        // `peers.cbor` (carrying `mldsa65_pub = None`) has durably committed!
+                        if is_manual_signing_removal {
+                            match self.webvh_tips.check_and_persist(
+                                self.state_dir(),
+                                did,
+                                &version_ids,
+                                TipUpdateOptions {
+                                    protected: true,
+                                    clear_pending_signing_key_removal: true,
+                                    ..Default::default()
+                                },
+                                &protected_dids,
+                            ) {
+                                Ok(_) => {}
+                                Err(WebvhTipError::PostRenameSyncFailed(m)) => {
+                                    self.persistence_quarantined.store(true, Ordering::SeqCst);
+                                    return Err(WebvhApplyError::PersistenceFailed(m));
+                                }
+                                Err(e) => {
+                                    // `peers.cbor` already durably cleared `mldsa65_pub = None`;
+                                    // startup reconciliation clears any leftover marker cleanly.
+                                    tracing::warn!(
+                                        peer = %sanitize_audit_token(did, 160),
+                                        error = %sanitize_audit_token(&e.to_string(), 200),
+                                        "failed to clear pending_signing_key_removal after peers.cbor commit"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(AtomicWriteError::BeforeRename(e)) => {
+                        // `webvh_tips.cbor` already advanced while `peers.cbor` failed: quarantine
+                        // the peer in RAM so stale keys cannot coexist with the newer tip.
+                        self.quarantine_peer_in_ram_locked(&mut book, did);
+                        return Err(WebvhApplyError::PersistenceFailed(e.to_string()));
+                    }
+                    Err(AtomicWriteError::AfterRenameSync(e)) => {
+                        self.persistence_quarantined.store(true, Ordering::SeqCst);
+                        self.quarantine_peer_in_ram_locked(&mut book, did);
+                        return Err(WebvhApplyError::PersistenceFailed(e.to_string()));
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn record_relay_sealed_replay(&self, relay_id: &str, from_did: &str, msg_id: &[u8; 16]) {
@@ -4774,83 +5880,42 @@ impl AgentDaemon {
         Ok(configured)
     }
 
-    /// Fetch and cryptographically verify a `did:webvh` `did.jsonl` log over SSRF-safe HTTPS
-    /// (or explicit loopback HTTP when `allow_insecure_local_relay == true`).
+    /// Fetch and cryptographically verify a `did:webvh` `did.jsonl` log (plus lazy sibling
+    /// `did-witness.json` when witnesses are active) over SSRF-safe HTTPS (or explicit loopback
+    /// HTTP when `allow_insecure_local_relay == true`).
     ///
     /// Returns `Ok(VerifiedDidLog)` for BOTH active and deactivated logs so callers using
     /// `WebvhKeyResolverV1` always observe deactivated DIDs fail-closed with zero stale cache.
-    async fn fetch_verified_did_log(&self, did: &str) -> Result<VerifiedDidLog, &'static str> {
-        let validated = validate_sender_webvh_url(did, self.allow_insecure_local_relay)?;
-
-        let pinned_addrs = if validated.needs_dns_pin {
-            let resolved = tokio::time::timeout(
-                SENDER_DID_DNS_TIMEOUT,
-                tokio::net::lookup_host((validated.host.as_str(), validated.port)),
-            )
+    async fn fetch_verified_did_log(&self, did: &str) -> Result<VerifiedDidLog, DidFetchFailure> {
+        let _ = validate_sender_webvh_url(did, self.allow_insecure_local_relay)
+            .map_err(DidFetchFailure::Integrity)?;
+        let validated_did = ValidatedPeerDid::parse(did)
+            .map_err(|_| DidFetchFailure::Integrity("did:webvh identifier is invalid"))?;
+        let verified = sdk_fetch_verified_did_log(&validated_did, self.allow_insecure_local_relay)
             .await
-            .map_err(|_| "did:webvh DNS lookup timed out")?
-            .map_err(|_| "did:webvh DNS lookup failed")?
-            .collect::<Vec<SocketAddr>>();
-            if resolved.is_empty() {
-                return Err("did:webvh DNS returned no addresses");
-            }
-            if resolved.iter().any(|a| !is_globally_routable_ip(a.ip())) {
-                return Err("did:webvh resolved to non-public address");
-            }
-            Some(resolved)
-        } else {
-            None
-        };
-
-        layr0_sdk::install_pq_tls_provider();
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(SENDER_DID_FETCH_TIMEOUT)
-            .timeout(SENDER_DID_FETCH_TIMEOUT);
-        if validated.is_https {
-            builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_3);
-        }
-        if let Some(ref addrs) = pinned_addrs {
-            builder = builder.resolve_to_addrs(&validated.host, addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| "failed to construct did:webvh HTTP client")?;
-
-        let mut resp = client
-            .get(&validated.fetch_url)
-            .header("Accept", "application/jsonl+json, text/plain")
-            .send()
-            .await
-            .map_err(|_| "did:webvh HTTP fetch failed")?;
-        let status = resp.status();
-        if status.is_redirection() {
-            return Err("did:webvh returned forbidden redirect");
-        }
-        if !status.is_success() {
-            return Err("did:webvh HTTP fetch returned non-success status");
-        }
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_SENDER_DID_LOG_BYTES as u64)
-        {
-            return Err("did.jsonl exceeds size cap");
-        }
-        let mut raw = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|_| "did.jsonl body read failed")?
-        {
-            if chunk.len() > MAX_SENDER_DID_LOG_BYTES.saturating_sub(raw.len()) {
-                return Err("did.jsonl exceeds size cap");
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        let jsonl = String::from_utf8(raw).map_err(|_| "did.jsonl is not valid UTF-8")?;
-        let now_ts = Utc::now().timestamp();
-        verify_did_log(did, &jsonl, None, now_ts).map_err(|_| "did.jsonl verification failed")
+            .map_err(|e| match e {
+                DidLogFetchError::Blocked(_) => {
+                    DidFetchFailure::Integrity("did:webvh blocked by SSRF policy")
+                }
+                DidLogFetchError::Unavailable(_) => DidFetchFailure::Transient,
+                DidLogFetchError::WitnessFetchFailed(_)
+                | DidLogFetchError::WitnessUnavailable(_) => {
+                    DidFetchFailure::Integrity("did:webvh required did-witness.json fetch failed")
+                }
+                DidLogFetchError::Invalid(_) => {
+                    DidFetchFailure::Integrity("did.jsonl verification failed")
+                }
+            })?;
+        self.apply_verified_did_log(did, &verified, true)
+            .map_err(|e| match e {
+                WebvhApplyError::PinViolation(_) => {
+                    DidFetchFailure::Integrity("did:webvh rollback or forked history rejected")
+                }
+                WebvhApplyError::PersistenceFailed(_) => {
+                    DidFetchFailure::Integrity("failed to persist verified did:webvh tip")
+                }
+            })?;
+        Ok(verified)
     }
 
     /// Resolve verified `did:webvh` logs for `needed_dids` (pre-filtered `<= 4` path issuers)
@@ -4859,8 +5924,11 @@ impl AgentDaemon {
     ///
     /// Security invariants:
     /// - Caller-supplied inline `did_logs` NEVER suppress live `fetch_verified_did_log`.
+    /// - Live pin/rollback/fork/witness/integrity errors ALWAYS fail closed and NEVER degrade
+    ///   to an older inline snapshot.
     /// - Deactivated logs ALWAYS win across all sources and are never overridden by cached keys.
-    /// - Live-fetched logs ALWAYS override stale inline snapshots (catching deactivation and rotation).
+    /// - Every accepted log (including local and inline fallback) is verified against persisted
+    ///   monotonic tips.
     async fn resolve_did_logs_for_dids(
         &self,
         needed_dids: &[String],
@@ -4891,18 +5959,43 @@ impl AgentDaemon {
                 break;
             }
             fetches += 1;
-            if let Ok(log) = self.fetch_verified_did_log(did).await {
-                live_logs.push(log);
+            match self.fetch_verified_did_log(did).await {
+                Ok(log) => live_logs.push(log),
+                Err(DidFetchFailure::Integrity(reason)) => {
+                    return Err((
+                        "WEBVH_INTEGRITY_ERROR".to_string(),
+                        format!(
+                            "live did:webvh integrity/pin check failed for '{}': {reason}",
+                            sanitize_audit_token(did, 160)
+                        ),
+                    ));
+                }
+                Err(DidFetchFailure::Transient) => {
+                    // Genuine network/5xx unavailability may fall back to operator-enabled inline
+                    // logs below, which are themselves checked against persisted monotonic pins.
+                }
             }
         }
 
-        merge_verified_did_logs_with_live(
+        let merged = merge_verified_did_logs_with_live(
             local_logs,
             live_logs,
             inline_raw,
             self.policy.allow_inline_did_logs,
             wall_now,
-        )
+        )?;
+
+        for log in &merged {
+            self.apply_verified_did_log(log.did(), log, true)
+                .map_err(|e| match e {
+                    WebvhApplyError::PinViolation(msg) => ("WEBVH_PIN_VIOLATION".to_string(), msg),
+                    WebvhApplyError::PersistenceFailed(msg) => {
+                        ("PERSISTENCE_FAILED".to_string(), msg)
+                    }
+                })?;
+        }
+
+        Ok(merged)
     }
 
     fn op_get_owner_delegation(&self, creds: PeerCredentials) -> AgentResponse {
@@ -6022,35 +7115,551 @@ fn sanitize_audit_token(input: &str, max_chars: usize) -> String {
     out
 }
 
-fn load_persisted_peers(state_dir: &Path, sm: &SessionManager) -> Vec<PersistedPeerBookEntry> {
-    let path = state_dir.join("peers.cbor");
-    if !path.exists() {
-        return Vec::new();
-    }
-    match fs::read(&path)
-        .ok()
-        .and_then(|bytes| ciborium::from_reader::<PersistedPeerState, _>(bytes.as_slice()).ok())
-    {
-        Some(persisted) => {
-            persisted.import_into(sm);
-            tracing::info!(
-                pins = persisted.pins.len(),
-                peers = persisted.peers.len(),
-                v2_counter = persisted.v2_handshake_counter,
-                "restored persisted wire-v2 pins, peers, and handshake counter from peers.cbor"
+/// Verified `did:webvh` log outputs bound atomically to active keys by the custody daemon.
+pub(super) struct BoundWebvhLog {
+    pub x25519_pub: x25519_dalek::PublicKey,
+    pub mlkem768_pub: Option<[u8; ML_KEM_768_EK_LEN]>,
+    pub mldsa65_pub: Option<MlDsa65PublicKey>,
+    pub version_ids: Vec<String>,
+}
+
+/// Cryptographically verify a client-supplied [`WebvhLogBundle`] inside the custody daemon,
+/// enforce active/current status, verify that all caller-supplied keys are active in the log,
+/// and return the authoritative complete key set and `versionId` history.
+impl AgentDaemon {
+    /// Handle [`AgentOp::ObserveWebvhLog`]: verify a client-fetched `did:webvh` bundle
+    /// (including DID, witness, policy, and prefix continuity) and durably commit any verified
+    /// disabling update (deactivation or final X25519 withdrawal) for known or quarantined peers
+    /// without requiring an inactive transport key (P1 #1). Truly unknown first-contact DIDs are
+    /// read-only (zero mutation).
+    async fn op_observe_webvh_log(
+        &self,
+        creds: PeerCredentials,
+        peer_did: String,
+        bundle: WebvhLogBundle,
+    ) -> AgentResponse {
+        if let PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } =
+            self.policy.evaluate_peer(&peer_did)
+        {
+            let _ = self.audit.record(
+                creds.pid,
+                creds.uid,
+                "observe_webvh_log",
+                "denied_policy",
+                Some(&reason),
             );
-            persisted.peers
+            return AgentResponse::Error {
+                code: "policy_denied".to_string(),
+                message: reason,
+            };
         }
-        None => {
-            tracing::warn!(
-                path = %path.display(),
-                "failed to decode peers.cbor; continuing with empty pin table"
+        if self.persistence_quarantined.load(Ordering::SeqCst) {
+            return AgentResponse::Error {
+                code: "persistence_failed".to_string(),
+                message: "daemon persistence state is quarantined after a post-rename sync failure; restart daemon to reconcile".to_string(),
+            };
+        }
+
+        let verified = match verify_rpc_webvh_log(&peer_did, &bundle).await {
+            Ok(v) => v,
+            Err((code, message)) => {
+                let _ = self.audit.record(
+                    creds.pid,
+                    creds.uid,
+                    "observe_webvh_log",
+                    "denied_webvh_log",
+                    Some(&message),
+                );
+                return AgentResponse::Error { code, message };
+            }
+        };
+
+        let is_disabling = verified.is_deactivated()
+            || verified.current_x25519_keys().is_empty()
+            || verified.current_mldsa65_keys().is_empty();
+        if let Err(e) = self.apply_verified_did_log_with_mode(
+            &peer_did,
+            &verified,
+            DidLogApplyMode::ExplicitTransportUpdate,
+        ) {
+            let (code, message) = match e {
+                WebvhApplyError::PinViolation(reason) => {
+                    ("webvh_pin_violation".to_string(), reason)
+                }
+                WebvhApplyError::PersistenceFailed(reason) => (
+                    "persistence_failed".to_string(),
+                    format!("failed to persist observed webvh log: {reason}"),
+                ),
+            };
+            let _ = self.audit.record(
+                creds.pid,
+                creds.uid,
+                "observe_webvh_log",
+                "denied_webvh_pin",
+                Some(&message),
             );
-            Vec::new()
+            return AgentResponse::Error { code, message };
+        }
+
+        let retired = is_disabling
+            && self
+                .webvh_tips
+                .get_record(&peer_did)
+                .is_some_and(|t| t.is_protected());
+        let _ = self.audit.record(
+            creds.pid,
+            creds.uid,
+            "observe_webvh_log",
+            "allowed",
+            Some(&format!("peer={peer_did} retired={retired}")),
+        );
+        AgentResponse::WebvhLogObserved { peer_did, retired }
+    }
+
+    /// Independently verify an RPC-supplied `WebvhLogBundle`, commit any verified disabling
+    /// update (deactivation or final X25519 withdrawal) for an existing or quarantined peer
+    /// through the shared retirement path BEFORE returning an error (P1 #1 & P1 #2), and bind
+    /// active transport/PQ keys atomically to the verified log.
+    pub(super) async fn verify_and_bind_rpc_webvh(
+        &self,
+        peer_did: &str,
+        bundle: &WebvhLogBundle,
+        supplied_x25519: x25519_dalek::PublicKey,
+        supplied_mlkem768: Option<[u8; ML_KEM_768_EK_LEN]>,
+        supplied_mldsa65: Option<&MlDsa65PublicKey>,
+    ) -> Result<BoundWebvhLog, (String, String)> {
+        let verified = verify_rpc_webvh_log(peer_did, bundle).await?;
+        let is_deactivated = verified.is_deactivated();
+        let active_x25519 = verified.current_x25519_keys();
+
+        if is_deactivated || active_x25519.is_empty() {
+            // Check & commit inside the shared commit lock for any live, quarantined, or
+            // protected-tip peer (read-only no-op for truly unknown first-contact DIDs;
+            // forks/rollbacks fail closed with zero mutation).
+            self.apply_verified_did_log_with_mode(
+                peer_did,
+                &verified,
+                DidLogApplyMode::ExplicitTransportUpdate,
+            )
+            .map_err(|e| match e {
+                WebvhApplyError::PinViolation(reason) => {
+                    ("webvh_pin_violation".to_string(), reason)
+                }
+                WebvhApplyError::PersistenceFailed(reason) => (
+                    "persistence_failed".to_string(),
+                    format!("failed to persist peer revocation: {reason}"),
+                ),
+            })?;
+            if is_deactivated {
+                return Err((
+                    "invalid_webvh_log".to_string(),
+                    format!("DID '{peer_did}' is deactivated"),
+                ));
+            }
+            return Err((
+                "webvh_key_mismatch".to_string(),
+                format!("verified did:webvh log for '{peer_did}' has no active X25519 keys"),
+            ));
+        }
+
+        match bind_verified_webvh_keys(
+            peer_did,
+            &verified,
+            supplied_x25519,
+            supplied_mlkem768,
+            supplied_mldsa65,
+        ) {
+            Ok(bound) => Ok(bound),
+            Err(bind_err) => {
+                // Round 6 P1 #3: When a direct `Connect` or `EnsurePeer` submits a verified
+                // continuing log withdrawing ALL ML-DSA-65 signing keys alongside a stale optional
+                // `peer_mldsa65_pub_b64`, apply the verified signing-key withdrawal to known peers
+                // (`in_peer_book || existing_tip`) BEFORE returning `webvh_key_mismatch`!
+                if verified.current_mldsa65_keys().is_empty() {
+                    self.apply_verified_did_log_with_mode(
+                        peer_did,
+                        &verified,
+                        DidLogApplyMode::ExplicitTransportUpdate,
+                    )
+                    .map_err(|e| match e {
+                        WebvhApplyError::PinViolation(reason) => {
+                            ("webvh_pin_violation".to_string(), reason)
+                        }
+                        WebvhApplyError::PersistenceFailed(reason) => (
+                            "persistence_failed".to_string(),
+                            format!("failed to persist signing-key withdrawal: {reason}"),
+                        ),
+                    })?;
+                }
+                Err(bind_err)
+            }
         }
     }
 }
 
+async fn verify_rpc_webvh_log(
+    peer_did: &str,
+    bundle: &WebvhLogBundle,
+) -> Result<VerifiedDidLog, (String, String)> {
+    if !peer_did.starts_with("did:webvh:") {
+        return Err((
+            "invalid_webvh_log".to_string(),
+            format!("peer_webvh_log is only valid for did:webvh peers, got '{peer_did}'"),
+        ));
+    }
+    if bundle.did_jsonl.len() > MAX_RPC_WEBVH_LOG_BYTES {
+        return Err((
+            "invalid_webvh_log".to_string(),
+            format!("peer_webvh_log did.jsonl exceeds {MAX_RPC_WEBVH_LOG_BYTES} bytes"),
+        ));
+    }
+    if bundle
+        .witness_json
+        .as_ref()
+        .is_some_and(|w| w.len() > MAX_RPC_WEBVH_LOG_BYTES)
+    {
+        return Err((
+            "invalid_webvh_log".to_string(),
+            format!("peer_webvh_log did-witness.json exceeds {MAX_RPC_WEBVH_LOG_BYTES} bytes"),
+        ));
+    }
+    if bundle
+        .did_jsonl
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+        > MAX_RPC_WEBVH_LOG_ENTRIES
+    {
+        return Err((
+            "invalid_webvh_log".to_string(),
+            format!("peer_webvh_log exceeds {MAX_RPC_WEBVH_LOG_ENTRIES} entries"),
+        ));
+    }
+
+    let did_owned = peer_did.to_string();
+    let jsonl = bundle.did_jsonl.clone();
+    let witness = bundle.witness_json.clone();
+    let now_ts = Utc::now().timestamp();
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_did_log(&did_owned, &jsonl, witness.as_deref(), now_ts)
+    })
+    .await
+    .map_err(|e| {
+        (
+            "invalid_webvh_log".to_string(),
+            format!("did:webvh verification aborted: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            "invalid_webvh_log".to_string(),
+            format!("did:webvh log verification failed: {e}"),
+        )
+    })?;
+
+    let current_id = verified
+        .latest_document()
+        .get("id")
+        .and_then(|v| v.as_str());
+    if current_id != Some(peer_did) {
+        return Err((
+            "invalid_webvh_log".to_string(),
+            format!(
+                "DID '{peer_did}' has moved to '{}'",
+                current_id.unwrap_or("")
+            ),
+        ));
+    }
+
+    Ok(verified)
+}
+
+fn bind_verified_webvh_keys(
+    peer_did: &str,
+    verified: &VerifiedDidLog,
+    supplied_x25519: x25519_dalek::PublicKey,
+    supplied_mlkem768: Option<[u8; ML_KEM_768_EK_LEN]>,
+    supplied_mldsa65: Option<&MlDsa65PublicKey>,
+) -> Result<BoundWebvhLog, (String, String)> {
+    let active_x25519 = verified.current_x25519_keys();
+    let active_mlkem768 = verified.current_mlkem768_keys();
+    let active_mldsa65 = verified.current_mldsa65_keys();
+
+    if !active_x25519.contains(&supplied_x25519.to_bytes()) {
+        return Err((
+            "webvh_key_mismatch".to_string(),
+            format!("supplied X25519 key is not active in verified did:webvh log for '{peer_did}'"),
+        ));
+    }
+    let effective_mlkem768 = match supplied_mlkem768 {
+        Some(k) => {
+            if !active_mlkem768.contains(&k) {
+                return Err((
+                    "webvh_key_mismatch".to_string(),
+                    format!("supplied ML-KEM-768 key is not active in verified did:webvh log for '{peer_did}'"),
+                ));
+            }
+            Some(k)
+        }
+        None => active_mlkem768.into_iter().next(),
+    };
+    let effective_mldsa65 = match supplied_mldsa65 {
+        Some(k) => {
+            if !active_mldsa65.contains(k) {
+                return Err((
+                    "webvh_key_mismatch".to_string(),
+                    format!("supplied ML-DSA-65 key is not active in verified did:webvh log for '{peer_did}'"),
+                ));
+            }
+            Some(k.clone())
+        }
+        None => active_mldsa65.into_iter().next(),
+    };
+
+    Ok(BoundWebvhLog {
+        x25519_pub: supplied_x25519,
+        mlkem768_pub: effective_mlkem768,
+        mldsa65_pub: effective_mldsa65,
+        version_ids: verified.version_ids(),
+    })
+}
+
+fn load_persisted_peers(
+    state_dir: &Path,
+    sm: &SessionManager,
+) -> Result<Vec<PersistedPeerBookEntry>, CustodyError> {
+    let path = state_dir.join("peers.cbor");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(CustodyError::Io(format!(
+                "failed to read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    let persisted: PersistedPeerState = ciborium::from_reader(&mut cursor).map_err(|e| {
+        CustodyError::Codec(format!("corrupt peers.cbor at {}: {e}", path.display()))
+    })?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(CustodyError::Codec(format!(
+            "corrupt peers.cbor at {}: {} trailing byte(s) after CBOR payload",
+            path.display(),
+            bytes.len().saturating_sub(cursor.position() as usize)
+        )));
+    }
+    if persisted.version != 1 {
+        return Err(CustodyError::Codec(format!(
+            "unsupported peers.cbor schema version {} at {} (expected 1)",
+            persisted.version,
+            path.display()
+        )));
+    }
+    // Validate peer uniqueness, key material, provenance, and pin invariants fail-closed.
+    let mut seen_dids = HashSet::with_capacity(persisted.peers.len());
+    for entry in &persisted.peers {
+        if !seen_dids.insert(entry.did.as_str()) {
+            return Err(CustodyError::Codec(format!(
+                "corrupt peers.cbor: duplicate peer DID '{}'",
+                entry.did
+            )));
+        }
+        let x_bytes = BASE64_STANDARD
+            .decode(entry.x25519_pub_b64.trim())
+            .map_err(|e| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor: invalid base64 x25519 for '{}': {e}",
+                    entry.did
+                ))
+            })?;
+        if x_bytes.len() != 32 {
+            return Err(CustodyError::Codec(format!(
+                "corrupt peers.cbor: invalid x25519 key length {} for '{}'",
+                x_bytes.len(),
+                entry.did
+            )));
+        }
+        if let Some(ref b64) = entry.mlkem768_pub_b64 {
+            let raw = BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor: invalid base64 mlkem768 for '{}': {e}",
+                    entry.did
+                ))
+            })?;
+            validate_encapsulation_key(&raw).map_err(|_| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor: invalid mlkem768 encapsulation key for '{}'",
+                    entry.did
+                ))
+            })?;
+        }
+        if let Some(ref b64) = entry.mldsa65_pub_b64 {
+            let raw = BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor: invalid base64 mldsa65 for '{}': {e}",
+                    entry.did
+                ))
+            })?;
+            MlDsa65PublicKey::from_bytes(&raw).map_err(|_| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor: invalid mldsa65 public key for '{}'",
+                    entry.did
+                ))
+            })?;
+        }
+        if let Some(ref addr) = entry.addr {
+            addr.parse::<SocketAddr>().map_err(|e| {
+                CustodyError::Codec(format!(
+                    "corrupt peers.cbor: invalid peer addr '{addr}' for '{}': {e}",
+                    entry.did
+                ))
+            })?;
+        }
+
+        match (entry.last_webvh_seq, entry.last_webvh_version_id.as_deref()) {
+            (None, None) => {
+                if entry.key_source == PeerKeySource::VerifiedWebvhLog {
+                    return Err(CustodyError::Codec(format!(
+                        "corrupt peers.cbor: verified_webvh_log entry missing did:webvh pin for '{}'",
+                        entry.did
+                    )));
+                }
+            }
+            (Some(seq), Some(vid)) => {
+                if entry.key_source == PeerKeySource::Manual {
+                    return Err(CustodyError::Codec(format!(
+                        "corrupt peers.cbor: manual peer entry carries did:webvh pin ({seq}, '{vid}') for '{}'",
+                        entry.did
+                    )));
+                }
+                if seq == 0 {
+                    return Err(CustodyError::Codec(format!(
+                        "corrupt peers.cbor: zero did:webvh sequence for '{}'",
+                        entry.did
+                    )));
+                }
+                let Some((num_str, hash)) = vid.split_once('-') else {
+                    return Err(CustodyError::Codec(format!(
+                        "corrupt peers.cbor: malformed did:webvh versionId '{vid}' for '{}'",
+                        entry.did
+                    )));
+                };
+                if hash.contains('-')
+                    || num_str.parse::<u64>().ok() != Some(seq)
+                    || validate_sha256_multihash_b58(hash).is_err()
+                {
+                    return Err(CustodyError::Codec(format!(
+                        "corrupt peers.cbor: invalid did:webvh pin ({seq}, '{vid}') for '{}'",
+                        entry.did
+                    )));
+                }
+            }
+            _ => {
+                return Err(CustodyError::Codec(format!(
+                    "corrupt peers.cbor: partial did:webvh pin for '{}'",
+                    entry.did
+                )));
+            }
+        }
+    }
+    persisted.import_into(sm);
+    tracing::info!(
+        pins = persisted.pins.len(),
+        peers = persisted.peers.len(),
+        v2_counter = persisted.v2_handshake_counter,
+        "restored persisted wire-v2 pins, peers, and handshake counter from peers.cbor"
+    );
+    Ok(persisted.peers)
+}
+
+/// Enforce monotonic `(last_webvh_seq, last_webvh_version_id)` pinning with full prefix
+/// continuity for a `did:webvh` peer.
+///
+/// - When `incoming_version_ids` is `None` (non-`did:webvh` or manually keyed connect without a
+///   fetched log), preserves any existing pin unchanged.
+/// - When `incoming_version_ids` is `Some(ids)`:
+///   - Validates sequential `1-<sha256-multihash>`, `2-<sha256-multihash>`, ... structure.
+///   - If no prior pin exists, populates `(Some(new_seq), Some(new_version_id))`.
+///   - If a prior pin `(pinned_seq, pinned_version_id)` exists:
+///     - Accepts unchanged tip (`new_seq == pinned_seq && new_version_id == pinned_version_id`).
+///     - Accepts and advances when `new_seq > pinned_seq` AND `ids[pinned_seq - 1] == pinned_version_id`.
+///     - Rejects fail-closed on rollback (`new_seq < pinned_seq`), same-sequence equivocation, or
+///       forked history (`ids[pinned_seq - 1] != pinned_version_id`).
+pub(super) fn resolve_next_webvh_pin(
+    peer_did: &str,
+    existing_pin: Option<(Option<u64>, Option<&str>)>,
+    incoming_version_ids: Option<&[String]>,
+) -> Result<(Option<u64>, Option<String>), String> {
+    let Some(ids) = incoming_version_ids else {
+        return Ok(existing_pin
+            .map(|(seq, vid)| (seq, vid.map(str::to_string)))
+            .unwrap_or((None, None)));
+    };
+
+    if !peer_did.starts_with("did:webvh:") {
+        return Err(format!(
+            "webvh version history is only valid for did:webvh peers, got '{peer_did}'"
+        ));
+    }
+    if ids.is_empty() || ids.len() > MAX_WEBVH_LOG_ENTRIES {
+        return Err(format!(
+            "invalid did:webvh version history length {} for '{peer_did}'",
+            ids.len()
+        ));
+    }
+    for (idx, vid) in ids.iter().enumerate() {
+        let expected_num = (idx as u64) + 1;
+        let Some((num_str, hash)) = vid.split_once('-') else {
+            return Err(format!(
+                "malformed did:webvh versionId '{vid}' at entry {expected_num} for '{peer_did}'"
+            ));
+        };
+        if hash.contains('-')
+            || num_str.parse::<u64>().ok() != Some(expected_num)
+            || validate_sha256_multihash_b58(hash).is_err()
+        {
+            return Err(format!(
+                "malformed did:webvh versionId '{vid}' at entry {expected_num} for '{peer_did}'"
+            ));
+        }
+    }
+
+    let new_seq = ids.len() as u64;
+    let new_version_id = ids.last().expect("ids checked non-empty above").clone();
+
+    match existing_pin {
+        None | Some((None, None)) => Ok((Some(new_seq), Some(new_version_id))),
+        Some((Some(pinned_seq), Some(pinned_version_id))) => {
+            if pinned_seq == 0 {
+                return Err(format!(
+                    "corrupted pinned did:webvh sequence 0 for '{peer_did}'"
+                ));
+            }
+            if new_seq < pinned_seq {
+                return Err(format!(
+                    "did:webvh rollback rejected for '{peer_did}': pinned at version {pinned_seq} ({pinned_version_id}), received version {new_seq} ({new_version_id})"
+                ));
+            }
+            let pinned_idx = usize::try_from(pinned_seq - 1)
+                .map_err(|_| format!("pinned did:webvh sequence overflow for '{peer_did}'"))?;
+            let observed_at_pinned = ids.get(pinned_idx).map(String::as_str);
+            if observed_at_pinned != Some(pinned_version_id) {
+                return Err(format!(
+                    "did:webvh forked history rejected for '{peer_did}': pinned version {pinned_seq} is '{pinned_version_id}', received log has '{}'",
+                    observed_at_pinned.unwrap_or("<missing>")
+                ));
+            }
+            Ok((Some(new_seq), Some(new_version_id)))
+        }
+        Some((Some(_), None)) | Some((None, Some(_))) => Err(format!(
+            "corrupted partial did:webvh pin persisted for '{peer_did}'"
+        )),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 struct ValidatedSenderWebvhUrl {
     fetch_url: String,
@@ -6392,6 +8001,7 @@ mod tests {
             peer_addr: peer_addr.map(|a| a.to_string()),
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         };
         daemon.handle_op_with_creds(creds, op).await
     }
@@ -6684,5 +8294,5577 @@ mod tests {
             remote.socket.try_recv(&mut [0u8; 2048]).is_err(),
             "no second handshake may be sent"
         );
+    }
+
+    #[tokio::test]
+    async fn webvh_version_pinning_persists_advances_and_rejects_rollback_and_forks() {
+        use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, verify_did_log,
+            PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let key_v1 = *IdentityKeypair::generate().public_key();
+        let key_v2 = *IdentityKeypair::generate().public_key();
+        let key_evil = *IdentityKeypair::generate().public_key();
+        let (_, mlkem_v1) = MlKem768DecapsulationKey::generate().unwrap();
+        let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+        let mldsa_v2 = MlDsa65KeyPair::generate().unwrap();
+
+        // Build real did:webvh logs with active X25519 + ML-KEM + ML-DSA keys.
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2_seed = SigningIdentity::generate();
+        let k2_b64 = k2_seed.signing_key_base64();
+        let k2_real = PreRotatedUpdateKey::from_signing_identity(
+            SigningIdentity::from_base64(&k2_b64).unwrap(),
+        );
+        let k2_evil = PreRotatedUpdateKey::from_signing_identity(
+            SigningIdentity::from_base64(&k2_b64).unwrap(),
+        );
+        let k3_real = PreRotatedUpdateKey::generate();
+        let k3_evil = PreRotatedUpdateKey::generate();
+        let k4_evil = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:pinned-peer",
+            mldsa_v1.public_key(),
+            key_v1.as_bytes(),
+            Some(&mlkem_v1),
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2_real, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+
+        let state2_real = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa_v2.public_key(),
+            key_v2.as_bytes(),
+            Some(&mlkem_v1),
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2_real = create_update_entry(
+            &e1.version_id,
+            &state2_real,
+            k2_real,
+            &k3_real,
+            "2026-12-08T10:05:00Z",
+        )
+        .unwrap();
+
+        let state2_evil = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa_v2.public_key(),
+            key_evil.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2_evil = create_update_entry(
+            &e1.version_id,
+            &state2_evil,
+            k2_evil,
+            &k3_evil,
+            "2026-12-08T10:06:00Z",
+        )
+        .unwrap();
+        let e3_evil = create_update_entry(
+            &e2_evil.version_id,
+            &state2_evil,
+            k3_evil,
+            &k4_evil,
+            "2026-12-08T10:07:00Z",
+        )
+        .unwrap();
+
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2_real = serialize_did_jsonl(&[e1.clone(), e2_real.clone()]).unwrap();
+        let jsonl_v2_evil = serialize_did_jsonl(&[e1.clone(), e2_evil.clone()]).unwrap();
+        let jsonl_v3_evil =
+            serialize_did_jsonl(&[e1.clone(), e2_evil.clone(), e3_evil.clone()]).unwrap();
+
+        let now = Utc::now().timestamp();
+        let log_v2_real = verify_did_log(&peer_did, &jsonl_v2_real, None, now).unwrap();
+        assert_eq!(log_v2_real.latest_version_num(), 2);
+        assert_eq!(log_v2_real.version_id_at(1), Some(e1.version_id.as_str()));
+        assert_eq!(
+            log_v2_real.version_id_at(2),
+            Some(e2_real.version_id.as_str())
+        );
+
+        let did_key_peer = SigningIdentity::generate().to_did_key();
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\", \"{did_key_peer}\"]\n"),
+        )
+        .unwrap();
+
+        // 1. Legacy peers.cbor lacking `last_webvh_seq` / `last_webvh_version_id` / `key_source`
+        //    deserializes cleanly.
+        #[derive(Serialize)]
+        struct LegacyPeerBookEntry {
+            did: String,
+            x25519_pub_b64: String,
+            wire_version: u16,
+        }
+        #[derive(Serialize)]
+        struct LegacyPersistedPeerState {
+            version: u8,
+            pins: Vec<PersistedPinEntry>,
+            v2_handshake_counter: u64,
+            peers: Vec<LegacyPeerBookEntry>,
+        }
+        let legacy = LegacyPersistedPeerState {
+            version: 1,
+            pins: Vec::new(),
+            v2_handshake_counter: 0,
+            peers: vec![LegacyPeerBookEntry {
+                did: peer_did.clone(),
+                x25519_pub_b64: BASE64_STANDARD.encode(key_v1.as_bytes()),
+                wire_version: WIRE_VERSION_2,
+            }],
+        };
+        let mut legacy_bytes = Vec::new();
+        ciborium::into_writer(&legacy, &mut legacy_bytes).unwrap();
+        fs::write(dir.path().join("peers.cbor"), &legacy_bytes).unwrap();
+
+        let start_daemon = |state_dir: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(state_dir.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).expect("legacy peer loaded");
+            assert_eq!(entry.x25519_pub, key_v1);
+            assert_eq!(entry.key_source, PeerKeySource::Manual);
+            assert_eq!(entry.last_webvh_seq, None);
+            assert_eq!(entry.last_webvh_version_id, None);
+        }
+
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        let bundle = |jsonl: &str| {
+            Some(WebvhLogBundle {
+                did_jsonl: jsonl.to_string(),
+                witness_json: None,
+            })
+        };
+        let do_connect = |d: &Arc<AgentDaemon>,
+                          did: &str,
+                          pk: &x25519_dalek::PublicKey,
+                          log: Option<WebvhLogBundle>| {
+            let d = Arc::clone(d);
+            let did = did.to_string();
+            let pk_b64 = BASE64_STANDARD.encode(pk.as_bytes());
+            async move {
+                d.handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: did,
+                        peer_x25519_pub_b64: pk_b64,
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: log,
+                    },
+                )
+                .await
+            }
+        };
+
+        // 1b. Pairing a mismatched X25519 key with a valid log MUST fail closed (`webvh_key_mismatch`).
+        let mismatch = do_connect(&daemon, &peer_did, &key_evil, bundle(&jsonl_v1)).await;
+        assert!(
+            matches!(&mismatch, AgentResponse::Error { code, .. } if code == "webvh_key_mismatch"),
+            "expected webvh_key_mismatch when RPC key does not match log, got {mismatch:?}"
+        );
+
+        // 2. First verified connect populates (seq=1, v1) and persists across daemon restart.
+        assert!(matches!(
+            do_connect(&daemon, &peer_did, &key_v1, bundle(&jsonl_v1)).await,
+            AgentResponse::Connected { .. }
+        ));
+        drop(daemon);
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.key_source, PeerKeySource::VerifiedWebvhLog);
+            assert_eq!(entry.last_webvh_seq, Some(1));
+            assert_eq!(
+                entry.last_webvh_version_id.as_deref(),
+                Some(e1.version_id.as_str())
+            );
+        }
+
+        // 3. Re-connect with identical seq=1 succeeds.
+        assert!(matches!(
+            do_connect(&daemon, &peer_did, &key_v1, bundle(&jsonl_v1)).await,
+            AgentResponse::Connected { .. }
+        ));
+
+        // 4. Forward rotation seq=1 -> seq=2_real (with matching v1 prefix) advances & persists pin.
+        assert!(matches!(
+            do_connect(&daemon, &peer_did, &key_v2, bundle(&jsonl_v2_real)).await,
+            AgentResponse::Connected { .. }
+        ));
+        drop(daemon);
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.x25519_pub, key_v2);
+            assert_eq!(entry.last_webvh_seq, Some(2));
+            assert_eq!(
+                entry.last_webvh_version_id.as_deref(),
+                Some(e2_real.version_id.as_str())
+            );
+        }
+
+        // 4b. P1-3: Manual Connect with a conflicting X25519 key against a pinned did:webvh peer
+        //     MUST be rejected (`webvh_key_change_requires_log`), while unchanged manual reconnect
+        //     and did:key Connect succeed independently!
+        let conflicting_manual = do_connect(&daemon, &peer_did, &key_evil, None).await;
+        assert!(
+            matches!(&conflicting_manual, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "expected webvh_key_change_requires_log on conflicting manual Connect, got {conflicting_manual:?}"
+        );
+        let unchanged_manual = do_connect(&daemon, &peer_did, &key_v2, None).await;
+        assert!(
+            matches!(unchanged_manual, AgentResponse::Connected { .. }),
+            "unchanged manual reconnect should succeed, got {unchanged_manual:?}"
+        );
+        let did_key_manual = do_connect(&daemon, &did_key_peer, &key_evil, None).await;
+        assert!(
+            matches!(did_key_manual, AgentResponse::Connected { .. }),
+            "did:key Connect must remain independent, got {did_key_manual:?}"
+        );
+
+        // 5. Rollback attempt (seq=2 pinned, attacker serves valid seq=1 prefix) fails closed
+        //    and preserves both the seq=2 pin and key_v2!
+        let rollback_resp = do_connect(&daemon, &peer_did, &key_v1, bundle(&jsonl_v1)).await;
+        assert!(
+            matches!(&rollback_resp, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "expected webvh_pin_violation on rollback, got {rollback_resp:?}"
+        );
+        // Also verify EnsurePeer rejects rollback.
+        let ensure_rollback = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::EnsurePeer {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(key_v1.as_bytes()),
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: bundle(&jsonl_v1),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&ensure_rollback, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "expected EnsurePeer webvh_pin_violation on rollback, got {ensure_rollback:?}"
+        );
+
+        // 6a. Same-sequence fork ([v1, v2_evil] replacing [v1, v2_real]) fails closed!
+        let fork_same_seq = do_connect(&daemon, &peer_did, &key_evil, bundle(&jsonl_v2_evil)).await;
+        assert!(
+            matches!(&fork_same_seq, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "expected webvh_pin_violation on same-seq fork, got {fork_same_seq:?}"
+        );
+
+        // 6b. Longer forked history ([v1, v2_evil, v3_evil] replacing [v1, v2_real]) fails closed!
+        let fork_longer = do_connect(&daemon, &peer_did, &key_evil, bundle(&jsonl_v3_evil)).await;
+        assert!(
+            matches!(&fork_longer, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "expected webvh_pin_violation on longer fork, got {fork_longer:?}"
+        );
+
+        // Existing pin and keys must remain completely uncorrupted in memory and on disk.
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.x25519_pub, key_v2);
+            assert_eq!(entry.last_webvh_seq, Some(2));
+            assert_eq!(
+                entry.last_webvh_version_id.as_deref(),
+                Some(e2_real.version_id.as_str())
+            );
+        }
+        let persisted_bytes = fs::read(dir.path().join("peers.cbor")).unwrap();
+        let persisted: PersistedPeerState =
+            ciborium::from_reader(persisted_bytes.as_slice()).unwrap();
+        let persisted_peer = persisted
+            .peers
+            .iter()
+            .find(|p| p.did == peer_did)
+            .expect("peer persisted in peers.cbor");
+        assert_eq!(
+            persisted_peer.x25519_pub_b64,
+            BASE64_STANDARD.encode(key_v2.as_bytes())
+        );
+        assert_eq!(persisted_peer.last_webvh_seq, Some(2));
+        assert_eq!(
+            persisted_peer.last_webvh_version_id.as_deref(),
+            Some(e2_real.version_id.as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn webvh_pin_persistence_fails_closed_on_readonly_dir_and_corrupt_cbor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let key_v1 = *IdentityKeypair::generate().public_key();
+        let key_v2 = *IdentityKeypair::generate().public_key();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:ro-peer",
+            mldsa.public_key(),
+            key_v1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            key_v2.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+
+        let start_daemon = |state_dir: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(state_dir.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // Establish v1 cleanly while writable.
+        let r1 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(key_v1.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(r1, AgentResponse::Connected { .. }));
+
+        // Make state_dir read-only (0o500): v2 Connect MUST fail closed with `persistence_failed`
+        // and leave BOTH RAM and disk cleanly at v1!
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let r2 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(key_v2.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(&r2, AgentResponse::Error { code, .. } if code == "persistence_failed"),
+            "read-only state dir must fail closed with persistence_failed, got {r2:?}"
+        );
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.x25519_pub, key_v1);
+            assert_eq!(entry.last_webvh_seq, Some(1));
+        }
+        assert_eq!(
+            daemon.webvh_tips.get(&peer_did),
+            Some((1, e1.version_id.clone()))
+        );
+        drop(daemon);
+
+        // Corrupt peers.cbor MUST fail daemon startup instead of silently resetting to empty!
+        let saved_peers = fs::read(dir.path().join("peers.cbor")).unwrap();
+        fs::write(dir.path().join("peers.cbor"), b"not-valid-cbor!!!").unwrap();
+        assert!(
+            start_daemon(dir.path()).await.is_err(),
+            "corrupt peers.cbor must fail daemon startup instead of resetting trust"
+        );
+        fs::write(dir.path().join("peers.cbor"), &saved_peers).unwrap();
+
+        // Corrupt webvh_tips.cbor MUST fail daemon startup instead of silently resetting to empty!
+        let saved_tips = fs::read(dir.path().join("webvh_tips.cbor")).unwrap();
+        fs::write(dir.path().join("webvh_tips.cbor"), b"not-valid-cbor!!!").unwrap();
+        assert!(
+            start_daemon(dir.path()).await.is_err(),
+            "corrupt webvh_tips.cbor must fail daemon startup instead of resetting tips"
+        );
+        fs::write(dir.path().join("webvh_tips.cbor"), &saved_tips).unwrap();
+
+        // Restoring intact files succeeds and preserves v1.
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        assert_eq!(
+            daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .last_webvh_seq,
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn webvh_verified_update_clears_withdrawn_mlkem_and_evicts_rotated_mldsa_cache() {
+        use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, verify_did_log,
+            PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x25519_shared = *IdentityKeypair::generate().public_key();
+        let (_, mlkem_v1) = MlKem768DecapsulationKey::generate().unwrap();
+        let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+        let mldsa_v2 = MlDsa65KeyPair::generate().unwrap();
+        let mldsa_v3 = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+        let k4 = PreRotatedUpdateKey::generate();
+
+        // v1 has X25519 + ML-KEM + ML-DSA_v1.
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:withdraw-peer",
+            mldsa_v1.public_key(),
+            x25519_shared.as_bytes(),
+            Some(&mlkem_v1),
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+
+        // v2 keeps X25519, WITHDRAWS ML-KEM (None), and rotates ML-DSA -> mldsa_v2!
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa_v2.public_key(),
+            x25519_shared.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+
+        // v3 rotates ML-DSA -> mldsa_v3 (tested via `apply_verified_did_log` delegation path).
+        let state3 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa_v3.public_key(),
+            x25519_shared.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e3 =
+            create_update_entry(&e2.version_id, &state3, k3, &k4, "2026-12-08T10:10:00Z").unwrap();
+
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+        let jsonl_v3 = serialize_did_jsonl(&[e1.clone(), e2.clone(), e3.clone()]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // Connect v1 -> ML-KEM and ML-DSA_v1 are stored.
+        let r1 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x25519_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                    peer_mldsa65_pub_b64: Some(
+                        BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                    ),
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(r1, AgentResponse::Connected { .. }));
+        assert_eq!(
+            daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .mlkem768_pub,
+            Some(mlkem_v1)
+        );
+
+        // Seed sender_key_cache with stale v1 ML-DSA key.
+        daemon.insert_sender_key_cache(
+            &peer_did,
+            SenderKeyCacheEntry::Verified {
+                keys: vec![mldsa_v1.public_key().clone()],
+                version_ids: vec![e1.version_id.clone()],
+            },
+        );
+
+        // Connect v2 (ML-KEM withdrawn, X25519 unchanged) -> MUST clear mlkem768_pub to None,
+        // update mldsa65_pub to mldsa_v2, AND evict stale sender_key_cache!
+        let r2 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::EnsurePeer {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x25519_shared.as_bytes()),
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: Some(
+                        BASE64_STANDARD.encode(mldsa_v2.public_key().as_bytes()),
+                    ),
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(r2, AgentResponse::Connected { .. }));
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(
+                entry.mlkem768_pub, None,
+                "withdrawn ML-KEM key MUST be cleared to None on signed v2 update"
+            );
+            assert_eq!(entry.mldsa65_pub.as_ref(), Some(mldsa_v2.public_key()));
+            assert_eq!(entry.last_webvh_seq, Some(2));
+        }
+        assert!(
+            !daemon.sender_key_cache.lock().contains_key(&peer_did),
+            "stale sender_key_cache entry MUST be evicted on verified log update"
+        );
+
+        // Now verify `apply_verified_did_log` (delegation/sealed resolution path) with v3:
+        // must atomically update `entry.mldsa65_pub` -> mldsa_v3 AND evict sender_key_cache!
+        daemon.insert_sender_key_cache(
+            &peer_did,
+            SenderKeyCacheEntry::Verified {
+                keys: vec![mldsa_v2.public_key().clone()],
+                version_ids: vec![e1.version_id.clone(), e2.version_id.clone()],
+            },
+        );
+        let verified_v3 =
+            verify_did_log(&peer_did, &jsonl_v3, None, Utc::now().timestamp()).unwrap();
+        daemon
+            .apply_verified_did_log(&peer_did, &verified_v3, true)
+            .unwrap();
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.mldsa65_pub.as_ref(), Some(mldsa_v3.public_key()));
+            assert_eq!(entry.last_webvh_seq, Some(3));
+        }
+        assert!(!daemon.sender_key_cache.lock().contains_key(&peer_did));
+    }
+
+    #[tokio::test]
+    async fn webvh_unpinned_sealed_sender_tip_persists_across_cache_clear_and_restart() {
+        use std::sync::Arc as StdArc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender_x = *IdentityKeypair::generate().public_key();
+        let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+        let mldsa_v2 = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{port}:agents:unpinned-sender"),
+            mldsa_v1.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (sender_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &sender_did,
+            mldsa_v2.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+
+        let served_jsonl = StdArc::new(Mutex::new(jsonl_v2.clone()));
+        let served_clone = StdArc::clone(&served_jsonl);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = served_clone.lock().clone().into_bytes();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{sender_did}\"]\nallow_inline_did_logs = true\n"),
+        )
+        .unwrap();
+
+        let start_daemon = |state_dir: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(state_dir.to_path_buf());
+            cfg.accept_weak_custody = true;
+            cfg.allow_insecure_local_relay = true;
+            AgentDaemon::start(cfg)
+        };
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        assert!(
+            !daemon.peers_by_did.lock().contains_key(&sender_did),
+            "sender must NOT be registered in peers_by_did"
+        );
+
+        // 1. Resolve unpinned sender at v2 -> authenticate & persist tip into webvh_tips.cbor.
+        let mut fetches = 0usize;
+        let res = daemon
+            .resolve_sender_mldsa65_keys(&sender_did, &mut fetches)
+            .await;
+        let pending_ids = match res {
+            SenderKeyResolution::Keys {
+                keys,
+                pending_tip_version_ids: Some(ids),
+            } => {
+                assert_eq!(keys, vec![mldsa_v2.public_key().clone()]);
+                ids
+            }
+            _ => panic!("expected verified v2 keys with pending tip for unpinned sender"),
+        };
+        daemon
+            .webvh_tips
+            .check_and_persist(
+                daemon.state_dir(),
+                &sender_did,
+                &pending_ids,
+                TipUpdateOptions::default(),
+                &HashSet::new(),
+            )
+            .expect("persist authenticated unpinned sender v2 tip");
+
+        // 2. Switch directory to rollback (v1), clear cache, and restart daemon ->
+        //    unpinned sender v1 rollback MUST be rejected fail-closed!
+        *served_jsonl.lock() = jsonl_v1.clone();
+        daemon.sender_key_cache.lock().clear();
+        drop(daemon);
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        assert_eq!(
+            daemon.webvh_tips.get(&sender_did),
+            Some((2, e2.version_id.clone()))
+        );
+        let mut fetches = 0usize;
+        let rollback_res = daemon
+            .resolve_sender_mldsa65_keys(&sender_did, &mut fetches)
+            .await;
+        assert!(
+            matches!(rollback_res, SenderKeyResolution::UntrustedOrInvalid(_)),
+            "unpinned sealed sender v1 rollback after restart must be rejected fail-closed"
+        );
+
+        // 3. P2-7: Inline log fallback MUST NOT hide live pin/integrity error or accept an older
+        //    inline v1 snapshot when v2 is pinned!
+        let inline_res = daemon
+            .resolve_did_logs_for_dids(
+                std::slice::from_ref(&sender_did),
+                std::slice::from_ref(&jsonl_v1),
+                Utc::now().timestamp(),
+            )
+            .await;
+        assert!(
+            inline_res.is_err(),
+            "inline v1 fallback must fail closed when live check hits rollback/integrity error"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_udp_send_fragments_at_udp_budget_and_reassembles() {
+        let (_dir, daemon) = test_daemon().await;
+        let remote = RemotePeer::new().await;
+        let peer_id = register(&daemon, ALICE, &remote.public).await;
+        // Bind the peer's direct UDP address and complete a Wire v2 handshake.
+        {
+            let mut book = daemon.peers_by_did.lock();
+            book.get_mut(ALICE).unwrap().addr = Some(remote.addr());
+        }
+        remote.handshake(&daemon).await;
+        remote.send(&daemon, b"confirm").await;
+        assert_eq!(drain(&daemon).len(), 1);
+
+        let payload: Vec<u8> = (0..3_000usize).map(|i| (i % 251) as u8).collect();
+
+        // Relay budget still fits 3,000 B in a single packet.
+        let relay_pkts = daemon
+            .session_manager
+            .prepare_outbound_fragmented(peer_id, &payload, RELAY_FRAGMENT_BUDGET)
+            .unwrap();
+        assert_eq!(
+            relay_pkts.len(),
+            1,
+            "3,000 B payload must still fit in 1 packet under RELAY_FRAGMENT_BUDGET"
+        );
+
+        // Direct UDP send via AgentOp::Send must fragment at UDP_FRAGMENT_BUDGET (1,400 B).
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        let resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Send {
+                    peer_did: ALICE.to_string(),
+                    payload: payload.clone(),
+                    sealed: Some(false),
+                },
+            )
+            .await;
+
+        let packets_sent = match resp {
+            AgentResponse::Sent {
+                bytes_sent,
+                packets_sent,
+                sealed,
+                ..
+            } => {
+                assert_eq!(bytes_sent, payload.len());
+                assert!(!sealed);
+                packets_sent
+            }
+            other => panic!("expected Sent, got {other:?}"),
+        };
+        assert!(
+            packets_sent >= 3,
+            "3,000 B direct UDP payload must split into >= 3 fragments under 1,400 B budget, got {packets_sent}"
+        );
+
+        let mut reassembled = None;
+        for idx in 0..packets_sent {
+            let mut buf = [0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(2), remote.socket.recv(&mut buf))
+                .await
+                .expect("UDP fragment should arrive")
+                .unwrap();
+            assert!(
+                n <= UDP_FRAGMENT_BUDGET,
+                "UDP fragment {idx} size {n} exceeded UDP_FRAGMENT_BUDGET ({UDP_FRAGMENT_BUDGET})"
+            );
+            if let Ok(InboundOutcome::Complete(_, plaintext, _)) =
+                remote.sm.process_inbound_assembled(&buf[..n])
+            {
+                reassembled = Some(plaintext);
+            }
+        }
+        assert_eq!(
+            reassembled.as_deref(),
+            Some(payload.as_slice()),
+            "direct UDP fragments must reassemble identically to the 3,000 B payload"
+        );
+    }
+
+    /// Spawn a minimal HTTP v2 mock relay storing sealed envelopes and recording ACKed IDs.
+    async fn spawn_sealed_mock_relay() -> (
+        String,
+        Arc<Mutex<Vec<(String, String, String)>>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::{json, Value};
+
+        #[derive(Clone)]
+        struct RelayMockState {
+            inbox: Arc<Mutex<Vec<(String, String, String)>>>,
+            acked: Arc<Mutex<Vec<String>>>,
+        }
+
+        let inbox: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let acked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let state = RelayMockState {
+            inbox: Arc::clone(&inbox),
+            acked: Arc::clone(&acked),
+        };
+
+        let app = Router::new()
+            .route("/health", get(|| async { Json(json!({ "status": "ok" })) }))
+            .route(
+                "/v2/messages",
+                get(|State(st): State<RelayMockState>| async move {
+                    let msgs: Vec<Value> = st
+                        .inbox
+                        .lock()
+                        .iter()
+                        .map(|(id, from, payload)| {
+                            json!({
+                                "id": id,
+                                "from": from,
+                                "payload": payload,
+                                "type": SEALED_PQ_V1_RELAY_TYPE,
+                            })
+                        })
+                        .collect();
+                    Json(json!({ "messages": msgs, "has_more": false }))
+                }),
+            )
+            .route(
+                "/v2/send",
+                post(|| async { Json(json!({ "ok": true, "id": 1 })) }),
+            )
+            .route(
+                "/v2/messages/ack-batch",
+                post(
+                    |State(st): State<RelayMockState>, Json(body): Json<Value>| async move {
+                        let ids: Vec<String> = body
+                            .get("ids")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut inbox = st.inbox.lock();
+                        inbox.retain(|(id, _, _)| !ids.contains(id));
+                        st.acked.lock().extend(ids.clone());
+                        Json(json!({ "ok": true, "acked": ids.len() }))
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), inbox, acked)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sealed_retry_after_tip_write_failure_persists_sender_tip_on_real_recv() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "recipient".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sender_x = *IdentityKeypair::generate().public_key();
+        let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+        let mldsa_v2 = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{port}:agents:retry-sender"),
+            mldsa_v1.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (sender_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &sender_did,
+            mldsa_v2.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+
+        let served = Arc::new(Mutex::new(jsonl_v2.clone()));
+        let served_clone = Arc::clone(&served);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = served_clone.lock().clone().into_bytes();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let (relay_url, relay_inbox, relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{sender_did}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        cfg.relay_url = Some(relay_url.clone());
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // Build a real sealed-pq-v1 envelope from the unpinned sender to this daemon.
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let env = seal_envelope(
+            &sender_did,
+            &mldsa_v2,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"first-contact-retry-payload",
+            Utc::now().timestamp().max(0) as u64,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        let payload_b64 = BASE64_STANDARD.encode(env.to_cbor().unwrap());
+        relay_inbox
+            .lock()
+            .push(("msg-retry-1".to_string(), sender_did.clone(), payload_b64));
+
+        // 1. Force first-contact tip write failure (read-only state_dir):
+        //    real Recv MUST deliver 0 messages and leave envelope UNACKED on relay!
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let r1 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        match r1 {
+            AgentResponse::Received { messages } => assert!(
+                messages.is_empty(),
+                "Recv must deliver 0 messages when first-contact tip write fails"
+            ),
+            other => panic!("expected Received, got {other:?}"),
+        }
+        assert!(
+            relay_acked.lock().is_empty(),
+            "envelope must stay unacked on relay after tip write failure"
+        );
+        assert!(
+            daemon.sender_key_cache.lock().contains_key(&sender_did),
+            "cache should hold verified keys + version_ids so retry exercises the cache-hit path"
+        );
+
+        // 2. Restore storage and retry real Recv (hitting sender_key_cache!):
+        //    MUST deliver the 1 message, ACK it on relay, AND durably persist v2 in webvh_tips.cbor!
+        let r2 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        match r2 {
+            AgentResponse::Received { messages } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].from_did, sender_did);
+                assert_eq!(messages[0].payload, b"first-contact-retry-payload");
+            }
+            other => panic!("expected Received(1), got {other:?}"),
+        }
+        assert_eq!(*relay_acked.lock(), vec!["msg-retry-1".to_string()]);
+
+        // Reload webvh_tips.cbor from disk independently to verify durable persistence!
+        let reloaded = WebvhTipStore::load(dir.path()).unwrap();
+        assert_eq!(
+            reloaded.get(&sender_did),
+            Some((2, e2.version_id.clone())),
+            "cache-hit sealed retry MUST durably persist sender tip to webvh_tips.cbor"
+        );
+
+        // Restart daemon with directory serving rollback v1 -> MUST reject!
+        *served.lock() = jsonl_v1;
+        drop(daemon);
+        let mut cfg2 = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg2.accept_weak_custody = true;
+        cfg2.allow_insecure_local_relay = true;
+        let daemon2 = AgentDaemon::start(cfg2).await.unwrap();
+        let mut fetches = 0usize;
+        assert!(matches!(
+            daemon2
+                .resolve_sender_mldsa65_keys(&sender_did, &mut fetches)
+                .await,
+            SenderKeyResolution::UntrustedOrInvalid(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn split_crash_and_0300_dir_quarantine_stale_keys_and_prevent_post_rename_drift() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x_shared = *IdentityKeypair::generate().public_key();
+        let (_, mlkem_v1) = MlKem768DecapsulationKey::generate().unwrap();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:split-peer",
+            mldsa.public_key(),
+            x_shared.as_bytes(),
+            Some(&mlkem_v1),
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        // v2 withdraws ML-KEM while keeping X25519.
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            x_shared.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+
+        let start_daemon = |state_dir: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(state_dir.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // Establish v1 (with mlkem_v1).
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v1.clone(),
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let v1_peers_cbor = fs::read(dir.path().join("peers.cbor")).unwrap();
+
+        // Part A: Write/search-only (0o300) state_dir MUST fail BEFORE rename() so disk stays at v1!
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let res_0300 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2.clone(),
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(&res_0300, AgentResponse::Error { code, .. } if code == "persistence_failed"),
+            "0300 dir must fail closed with persistence_failed, got {res_0300:?}"
+        );
+        // Disk MUST still hold v1 (rename never happened before dir open failed!).
+        let disk_tips = WebvhTipStore::load(dir.path()).unwrap();
+        assert_eq!(
+            disk_tips.get(&peer_did),
+            Some((1, e1.version_id.clone())),
+            "0300 dir must fail BEFORE renaming webvh_tips.cbor to v2"
+        );
+
+        // Part B: Simulate crash between renames (v2 in webvh_tips.cbor, v1 in peers.cbor):
+        daemon
+            .webvh_tips
+            .check_and_persist(
+                dir.path(),
+                &peer_did,
+                &[e1.version_id.clone(), e2.version_id.clone()],
+                TipUpdateOptions {
+                    peer_verified: true,
+                    ..Default::default()
+                },
+                &HashSet::new(),
+            )
+            .unwrap();
+        fs::write(dir.path().join("peers.cbor"), &v1_peers_cbor).unwrap();
+        drop(daemon);
+
+        // Restart daemon -> split peer MUST be quarantined (NOT loaded with stale v1 mlkem_v1)!
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        assert!(
+            !daemon.peers_by_did.lock().contains_key(&peer_did),
+            "split-crash peer with stale v1 peers.cbor and v2 tip must be quarantined on startup"
+        );
+        // Manual reconnect with stale v1 ML-KEM MUST be rejected!
+        let manual_stale = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_stale, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "quarantined split peer must reject manual Connect, got {manual_stale:?}"
+        );
+        // Verified v1 log MUST be rejected!
+        let v1_retry = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&v1_retry, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "quarantined split peer must reject v1 rollback, got {v1_retry:?}"
+        );
+        // Verified v2 log cleanly restores the peer with mlkem768_pub == None!
+        let v2_restore = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(v2_restore, AgentResponse::Connected { .. }));
+        assert_eq!(
+            daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .mlkem768_pub,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn deactivation_and_final_x25519_withdrawal_remove_peer_and_block_manual_reconnect() {
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, verify_did_log,
+            PreRotatedUpdateKey, WebvhLogEntry, WebvhParameters,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        // Peer A: deactivated at v2.
+        let xa = *IdentityKeypair::generate().public_key();
+        let mldsa_a = MlDsa65KeyPair::generate().unwrap();
+        let ka1 = PreRotatedUpdateKey::generate();
+        let ka2 = PreRotatedUpdateKey::generate();
+        let state_a1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:deact-peer",
+            mldsa_a.public_key(),
+            xa.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (did_a, ea1, _) =
+            create_initial_entry(&state_a1, ka1, &ka2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        let deact_params = WebvhParameters {
+            method: None,
+            scid: None,
+            update_keys: Some(vec![ka2.multikey()]),
+            next_key_hashes: Some(vec![]),
+            witness: None,
+            watchers: None,
+            portable: None,
+            deactivated: Some(true),
+            ttl: None,
+        };
+        let deact_hash_doc = serde_json::json!({
+            "versionId": ea1.version_id,
+            "versionTime": "2026-12-08T10:05:00Z",
+            "parameters": deact_params,
+            "state": ea1.state,
+        });
+        let deact_hash = layr0_sdk::webvh::compute_jcs_entry_hash(&deact_hash_doc).unwrap();
+        let deact_vid = format!("2-{deact_hash}");
+        let deact_sign_doc = serde_json::json!({
+            "versionId": deact_vid,
+            "versionTime": "2026-12-08T10:05:00Z",
+            "parameters": deact_params,
+            "state": ea1.state,
+        });
+        let deact_proof = serde_json::to_value(
+            ka2.consume_to_sign(&deact_sign_doc, "2026-12-08T10:05:00Z")
+                .unwrap(),
+        )
+        .unwrap();
+        let ea2 = WebvhLogEntry {
+            version_id: deact_vid,
+            version_time: "2026-12-08T10:05:00Z".to_string(),
+            parameters: deact_params,
+            state: ea1.state.clone(),
+            proof: vec![deact_proof],
+        };
+        let jsonl_a1 = serialize_did_jsonl(std::slice::from_ref(&ea1)).unwrap();
+        let jsonl_a2 = serialize_did_jsonl(&[ea1.clone(), ea2.clone()]).unwrap();
+
+        // Peer B: withdraws all X25519 keys at v2, then restores a new X25519 key at v3.
+        let xb1 = *IdentityKeypair::generate().public_key();
+        let xb3 = *IdentityKeypair::generate().public_key();
+        let mldsa_b = MlDsa65KeyPair::generate().unwrap();
+        let kb1 = PreRotatedUpdateKey::generate();
+        let kb2 = PreRotatedUpdateKey::generate();
+        let kb3 = PreRotatedUpdateKey::generate();
+        let kb4 = PreRotatedUpdateKey::generate();
+        let state_b1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:nox25519-peer",
+            mldsa_b.public_key(),
+            xb1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (did_b, eb1, _) =
+            create_initial_entry(&state_b1, kb1, &kb2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        // v2 removes keyAgreement (zero active X25519 keys!).
+        let mut state_b2 = eb1.state.clone();
+        state_b2["keyAgreement"] = serde_json::json!([]);
+        let eb2 = create_update_entry(
+            &eb1.version_id,
+            &state_b2,
+            kb2,
+            &kb3,
+            "2026-12-08T10:05:00Z",
+        )
+        .unwrap();
+        let state_b3 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &did_b,
+            mldsa_b.public_key(),
+            xb3.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let eb3 = create_update_entry(
+            &eb2.version_id,
+            &state_b3,
+            kb3,
+            &kb4,
+            "2026-12-08T10:10:00Z",
+        )
+        .unwrap();
+        let jsonl_b1 = serialize_did_jsonl(std::slice::from_ref(&eb1)).unwrap();
+        let jsonl_b2 = serialize_did_jsonl(&[eb1.clone(), eb2.clone()]).unwrap();
+        let jsonl_b3 = serialize_did_jsonl(&[eb1.clone(), eb2.clone(), eb3.clone()]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{did_a}\", \"{did_b}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // Register both Peer A and Peer B at v1.
+        for (did, xpk, jsonl) in [(&did_a, &xa, &jsonl_a1), (&did_b, &xb1, &jsonl_b1)] {
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(xpk.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl.clone(),
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await,
+                AgentResponse::Connected { .. }
+            ));
+        }
+
+        // Observe Peer A deactivation via `apply_verified_did_log`:
+        let ver_a2 = verify_did_log(&did_a, &jsonl_a2, None, Utc::now().timestamp()).unwrap();
+        assert!(ver_a2.is_deactivated());
+        daemon
+            .apply_verified_did_log(&did_a, &ver_a2, true)
+            .unwrap();
+        assert!(
+            !daemon.peers_by_did.lock().contains_key(&did_a),
+            "deactivated peer must be removed from peers_by_did"
+        );
+        assert!(
+            daemon.webvh_tips.get_record(&did_a).unwrap().deactivated,
+            "webvh_tips must persist deactivated=true"
+        );
+        let manual_a = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: did_a.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(xa.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_a, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "deactivated peer must reject manual reconnect, got {manual_a:?}"
+        );
+
+        // Observe Peer B final X25519 withdrawal via `apply_verified_did_log`:
+        let ver_b2 = verify_did_log(&did_b, &jsonl_b2, None, Utc::now().timestamp()).unwrap();
+        assert!(ver_b2.current_x25519_keys().is_empty());
+        daemon
+            .apply_verified_did_log(&did_b, &ver_b2, true)
+            .unwrap();
+        assert!(
+            !daemon.peers_by_did.lock().contains_key(&did_b),
+            "peer with zero active X25519 keys must be removed from peers_by_did"
+        );
+        let manual_b = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: did_b.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(xb1.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_b, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "X25519-withdrawn peer must reject manual reconnect, got {manual_b:?}"
+        );
+
+        // Signed v3 adding a new active X25519 key cleanly restores Peer B!
+        let restore_b3 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: did_b.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(xb3.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_b3,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(restore_b3, AgentResponse::Connected { .. }));
+        assert_eq!(
+            daemon.peers_by_did.lock().get(&did_b).unwrap().x25519_pub,
+            xb3
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_witness_500_leaves_sealed_mail_unacked_then_delivers_once_on_200() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sign_eddsa_jcs_2022, PreRotatedUpdateKey,
+            WitnessDescriptor, WitnessFileEntry, WitnessParameter,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "recipient".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let w1 = SigningIdentity::generate();
+        let wp = WitnessParameter {
+            threshold: 1,
+            witnesses: vec![WitnessDescriptor {
+                id: w1.to_did_key(),
+                weight: 1,
+            }],
+        };
+        let sender_x = *IdentityKeypair::generate().public_key();
+        let sender_mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{port}:agents:wit-sender"),
+            sender_mldsa.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (sender_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, Some(wp))
+                .unwrap();
+        let jsonl = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let wit_doc = serde_json::json!({ "versionId": e1.version_id });
+        let wit_proof = serde_json::to_value(
+            sign_eddsa_jcs_2022(&w1, &wit_doc, "2026-12-08T10:00:01Z").unwrap(),
+        )
+        .unwrap();
+        let witness_json = serde_json::to_string(&vec![WitnessFileEntry {
+            version_id: e1.version_id.clone(),
+            proof: vec![wit_proof],
+        }])
+        .unwrap();
+
+        let witness_down = Arc::new(AtomicBool::new(true));
+        let wd_clone = Arc::clone(&witness_down);
+        let lb = jsonl.into_bytes();
+        let wb = witness_json.into_bytes();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let lb = lb.clone();
+                let wb = wb.clone();
+                let wd = Arc::clone(&wd_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (status, body) = match path {
+                        "/agents/wit-sender/did.jsonl" => ("200 OK", lb),
+                        "/agents/wit-sender/did-witness.json" => {
+                            if wd.load(Ordering::SeqCst) {
+                                ("500 Internal Server Error", b"witness outage".to_vec())
+                            } else {
+                                ("200 OK", wb)
+                            }
+                        }
+                        _ => ("404 Not Found", b"nope".to_vec()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let (relay_url, relay_inbox, relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{sender_did}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        cfg.relay_url = Some(relay_url);
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let env = seal_envelope(
+            &sender_did,
+            &sender_mldsa,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"witness-outage-surviving-mail",
+            Utc::now().timestamp().max(0) as u64,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        relay_inbox.lock().push((
+            "msg-wit-500".to_string(),
+            sender_did.clone(),
+            BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+        ));
+
+        // 1. Witness returns HTTP 500 -> 0 delivered AND 0 ACKed (mail NOT discarded!).
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => assert!(messages.is_empty()),
+            other => panic!("expected Received(0), got {other:?}"),
+        }
+        assert!(
+            relay_acked.lock().is_empty(),
+            "transient witness HTTP 500 MUST leave sealed mail unacked on relay"
+        );
+        assert_eq!(relay_inbox.lock().len(), 1);
+
+        // 2. Witness recovers to HTTP 200 -> next poll delivers the mail EXACTLY ONCE & ACKs it!
+        witness_down.store(false, Ordering::SeqCst);
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].from_did, sender_did);
+                assert_eq!(messages[0].payload, b"witness-outage-surviving-mail");
+            }
+            other => panic!("expected Received(1), got {other:?}"),
+        }
+        assert_eq!(*relay_acked.lock(), vec!["msg-wit-500".to_string()]);
+
+        // 3. Subsequent poll delivers 0 messages (exact-once).
+        match daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await
+        {
+            AgentResponse::Received { messages } => assert!(messages.is_empty()),
+            other => panic!("expected Received(0), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_cbor_schema_and_explicit_manual_provenance() {
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, verify_did_log, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // 1. webvh_tips.cbor with unsupported version 123 and missing `tips` field MUST fail!
+        #[derive(Serialize)]
+        struct BadTipFile {
+            version: u8,
+        }
+        let mut buf = Vec::new();
+        ciborium::into_writer(&BadTipFile { version: 123 }, &mut buf).unwrap();
+        fs::write(dir.path().join("webvh_tips.cbor"), &buf).unwrap();
+        assert!(
+            WebvhTipStore::load(dir.path()).is_err(),
+            "webvh_tips.cbor with version 123 and missing tips MUST fail closed"
+        );
+        fs::remove_file(dir.path().join("webvh_tips.cbor")).unwrap();
+
+        // 2. peers.cbor strict schema checks: bad version, duplicate DID, bad key, Manual+seq.
+        let sm = SessionManager::new(IdentityKeypair::generate());
+        let good_x = BASE64_STANDARD.encode(IdentityKeypair::generate().public_key().as_bytes());
+        let bad_cases = [
+            PersistedPeerState {
+                version: 123,
+                pins: vec![],
+                v2_handshake_counter: 0,
+                peers: vec![],
+            },
+            PersistedPeerState {
+                version: 1,
+                pins: vec![],
+                v2_handshake_counter: 0,
+                peers: vec![
+                    PersistedPeerBookEntry {
+                        did: ALICE.to_string(),
+                        x25519_pub_b64: good_x.clone(),
+                        mlkem768_pub_b64: None,
+                        mldsa65_pub_b64: None,
+                        wire_version: WIRE_VERSION_2,
+                        addr: None,
+                        key_source: PeerKeySource::Manual,
+                        last_webvh_seq: None,
+                        last_webvh_version_id: None,
+                    },
+                    PersistedPeerBookEntry {
+                        did: ALICE.to_string(),
+                        x25519_pub_b64: good_x.clone(),
+                        mlkem768_pub_b64: None,
+                        mldsa65_pub_b64: None,
+                        wire_version: WIRE_VERSION_2,
+                        addr: None,
+                        key_source: PeerKeySource::Manual,
+                        last_webvh_seq: None,
+                        last_webvh_version_id: None,
+                    },
+                ],
+            },
+            PersistedPeerState {
+                version: 1,
+                pins: vec![],
+                v2_handshake_counter: 0,
+                peers: vec![PersistedPeerBookEntry {
+                    did: ALICE.to_string(),
+                    x25519_pub_b64: "not-base64!!!".to_string(),
+                    mlkem768_pub_b64: None,
+                    mldsa65_pub_b64: None,
+                    wire_version: WIRE_VERSION_2,
+                    addr: None,
+                    key_source: PeerKeySource::Manual,
+                    last_webvh_seq: None,
+                    last_webvh_version_id: None,
+                }],
+            },
+            PersistedPeerState {
+                version: 1,
+                pins: vec![],
+                v2_handshake_counter: 0,
+                peers: vec![PersistedPeerBookEntry {
+                    did: ALICE.to_string(),
+                    x25519_pub_b64: good_x,
+                    mlkem768_pub_b64: None,
+                    mldsa65_pub_b64: None,
+                    wire_version: WIRE_VERSION_2,
+                    addr: None,
+                    key_source: PeerKeySource::Manual,
+                    last_webvh_seq: Some(1),
+                    last_webvh_version_id: Some(format!(
+                        "1-{}",
+                        layr0_sdk::webvh::sha256_multihash_b58(b"x")
+                    )),
+                }],
+            },
+        ];
+        for (i, state) in bad_cases.iter().enumerate() {
+            let mut b = Vec::new();
+            ciborium::into_writer(state, &mut b).unwrap();
+            fs::write(dir.path().join("peers.cbor"), &b).unwrap();
+            assert!(
+                load_persisted_peers(dir.path(), &sm).is_err(),
+                "strict schema case {i} MUST be rejected"
+            );
+        }
+        fs::remove_file(dir.path().join("peers.cbor")).unwrap();
+
+        // 3. Explicit manual provenance: observing an active log for a manual peer MUST NOT
+        //    silently promote it to VerifiedWebvhLog or attach last_webvh_seq across restart!
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x_log = *IdentityKeypair::generate().public_key();
+        let x_manual = *IdentityKeypair::generate().public_key();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:manual-prov",
+            mldsa.public_key(),
+            x_log.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let jsonl = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+        let start_daemon = |state_dir: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(state_dir.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_manual.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: None,
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let ver = verify_did_log(&peer_did, &jsonl, None, Utc::now().timestamp()).unwrap();
+        daemon
+            .apply_verified_did_log(&peer_did, &ver, true)
+            .unwrap();
+        drop(daemon);
+
+        let daemon = start_daemon(dir.path()).await.unwrap();
+        let book = daemon.peers_by_did.lock();
+        let entry = book.get(&peer_did).unwrap();
+        assert_eq!(entry.key_source, PeerKeySource::Manual);
+        assert_eq!(entry.last_webvh_seq, None);
+        assert_eq!(entry.x25519_pub, x_manual);
+        assert_eq!(daemon.webvh_tips.get(&peer_did), Some((1, e1.version_id)));
+    }
+
+    /// Helper: build a valid signed v2 deactivation `WebvhLogEntry` extending `prev`.
+    fn make_deactivated_v2_entry(
+        prev: &layr0_sdk::webvh::WebvhLogEntry,
+        update_key: layr0_sdk::webvh::PreRotatedUpdateKey,
+        timestamp: &str,
+    ) -> layr0_sdk::webvh::WebvhLogEntry {
+        use layr0_sdk::webvh::{compute_jcs_entry_hash, WebvhLogEntry, WebvhParameters};
+        let params = WebvhParameters {
+            method: None,
+            scid: None,
+            update_keys: Some(vec![update_key.multikey()]),
+            next_key_hashes: Some(vec![]),
+            witness: None,
+            watchers: None,
+            portable: None,
+            deactivated: Some(true),
+            ttl: None,
+        };
+        let hash_doc = serde_json::json!({
+            "versionId": prev.version_id,
+            "versionTime": timestamp,
+            "parameters": params,
+            "state": prev.state,
+        });
+        let hash = compute_jcs_entry_hash(&hash_doc).unwrap();
+        let vid = format!("2-{hash}");
+        let sign_doc = serde_json::json!({
+            "versionId": vid,
+            "versionTime": timestamp,
+            "parameters": params,
+            "state": prev.state,
+        });
+        let proof = serde_json::to_value(update_key.consume_to_sign(&sign_doc, timestamp).unwrap())
+            .unwrap();
+        WebvhLogEntry {
+            version_id: vid,
+            version_time: timestamp.to_string(),
+            parameters: params,
+            state: prev.state.clone(),
+            proof: vec![proof],
+        }
+    }
+
+    /// P1 #1 Round-3 regression test: verified v2 deactivation or final X25519 withdrawal MUST
+    /// be durably committed through the shared retirement path BEFORE returning an error across
+    /// `Connect`, `EnsurePeer`, AND `Recv` live signing-key lookup, while malformed or forked
+    /// revocations make zero mutation.
+    #[tokio::test]
+    async fn revocation_and_x25519_withdrawal_commit_on_connect_ensure_peer_and_recv_lookup() {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+
+        let init_daemon_dir = |dir: &Path, policy: &str| {
+            let lock = StateDirLock::acquire(dir).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &crate::custody::InitIdentityOptions {
+                    host: "example.test".to_string(),
+                    path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                    with_legacy_ed25519: true,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+            drop(lock);
+            fs::write(dir.join("policy.toml"), policy).unwrap();
+        };
+
+        // --- Part A: Connect receives valid v2 deactivation for registered v1 peer ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let x1 = *IdentityKeypair::generate().public_key();
+            let mldsa = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                "did:webvh:{SCID}:example.test:agents:r3-connect-deact",
+                mldsa.public_key(),
+                x1.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (peer_did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None)
+                    .unwrap();
+            let e2_deact = make_deactivated_v2_entry(&e1, k2, "2026-12-08T10:05:00Z");
+            let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2_deact.clone()]).unwrap();
+
+            init_daemon_dir(dir.path(), &format!("allowed_peers = [\"{peer_did}\"]\n"));
+            let start = |p: &Path| {
+                let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+                cfg.accept_weak_custody = true;
+                AgentDaemon::start(cfg)
+            };
+            let daemon = start(dir.path()).await.unwrap();
+            let creds = PeerCredentials {
+                pid: 0,
+                uid: daemon.daemon_uid,
+                gid: 0,
+            };
+
+            // Register signed v1.
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v1.clone(),
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await,
+                AgentResponse::Connected { .. }
+            ));
+
+            // Malformed log MUST fail closed with zero mutation.
+            let bad = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: "{not valid jsonl".to_string(),
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await;
+            assert!(matches!(bad, AgentResponse::Error { .. }));
+            assert!(daemon.peers_by_did.lock().contains_key(&peer_did));
+
+            // Valid v2 deactivation on Connect MUST reject AND durably retire the peer!
+            let deact_resp = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&deact_resp, AgentResponse::Error { code, .. } if code == "invalid_webvh_log"),
+                "deactivated v2 Connect must return invalid_webvh_log, got {deact_resp:?}"
+            );
+            assert!(!daemon.peers_by_did.lock().contains_key(&peer_did));
+            drop(daemon);
+
+            // Restart: v2 deactivation persisted; manual reconnect MUST fail closed.
+            let daemon = start(dir.path()).await.unwrap();
+            let tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+            assert!(tip.deactivated && tip.protected && tip.last_seq == 2);
+            let manual = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&manual, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+                "manual reconnect after Connect deactivation must fail, got {manual:?}"
+            );
+        }
+
+        // --- Part B: EnsurePeer receives valid v2 withdrawing final X25519 key ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let x1 = *IdentityKeypair::generate().public_key();
+            let mldsa = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let k3 = PreRotatedUpdateKey::generate();
+            let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                "did:webvh:{SCID}:example.test:agents:r3-ensure-nox",
+                mldsa.public_key(),
+                x1.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (peer_did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None)
+                    .unwrap();
+            let mut state2 = e1.state.clone();
+            if let Some(vms) = state2
+                .get_mut("verificationMethod")
+                .and_then(|v| v.as_array_mut())
+            {
+                vms.retain(|vm| {
+                    vm.get("id").and_then(|v| v.as_str()) != Some(&format!("{peer_did}#key-x25519"))
+                });
+            }
+            if let Some(obj) = state2.as_object_mut() {
+                obj.insert("keyAgreement".to_string(), serde_json::json!([]));
+            }
+            let e2_nox =
+                create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z")
+                    .unwrap();
+            let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2_nox.clone()]).unwrap();
+
+            init_daemon_dir(dir.path(), &format!("allowed_peers = [\"{peer_did}\"]\n"));
+            let start = |p: &Path| {
+                let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+                cfg.accept_weak_custody = true;
+                AgentDaemon::start(cfg)
+            };
+            let daemon = start(dir.path()).await.unwrap();
+            let creds = PeerCredentials {
+                pid: 0,
+                uid: daemon.daemon_uid,
+                gid: 0,
+            };
+
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v1,
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await,
+                AgentResponse::Connected { .. }
+            ));
+
+            let ensure_resp = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::EnsurePeer {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&ensure_resp, AgentResponse::Error { code, .. } if code == "webvh_key_mismatch"),
+                "EnsurePeer with X25519-withdrawn v2 must reject, got {ensure_resp:?}"
+            );
+            assert!(!daemon.peers_by_did.lock().contains_key(&peer_did));
+            drop(daemon);
+
+            let daemon = start(dir.path()).await.unwrap();
+            let tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+            assert!(!tip.deactivated && tip.protected && tip.last_seq == 2);
+            let manual = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&manual, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+                "manual reconnect after EnsurePeer X25519 withdrawal must fail, got {manual:?}"
+            );
+        }
+
+        // --- Part C: Registered X25519-only peer sees signed v2 deactivation during live Recv ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let did_port = did_listener.local_addr().unwrap().port();
+            let x1 = *IdentityKeypair::generate().public_key();
+            let mldsa = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let mut state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r3-recv-deact"),
+                mldsa.public_key(),
+                x1.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            // Strip ML-DSA-65 from v1 so registered peer is X25519-only (`mldsa65_pub: None`).
+            if let Some(vms) = state1
+                .get_mut("verificationMethod")
+                .and_then(|v| v.as_array_mut())
+            {
+                vms.retain(|vm| {
+                    !vm.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| id.contains("mldsa"))
+                });
+            }
+            if let Some(obj) = state1.as_object_mut() {
+                obj.insert("authentication".to_string(), serde_json::json!([]));
+                obj.insert("assertionMethod".to_string(), serde_json::json!([]));
+            }
+            let (peer_did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None)
+                    .unwrap();
+            let e2_deact = make_deactivated_v2_entry(&e1, k2, "2026-12-08T10:05:00Z");
+            let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2_deact.clone()]).unwrap();
+
+            let served_jsonl = Arc::new(Mutex::new(jsonl_v2));
+            let served_for_srv = Arc::clone(&served_jsonl);
+            let _did_srv = tokio::spawn(async move {
+                use axum::{routing::get, Router};
+                let app = Router::new().route(
+                    "/agents/r3-recv-deact/did.jsonl",
+                    get(move || {
+                        let s = Arc::clone(&served_for_srv);
+                        async move { s.lock().clone() }
+                    }),
+                );
+                let _ = axum::serve(did_listener, app).await;
+            });
+
+            let (relay_url, relay_inbox, _relay_acked) = spawn_sealed_mock_relay().await;
+            init_daemon_dir(
+                dir.path(),
+                &format!(
+                    "allowed_peers = [\"{peer_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"
+                ),
+            );
+            let start = |p: &Path| {
+                let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+                cfg.accept_weak_custody = true;
+                cfg.allow_insecure_local_relay = true;
+                AgentDaemon::start(cfg)
+            };
+            let daemon = start(dir.path()).await.unwrap();
+            let creds = PeerCredentials {
+                pid: 0,
+                uid: daemon.daemon_uid,
+                gid: 0,
+            };
+            // Register X25519-only signed v1 peer before connecting the sealed mock relay.
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v1,
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await,
+                AgentResponse::Connected { .. }
+            ));
+            assert!(daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .mldsa65_pub
+                .is_none());
+
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::ConnectRelay {
+                            relay_url: relay_url.clone(),
+                        },
+                    )
+                    .await,
+                AgentResponse::RelayConnected { .. }
+            ));
+
+            let (recip_did, recip_x, recip_mlkem) = {
+                let id = daemon.identity.read().await;
+                (
+                    id.did().to_string(),
+                    id.x25519_public_bytes(),
+                    id.mlkem768_public_bytes(),
+                )
+            };
+            let env = seal_envelope(
+                &peer_did,
+                &mldsa,
+                SealedRecipient {
+                    did: &recip_did,
+                    x25519_pk: &recip_x,
+                    mlkem768_pk: &recip_mlkem,
+                },
+                b"sealed-from-deactivated-x25519-only-peer",
+                Utc::now().timestamp().max(0) as u64,
+                DEFAULT_SEALED_TTL_SECS,
+            )
+            .unwrap();
+            relay_inbox.lock().push((
+                "msg-recv-deact".to_string(),
+                peer_did.clone(),
+                BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+            ));
+
+            // Real Recv fetches signed v2 deactivation, rejects the message, AND retires peer!
+            let recv_resp = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&recv_resp, AgentResponse::Received { messages } if messages.is_empty()),
+                "Recv from deactivated peer must deliver 0 messages, got {recv_resp:?}"
+            );
+            assert!(!daemon.peers_by_did.lock().contains_key(&peer_did));
+            drop(daemon);
+
+            // Restart: deactivation persisted; manual reconnect MUST fail closed.
+            let daemon = start(dir.path()).await.unwrap();
+            let tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+            assert!(tip.deactivated && tip.protected && tip.last_seq == 2);
+            let manual = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&manual, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+                "manual reconnect after Recv deactivation must fail, got {manual:?}"
+            );
+        }
+    }
+
+    /// P1 #2 Round-3 regression test: removing a deactivated or X25519-withdrawn peer from
+    /// `peers_by_did` MUST NOT expose its tip to capacity eviction; 4,095 synthetic records +
+    /// another verified Connect MUST NOT evict the disabled peer's tip, and full-protected capacity
+    /// MUST fail closed instead of evicting protected tips.
+    #[tokio::test]
+    async fn tip_store_eviction_preserves_disabled_and_quarantined_peers_at_capacity() {
+        use crate::agent::webvh_tips::{PersistedWebvhTip, MAX_PERSISTED_WEBVH_TIPS};
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sha256_multihash_b58, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x_rev = *IdentityKeypair::generate().public_key();
+        let mldsa_rev = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:evict-revoked",
+            mldsa_rev.public_key(),
+            x_rev.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (revoked_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let e2_deact = make_deactivated_v2_entry(&e1, k2, "2026-12-08T10:05:00Z");
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2_deact.clone()]).unwrap();
+
+        let x_other = *IdentityKeypair::generate().public_key();
+        let mldsa_other = MlDsa65KeyPair::generate().unwrap();
+        let ok1 = PreRotatedUpdateKey::generate();
+        let ok2 = PreRotatedUpdateKey::generate();
+        let other_state = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:evict-other",
+            mldsa_other.public_key(),
+            x_other.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (other_did, oe1, _) =
+            create_initial_entry(&other_state, ok1, &ok2, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+        let other_jsonl = serialize_did_jsonl(std::slice::from_ref(&oe1)).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{revoked_did}\", \"{other_did}\"]\n"),
+        )
+        .unwrap();
+
+        let start = |p: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+        let daemon = start(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // 1. Register v1, then deactivate at v2 (peer removed from peers_by_did, protected tip kept).
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: revoked_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_rev.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v1.clone(),
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let _ = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: revoked_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_rev.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        let revoked_tip = daemon.webvh_tips.get_record(&revoked_did).unwrap();
+        assert!(revoked_tip.deactivated && revoked_tip.protected);
+        drop(daemon);
+
+        // 2. Pack webvh_tips.cbor to MAX_PERSISTED_WEBVH_TIPS (4,096) with revoked_did as the
+        //    OLDEST entry (updated_at_unix = 1) beside 4,095 newer ordinary synthetic tips.
+        #[derive(Serialize)]
+        struct RawTipFile {
+            version: u8,
+            tips: Vec<PersistedWebvhTip>,
+        }
+        let mut tips = Vec::with_capacity(MAX_PERSISTED_WEBVH_TIPS);
+        tips.push(PersistedWebvhTip {
+            updated_at_unix: 1,
+            ..revoked_tip
+        });
+        for i in 0..(MAX_PERSISTED_WEBVH_TIPS - 1) {
+            let scid = sha256_multihash_b58(format!("synth-sender-{i}").as_bytes());
+            let hash = sha256_multihash_b58(format!("synth-vid-{i}").as_bytes());
+            tips.push(PersistedWebvhTip {
+                did: format!("did:webvh:{scid}:example.test:agents:s{i}"),
+                last_seq: 1,
+                last_version_id: format!("1-{hash}"),
+                updated_at_unix: 10_000 + i as i64,
+                deactivated: false,
+                protected: false,
+                peer_verified: false,
+                transport_revoked: false,
+                pending_signing_key_removal: false,
+            });
+        }
+        let mut raw = Vec::new();
+        ciborium::into_writer(&RawTipFile { version: 1, tips }, &mut raw).unwrap();
+        fs::write(dir.path().join("webvh_tips.cbor"), &raw).unwrap();
+
+        // 3. Restart and trigger one unrelated verified Connect (forces capacity eviction).
+        let daemon = start(dir.path()).await.unwrap();
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: other_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_other.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: other_jsonl,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        drop(daemon);
+
+        // 4. Restart again: revoked_did's tip MUST NOT have been evicted; both manual reconnect
+        //    and signed v1 rollback MUST remain rejected!
+        let daemon = start(dir.path()).await.unwrap();
+        let survived = daemon
+            .webvh_tips
+            .get_record(&revoked_did)
+            .expect("protected disabled peer tip MUST survive capacity eviction");
+        assert!(survived.deactivated && survived.protected && survived.last_seq == 2);
+
+        let manual = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: revoked_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_rev.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "manual reconnect for disabled peer must still fail after eviction pressure, got {manual:?}"
+        );
+        let rollback = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: revoked_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_rev.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&rollback, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "signed v1 rollback for disabled peer must still fail after eviction pressure, got {rollback:?}"
+        );
+        drop(daemon);
+
+        // 5. All 4,096 slots protected -> new ordinary admission MUST fail closed!
+        let full_dir = tempfile::tempdir().unwrap();
+        let mut all_protected = Vec::with_capacity(MAX_PERSISTED_WEBVH_TIPS);
+        for i in 0..MAX_PERSISTED_WEBVH_TIPS {
+            let scid = sha256_multihash_b58(format!("prot-did-{i}").as_bytes());
+            let hash = sha256_multihash_b58(format!("prot-vid-{i}").as_bytes());
+            all_protected.push(PersistedWebvhTip {
+                did: format!("did:webvh:{scid}:example.test:agents:p{i}"),
+                last_seq: 1,
+                last_version_id: format!("1-{hash}"),
+                updated_at_unix: 100 + i as i64,
+                deactivated: false,
+                protected: true,
+                peer_verified: false,
+                transport_revoked: false,
+                pending_signing_key_removal: false,
+            });
+        }
+        let mut full_raw = Vec::new();
+        ciborium::into_writer(
+            &RawTipFile {
+                version: 1,
+                tips: all_protected,
+            },
+            &mut full_raw,
+        )
+        .unwrap();
+        fs::write(full_dir.path().join("webvh_tips.cbor"), &full_raw).unwrap();
+        let full_store = WebvhTipStore::load(full_dir.path()).unwrap();
+        let extra_scid = sha256_multihash_b58(b"overflow-ordinary");
+        let extra_did = format!("did:webvh:{extra_scid}:example.test:agents:overflow");
+        let extra_vid = format!("1-{}", sha256_multihash_b58(b"overflow-vid"));
+        let res = full_store.check_and_persist(
+            full_dir.path(),
+            &extra_did,
+            &[extra_vid],
+            TipUpdateOptions::default(),
+            &HashSet::new(),
+        );
+        assert!(
+            matches!(res, Err(WebvhTipError::PersistenceFailed(_))),
+            "all-protected tip store must reject new ordinary admissions fail-closed, got {res:?}"
+        );
+    }
+
+    /// P1 #3 Round-3 regression test: pairing an original `Manual` peer snapshot (carrying v1
+    /// ML-KEM) with the signed v2 tip from its first verified upgrade (where v2 removed ML-KEM)
+    /// MUST quarantine the interrupted upgrade on startup and block manual reconnect carrying the
+    /// withdrawn ML-KEM key until a verified v2 bundle reconciles it cleanly.
+    #[tokio::test]
+    async fn interrupted_first_verified_upgrade_of_manual_peer_quarantines_withdrawn_mlkem() {
+        use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x_shared = *IdentityKeypair::generate().public_key();
+        let (_, mlkem_v1) = MlKem768DecapsulationKey::generate().unwrap();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:r3-manual-upg",
+            mldsa.public_key(),
+            x_shared.as_bytes(),
+            Some(&mlkem_v1),
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            x_shared.as_bytes(),
+            None, // v2 withdraws ML-KEM-768
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+        let start = |p: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+
+        let daemon = start(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // 1. Register as a Manual peer with v1 ML-KEM and snapshot `peers.cbor`.
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: None,
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let manual_peers_snapshot = fs::read(dir.path().join("peers.cbor")).unwrap();
+
+        // 2. Perform first verified upgrade to v2 (which writes `peer_verified = true` to
+        //    `webvh_tips.cbor` and removes ML-KEM in `peers.cbor`).
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2.clone(),
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        drop(daemon);
+
+        // 3. Model crash between the two renames: restore the pre-upgrade `Manual` peers.cbor
+        //    snapshot alongside the v2 `webvh_tips.cbor`!
+        fs::write(dir.path().join("peers.cbor"), &manual_peers_snapshot).unwrap();
+
+        // 4. Restart: MUST quarantine the incomplete manual upgrade (do NOT restore v1 ML-KEM!).
+        let daemon = start(dir.path()).await.unwrap();
+        assert!(
+            !daemon.peers_by_did.lock().contains_key(&peer_did),
+            "interrupted first verified upgrade of Manual peer MUST be quarantined on startup"
+        );
+
+        // Unchanged manual reconnect carrying the withdrawn v1 ML-KEM MUST be rejected!
+        let manual_retry = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_retry, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "manual reconnect after interrupted upgrade must fail closed, got {manual_retry:?}"
+        );
+
+        // Signed v1 rollback MUST be rejected!
+        let v1_rollback = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: Some(BASE64_STANDARD.encode(mlkem_v1)),
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&v1_rollback, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "signed v1 rollback must fail closed, got {v1_rollback:?}"
+        );
+
+        // Verified v2 bundle reconciles and repairs cleanly with ML-KEM cleared to None!
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_shared.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let book = daemon.peers_by_did.lock();
+        let entry = book.get(&peer_did).unwrap();
+        assert_eq!(entry.key_source, PeerKeySource::VerifiedWebvhLog);
+        assert_eq!(entry.last_webvh_seq, Some(2));
+        assert_eq!(entry.mlkem768_pub, None);
+    }
+
+    /// P1 #4 & P2 #6 Round-3 regression test:
+    /// - Part A (P1 #4): Loopback witness sends HTTP 200 headers and stalls the body past the
+    ///   5 s fetch timeout -> first `Recv` delivers 0 messages and leaves mail UNACKED -> witness
+    ///   recovers -> next `Recv` delivers the message exactly once and ACKs it.
+    /// - Part B (P2 #6): 3 rapid consecutive `Recv` calls during a witness HTTP 500 outage do
+    ///   NOT burn strikes or ACK the message -> 4th `Recv` after recovery delivers it once!
+    #[tokio::test]
+    async fn witness_stalled_body_after_200_headers_and_rapid_500_polling_preserve_sealed_mail() {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sign_eddsa_jcs_2022, PreRotatedUpdateKey,
+            WitnessDescriptor, WitnessFileEntry, WitnessParameter,
+        };
+        use std::sync::atomic::AtomicU8;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let did_port = did_listener.local_addr().unwrap().port();
+
+        let witness_signer = SigningIdentity::generate();
+        let witness_param = WitnessParameter {
+            threshold: 1,
+            witnesses: vec![WitnessDescriptor {
+                id: witness_signer.to_did_key(),
+                weight: 1,
+            }],
+        };
+        let sender_x = *IdentityKeypair::generate().public_key();
+        let sender_mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r3-stall"),
+            sender_mldsa.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (sender_did, e1, _) = create_initial_entry(
+            &state1,
+            k1,
+            &k2,
+            "2026-12-08T10:00:00Z",
+            false,
+            Some(witness_param),
+        )
+        .unwrap();
+        let jsonl = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let witness_doc = serde_json::json!({ "versionId": e1.version_id });
+        let proof = serde_json::to_value(
+            sign_eddsa_jcs_2022(&witness_signer, &witness_doc, "2026-12-08T10:00:01Z").unwrap(),
+        )
+        .unwrap();
+        let valid_witness_json = serde_json::to_string(&vec![WitnessFileEntry {
+            version_id: e1.version_id.clone(),
+            proof: vec![proof],
+        }])
+        .unwrap();
+
+        // Mode: 0 = stall body after HTTP 200 headers, 1 = HTTP 500, 2 = valid HTTP 200.
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let jsonl_bytes = jsonl.into_bytes();
+        let wit_bytes = valid_witness_json.into_bytes();
+        let _did_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = did_listener.accept().await else {
+                    break;
+                };
+                let mode_srv = Arc::clone(&mode_srv);
+                let jsonl_bytes = jsonl_bytes.clone();
+                let wit_bytes = wit_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if path == "/agents/r3-stall/did.jsonl" {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            jsonl_bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&jsonl_bytes).await;
+                        let _ = stream.shutdown().await;
+                    } else if path == "/agents/r3-stall/did-witness.json" {
+                        match mode_srv.load(Ordering::SeqCst) {
+                            0 => {
+                                // Send HTTP 200 headers immediately, then stall body > 5 s.
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    wit_bytes.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+                            }
+                            1 => {
+                                let body = b"temporary outage";
+                                let head = format!(
+                                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(body).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            _ => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    wit_bytes.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&wit_bytes).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let (relay_url, relay_inbox, relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{sender_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::ConnectRelay {
+                        relay_url: relay_url.clone(),
+                    },
+                )
+                .await,
+            AgentResponse::RelayConnected { .. }
+        ));
+
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+
+        // Part A (P1 #4): Stalled body after HTTP 200 headers -> unacked, then recovered -> delivered once!
+        let env1 = seal_envelope(
+            &sender_did,
+            &sender_mldsa,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"stalled-body-surviving-mail",
+            Utc::now().timestamp().max(0) as u64,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        relay_inbox.lock().push((
+            "msg-wit-stall".to_string(),
+            sender_did.clone(),
+            BASE64_STANDARD.encode(env1.to_cbor().unwrap()),
+        ));
+
+        let r1 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(matches!(&r1, AgentResponse::Received { messages } if messages.is_empty()));
+        assert!(
+            relay_acked.lock().is_empty(),
+            "stalled witness body after 200 headers MUST NOT ACK the sealed envelope!"
+        );
+        assert_eq!(relay_inbox.lock().len(), 1);
+
+        // Recover -> delivers exactly once and ACKs.
+        mode.store(2, Ordering::SeqCst);
+        let r2 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        match r2 {
+            AgentResponse::Received { messages } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].payload, b"stalled-body-surviving-mail");
+            }
+            other => panic!("expected 1 delivered message after recovery, got {other:?}"),
+        }
+        assert_eq!(*relay_acked.lock(), vec!["msg-wit-stall".to_string()]);
+
+        // Part B (P2 #6): Clear sender_key_cache, switch to HTTP 500, poll 3 times rapidly ->
+        // MUST stay unacked across all 3 rapid polls, then deliver once on 4th poll after recovery!
+        daemon.sender_key_cache.lock().clear();
+        relay_acked.lock().clear();
+        mode.store(1, Ordering::SeqCst);
+
+        let env2 = seal_envelope(
+            &sender_did,
+            &sender_mldsa,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"rapid-poll-surviving-mail",
+            Utc::now().timestamp().max(0) as u64,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        relay_inbox.lock().push((
+            "msg-wit-rapid-500".to_string(),
+            sender_did.clone(),
+            BASE64_STANDARD.encode(env2.to_cbor().unwrap()),
+        ));
+
+        for poll_idx in 1..=3 {
+            let r = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&r, AgentResponse::Received { messages } if messages.is_empty()),
+                "rapid poll {poll_idx} during HTTP 500 must deliver 0 messages"
+            );
+            assert!(
+                relay_acked.lock().is_empty(),
+                "rapid poll {poll_idx} within witness cooldown MUST NOT ACK valid sealed mail; acked={:?} audit={}",
+                *relay_acked.lock(),
+                fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default()
+            );
+        }
+
+        // 4th poll after witness recovers delivers exactly once and ACKs!
+        mode.store(2, Ordering::SeqCst);
+        let r4 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        match r4 {
+            AgentResponse::Received { messages } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].payload, b"rapid-poll-surviving-mail");
+            }
+            other => panic!("expected 1 delivered message on 4th poll, got {other:?}"),
+        }
+        assert_eq!(*relay_acked.lock(), vec!["msg-wit-rapid-500".to_string()]);
+    }
+
+    /// P3 #7 & P2 #5 Round-3 / Round-5 regression test: trailing bytes after valid CBOR payloads
+    /// MUST be rejected fail-closed in both `webvh_tips.cbor` and `peers.cbor`, and a queued
+    /// `Connect` that has ALREADY passed the outer freeze guard MUST be rejected by the inner
+    /// commit-lock freeze check when `persistence_quarantined` is set while it waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cbor_trailing_bytes_rejected_and_persistence_freeze_enforced() {
+        use layr0_core::identity::IdentityKeypair;
+        use layr0_sdk::webvh::sha256_multihash_b58;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Valid `webvh_tips.cbor` + trailing 0xff byte -> rejected fail-closed.
+        let store = WebvhTipStore::load(dir.path()).unwrap();
+        let scid = sha256_multihash_b58(b"trailing-tip");
+        let did = format!("did:webvh:{scid}:example.test:agents:trail");
+        let vid = format!("1-{}", sha256_multihash_b58(b"trailing-vid"));
+        store
+            .check_and_persist(
+                dir.path(),
+                &did,
+                &[vid],
+                TipUpdateOptions::default(),
+                &HashSet::new(),
+            )
+            .unwrap();
+        let tips_path = dir.path().join("webvh_tips.cbor");
+        let mut tip_bytes = fs::read(&tips_path).unwrap();
+        tip_bytes.push(0xff);
+        fs::write(&tips_path, &tip_bytes).unwrap();
+        let err = WebvhTipStore::load(dir.path()).err().unwrap();
+        assert!(
+            err.to_string().contains("trailing byte"),
+            "webvh_tips.cbor trailing byte must be rejected, got: {err}"
+        );
+        fs::remove_file(&tips_path).unwrap();
+
+        // 2. Valid `peers.cbor` + trailing 0xff byte -> rejected fail-closed.
+        let sm = SessionManager::new(IdentityKeypair::generate());
+        let valid_state = PersistedPeerState {
+            version: 1,
+            pins: vec![],
+            v2_handshake_counter: 0,
+            peers: vec![],
+        };
+        let mut peer_bytes = Vec::new();
+        ciborium::into_writer(&valid_state, &mut peer_bytes).unwrap();
+        peer_bytes.push(0xff);
+        fs::write(dir.path().join("peers.cbor"), &peer_bytes).unwrap();
+        let peer_err = load_persisted_peers(dir.path(), &sm).err().unwrap();
+        assert!(
+            peer_err.to_string().contains("trailing byte"),
+            "peers.cbor trailing byte must be rejected, got: {peer_err}"
+        );
+        fs::remove_file(dir.path().join("peers.cbor")).unwrap();
+
+        // 3. P3 #5: Deterministic queued-writer persistence freeze test. Hold `peers_persist_lock`,
+        //    queue real `op_connect` (v2) and `persist_peers` writers behind it, flip
+        //    `persistence_quarantined = true` while holding the lock, release the lock, and assert
+        //    both queued writers fail closed and NEITHER `peers.cbor` nor `webvh_tips.cbor` changes!
+        use layr0_core::identity::MlDsa65KeyPair;
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x1 = *IdentityKeypair::generate().public_key();
+        let x2 = *IdentityKeypair::generate().public_key();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:freeze-peer",
+            mldsa.public_key(),
+            x1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            x2.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1, e2]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        let daemon = Arc::new(AgentDaemon::start(cfg).await.unwrap());
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v1,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let peers_before = fs::read(dir.path().join("peers.cbor")).unwrap();
+        let tips_before = fs::read(dir.path().join("webvh_tips.cbor")).unwrap();
+
+        // Hold the shared commit lock on a dedicated thread so the multi-thread Tokio runtime
+        // genuinely polls `connect_task` past the outer freeze check (`persistence_quarantined ==
+        // false`) right up to the rendezvous hook before `peers_persist_lock.lock()`, then flip
+        // `persistence_quarantined = true` BEFORE releasing the commit lock!
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let d_hold = Arc::clone(&daemon);
+        let holder_thread = std::thread::spawn(move || {
+            let _guard = d_hold.peers_persist_lock.lock();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            d_hold.persistence_quarantined.store(true, Ordering::SeqCst);
+        });
+        locked_rx.recv().unwrap();
+
+        let entered = Arc::new(Notify::new());
+        *daemon.connect_before_commit_lock_notify.lock() = Some(Arc::clone(&entered));
+        let d_connect = Arc::clone(&daemon);
+        let did_for_task = peer_did.clone();
+        let connect_task = tokio::spawn(async move {
+            d_connect
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: did_for_task,
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x2.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await
+        });
+        // Deterministic rendezvous: proves `connect_task` ALREADY passed the outer freeze guard
+        // AND finished `verify_and_bind_rpc_webvh`, and is now entering `peers_persist_lock.lock()`.
+        entered.notified().await;
+        let d_persist = Arc::clone(&daemon);
+        let persist_task = std::thread::spawn(move || d_persist.persist_peers());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        release_tx.send(()).unwrap();
+        holder_thread.join().unwrap();
+        *daemon.connect_before_commit_lock_notify.lock() = None;
+
+        let connect_resp = connect_task.await.unwrap();
+        assert!(
+            matches!(&connect_resp, AgentResponse::Error { code, .. } if code == "persistence_failed"),
+            "queued Connect writer must observe inside-lock freeze, got {connect_resp:?}"
+        );
+        assert!(
+            persist_task.join().unwrap().is_err(),
+            "queued persist_peers writer must observe inside-lock freeze"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("peers.cbor")).unwrap(),
+            peers_before,
+            "peers.cbor must NOT change after persistence freeze"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("webvh_tips.cbor")).unwrap(),
+            tips_before,
+            "webvh_tips.cbor must NOT change after persistence freeze"
+        );
+    }
+
+    /// P1 #2 Round-4 regression test: a quarantined peer (v1 `peers.cbor` + v2 `webvh_tips.cbor`)
+    /// MUST commit later verified v3 final X25519 withdrawal via `Connect` / `EnsurePeer`,
+    /// rejecting signed v2 after restart while allowing verified v4 restoring X25519.
+    #[tokio::test]
+    async fn quarantined_peer_commits_later_v3_x25519_withdrawal_and_blocks_v2_replay() {
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x1 = *IdentityKeypair::generate().public_key();
+        let x2 = *IdentityKeypair::generate().public_key();
+        let x4 = *IdentityKeypair::generate().public_key();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+        let k4 = PreRotatedUpdateKey::generate();
+        let k5 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:r4-quar-v3",
+            mldsa.public_key(),
+            x1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let state2 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            x2.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let mut state3 = e2.state.clone();
+        if let Some(vms) = state3
+            .get_mut("verificationMethod")
+            .and_then(|v| v.as_array_mut())
+        {
+            vms.retain(|vm| {
+                vm.get("id").and_then(|v| v.as_str()) != Some(&format!("{peer_did}#key-x25519"))
+            });
+        }
+        if let Some(obj) = state3.as_object_mut() {
+            obj.insert("keyAgreement".to_string(), serde_json::json!([]));
+        }
+        let e3 =
+            create_update_entry(&e2.version_id, &state3, k3, &k4, "2026-12-08T10:10:00Z").unwrap();
+        let state4 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            x4.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e4 =
+            create_update_entry(&e3.version_id, &state4, k4, &k5, "2026-12-08T10:15:00Z").unwrap();
+
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+        let jsonl_v3 = serialize_did_jsonl(&[e1.clone(), e2.clone(), e3.clone()]).unwrap();
+        let jsonl_v4 = serialize_did_jsonl(&[e1, e2, e3, e4]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+        let start = |p: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+
+        // 1. Register v1, snapshot peers.cbor, advance to v2, then restore v1 peers.cbor next to
+        //    v2 webvh_tips.cbor to produce a genuine quarantined peer on restart.
+        let daemon = start(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v1,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let v1_peers = fs::read(dir.path().join("peers.cbor")).unwrap();
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x2.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2.clone(),
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        drop(daemon);
+        fs::write(dir.path().join("peers.cbor"), &v1_peers).unwrap();
+
+        // 2. Restart: peer is quarantined (not in `peers_by_did`). Submit verified v3 final
+        //    X25519 withdrawal via `EnsurePeer` -> MUST advance disk tip to protected v3!
+        let daemon = start(dir.path()).await.unwrap();
+        assert!(!daemon.peers_by_did.lock().contains_key(&peer_did));
+        let v3_resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::EnsurePeer {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x2.as_bytes()),
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v3,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&v3_resp, AgentResponse::Error { code, .. } if code == "webvh_key_mismatch"),
+            "v3 X25519 withdrawal on quarantined peer must return webvh_key_mismatch, got {v3_resp:?}"
+        );
+        drop(daemon);
+
+        // 3. Restart: protected v3 is on disk; signed v2 MUST be rejected, verified v4 MUST succeed!
+        let daemon = start(dir.path()).await.unwrap();
+        let tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+        assert!(tip.last_seq == 3 && tip.protected && !tip.deactivated);
+        let v2_replay = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x2.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&v2_replay, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "signed v2 must be rejected after v3 withdrawal on quarantined peer, got {v2_replay:?}"
+        );
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x4.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v4,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+    }
+
+    /// P2 #3 Round-4 regression test: mixed outage (witness 500 -> log 503 -> immediate 3rd Recv
+    /// hitting negative cache with zero HTTP requests) MUST keep the per-envelope cooldown and
+    /// never ACK valid sealed mail, then deliver exactly once upon recovery.
+    #[tokio::test]
+    async fn mixed_witness_500_log_503_and_negative_cache_preserve_sealed_mail() {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, serialize_did_jsonl, sign_eddsa_jcs_2022, PreRotatedUpdateKey,
+            WitnessDescriptor, WitnessFileEntry, WitnessParameter,
+        };
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let did_port = did_listener.local_addr().unwrap().port();
+        let witness_signer = SigningIdentity::generate();
+        let witness_param = WitnessParameter {
+            threshold: 1,
+            witnesses: vec![WitnessDescriptor {
+                id: witness_signer.to_did_key(),
+                weight: 1,
+            }],
+        };
+        let sender_x = *IdentityKeypair::generate().public_key();
+        let sender_mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r4-mixed"),
+            sender_mldsa.public_key(),
+            sender_x.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (sender_did, e1, _) = create_initial_entry(
+            &state1,
+            k1,
+            &k2,
+            "2026-12-08T10:00:00Z",
+            false,
+            Some(witness_param),
+        )
+        .unwrap();
+        let jsonl = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let witness_doc = serde_json::json!({ "versionId": e1.version_id });
+        let proof = serde_json::to_value(
+            sign_eddsa_jcs_2022(&witness_signer, &witness_doc, "2026-12-08T10:00:01Z").unwrap(),
+        )
+        .unwrap();
+        let valid_witness_json = serde_json::to_string(&vec![WitnessFileEntry {
+            version_id: e1.version_id.clone(),
+            proof: vec![proof],
+        }])
+        .unwrap();
+
+        // Mode: 0 = log 200 + witness 500, 1 = log 503, 2 = log 200 + witness 200.
+        let mode = Arc::new(AtomicU8::new(0));
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let hits_srv = Arc::clone(&http_hits);
+        let jsonl_bytes = jsonl.into_bytes();
+        let wit_bytes = valid_witness_json.into_bytes();
+        let _did_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = did_listener.accept().await else {
+                    break;
+                };
+                let mode_srv = Arc::clone(&mode_srv);
+                let hits_srv = Arc::clone(&hits_srv);
+                let jsonl_bytes = jsonl_bytes.clone();
+                let wit_bytes = wit_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let cur = mode_srv.load(Ordering::SeqCst);
+                    let (status, body): (&str, &[u8]) = match (cur, path) {
+                        (1, "/agents/r4-mixed/did.jsonl") => {
+                            ("503 Service Unavailable", b"log down")
+                        }
+                        (0, "/agents/r4-mixed/did-witness.json") => {
+                            ("500 Internal Server Error", b"witness down")
+                        }
+                        (_, "/agents/r4-mixed/did.jsonl") => ("200 OK", &jsonl_bytes),
+                        (_, "/agents/r4-mixed/did-witness.json") => ("200 OK", &wit_bytes),
+                        _ => ("404 Not Found", b"not found"),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let (relay_url, relay_inbox, relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{sender_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"),
+        )
+        .unwrap();
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::ConnectRelay {
+                        relay_url: relay_url.clone(),
+                    },
+                )
+                .await,
+            AgentResponse::RelayConnected { .. }
+        ));
+
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let env = seal_envelope(
+            &sender_did,
+            &sender_mldsa,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"mixed-outage-surviving-mail",
+            Utc::now().timestamp().max(0) as u64,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        relay_inbox.lock().push((
+            "msg-mixed-1".to_string(),
+            sender_did.clone(),
+            BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+        ));
+
+        // Poll 1: Witness HTTP 500 -> enters witness cooldown, unacked.
+        let r1 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(matches!(&r1, AgentResponse::Received { messages } if messages.is_empty()));
+        assert!(relay_acked.lock().is_empty());
+
+        // Poll 2: Log HTTP 503 -> populates negative cache, stays in witness cooldown, unacked.
+        mode.store(1, Ordering::SeqCst);
+        let r2 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(matches!(&r2, AgentResponse::Received { messages } if messages.is_empty()));
+        assert!(relay_acked.lock().is_empty());
+
+        // Poll 3 (immediate): hits negative cache -> ZERO new HTTP hits AND STILL unacked!
+        let hits_before_p3 = http_hits.load(Ordering::SeqCst);
+        let r3 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(matches!(&r3, AgentResponse::Received { messages } if messages.is_empty()));
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_before_p3,
+            "negative cache hit must issue zero HTTP requests"
+        );
+        assert!(
+            relay_acked.lock().is_empty(),
+            "negative-cache hit during mixed witness/log outage MUST NOT ACK sealed mail"
+        );
+
+        // Poll 4: server recovers (after negative cache expires/clears) -> delivers ONCE and ACKs!
+        mode.store(2, Ordering::SeqCst);
+        daemon.sender_key_cache.lock().clear();
+        let r4 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        match r4 {
+            AgentResponse::Received { messages } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].payload, b"mixed-outage-surviving-mail");
+            }
+            other => panic!("expected 1 delivered message after mixed recovery, got {other:?}"),
+        }
+        assert_eq!(*relay_acked.lock(), vec!["msg-mixed-1".to_string()]);
+    }
+
+    /// P2 #4 Round-4 regression test: explicit transport update (`Connect` / `ObserveWebvhLog`)
+    /// submitting a verified v2 final X25519 withdrawal for an existing `Manual` peer MUST retire
+    /// the withdrawn manual transport key and block manual reuse before & after restart, while
+    /// unrelated delegation observations still preserve independent `Manual` provenance.
+    #[tokio::test]
+    async fn explicit_transport_withdrawal_retires_manual_peer_while_delegation_preserves_manual() {
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, verify_did_log,
+            PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let x_manual = *IdentityKeypair::generate().public_key();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.test:agents:r4-manual-nox",
+            mldsa.public_key(),
+            x_manual.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let mut state2 = e1.state.clone();
+        if let Some(vms) = state2
+            .get_mut("verificationMethod")
+            .and_then(|v| v.as_array_mut())
+        {
+            vms.retain(|vm| {
+                vm.get("id").and_then(|v| v.as_str()) != Some(&format!("{peer_did}#key-x25519"))
+            });
+        }
+        if let Some(obj) = state2.as_object_mut() {
+            obj.insert("keyAgreement".to_string(), serde_json::json!([]));
+        }
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1, e2]).unwrap();
+
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\n"),
+        )
+        .unwrap();
+        let start = |p: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+            cfg.accept_weak_custody = true;
+            AgentDaemon::start(cfg)
+        };
+        let daemon = start(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // 1. Register as explicit Manual peer.
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x_manual.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: None,
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+
+        // 2. Unrelated delegation observation (active v1) preserves Manual provenance.
+        let ver_v1 = verify_did_log(&peer_did, &jsonl_v1, None, Utc::now().timestamp()).unwrap();
+        daemon
+            .apply_verified_did_log(&peer_did, &ver_v1, true)
+            .unwrap();
+        assert_eq!(
+            daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .key_source,
+            PeerKeySource::Manual
+        );
+
+        // 3. Explicit transport update (`Connect` with verified v2 withdrawing all X25519 keys)
+        //    MUST retire the withdrawn Manual peer and protect v2!
+        let withdraw_resp = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_manual.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&withdraw_resp, AgentResponse::Error { code, .. } if code == "webvh_key_mismatch"),
+            "explicit v2 X25519 withdrawal must reject, got {withdraw_resp:?}"
+        );
+        assert!(!daemon.peers_by_did.lock().contains_key(&peer_did));
+
+        // Manual reuse BEFORE restart MUST be rejected!
+        let manual_before = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_manual.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_before, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "manual reuse after explicit X25519 withdrawal must fail before restart, got {manual_before:?}"
+        );
+        drop(daemon);
+
+        // Restart: protected v2 tip persists and manual reuse AFTER restart MUST be rejected!
+        let daemon = start(dir.path()).await.unwrap();
+        let tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+        assert!(tip.last_seq == 2 && tip.protected);
+        let manual_after = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x_manual.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_after, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "manual reuse after explicit X25519 withdrawal must fail after restart, got {manual_after:?}"
+        );
+    }
+
+    /// P1 #2 Round-5 regression test: an authenticated unregistered sender that persisted a v1
+    /// tip via sealed `Recv` MUST advance and protect its tip on explicit `ObserveWebvhLog`
+    /// carrying verified v2 final X25519 withdrawal so signed v1 fails after restart and verified
+    /// v3 restoring X25519 succeeds (while truly unknown first-contact DIDs remain read-only).
+    #[tokio::test]
+    async fn authenticated_unregistered_sender_commits_explicit_x25519_withdrawal_and_blocks_v1_replay(
+    ) {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let did_port = did_listener.local_addr().unwrap().port();
+        let x1 = *IdentityKeypair::generate().public_key();
+        let x3 = *IdentityKeypair::generate().public_key();
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+        let k4 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r5-unreg"),
+            mldsa.public_key(),
+            x1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (sender_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+
+        let mut state2 = e1.state.clone();
+        if let Some(vms) = state2
+            .get_mut("verificationMethod")
+            .and_then(|v| v.as_array_mut())
+        {
+            vms.retain(|vm| {
+                vm.get("id").and_then(|v| v.as_str()) != Some(&format!("{sender_did}#key-x25519"))
+            });
+        }
+        if let Some(obj) = state2.as_object_mut() {
+            obj.insert("keyAgreement".to_string(), serde_json::json!([]));
+        }
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+
+        let state3 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &sender_did,
+            mldsa.public_key(),
+            x3.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e3 =
+            create_update_entry(&e2.version_id, &state3, k3, &k4, "2026-12-08T10:10:00Z").unwrap();
+
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+        let jsonl_v3 = serialize_did_jsonl(&[e1, e2, e3]).unwrap();
+
+        let served = Arc::new(Mutex::new(jsonl_v1.clone()));
+        let served_srv = Arc::clone(&served);
+        let _did_srv = tokio::spawn(async move {
+            use axum::{routing::get, Router};
+            let app = Router::new().route(
+                "/agents/r5-unreg/did.jsonl",
+                get(move || {
+                    let s = Arc::clone(&served_srv);
+                    async move { s.lock().clone() }
+                }),
+            );
+            let _ = axum::serve(did_listener, app).await;
+        });
+
+        let (relay_url, relay_inbox, _relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{sender_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"),
+        )
+        .unwrap();
+        let start = |p: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+            cfg.accept_weak_custody = true;
+            cfg.allow_insecure_local_relay = true;
+            AgentDaemon::start(cfg)
+        };
+        let daemon = start(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::ConnectRelay {
+                        relay_url: relay_url.clone(),
+                    },
+                )
+                .await,
+            AgentResponse::RelayConnected { .. }
+        ));
+
+        // 1. Receive a valid sealed message from the UNREGISTERED v1 sender -> persists v1 tip.
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let env = seal_envelope(
+            &sender_did,
+            &mldsa,
+            SealedRecipient {
+                did: &recip_did,
+                x25519_pk: &recip_x,
+                mlkem768_pk: &recip_mlkem,
+            },
+            b"unregistered-v1-authenticated",
+            Utc::now().timestamp().max(0) as u64,
+            DEFAULT_SEALED_TTL_SECS,
+        )
+        .unwrap();
+        relay_inbox.lock().push((
+            "msg-r5-unreg".to_string(),
+            sender_did.clone(),
+            BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+        ));
+        let r = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(matches!(&r, AgentResponse::Received { messages } if messages.len() == 1));
+        assert!(!daemon.peers_by_did.lock().contains_key(&sender_did));
+        let v1_tip = daemon.webvh_tips.get_record(&sender_did).unwrap();
+        assert!(v1_tip.last_seq == 1 && !v1_tip.protected);
+
+        // 2. Submit explicit `ObserveWebvhLog` with verified v2 withdrawing all X25519 keys ->
+        //    MUST advance & protect the authenticated sender tip to v2!
+        let obs = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::ObserveWebvhLog {
+                    peer_did: sender_did.clone(),
+                    peer_webvh_log: WebvhLogBundle {
+                        did_jsonl: jsonl_v2,
+                        witness_json: None,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(&obs, AgentResponse::WebvhLogObserved { retired: true, .. }),
+            "explicit v2 X25519 withdrawal for authenticated unregistered sender must retire/protect tip, got {obs:?}"
+        );
+        drop(daemon);
+
+        // 3. Restart: protected v2 tip persists; signed v1 registration MUST fail closed, and
+        //    verified v3 restoring X25519 MUST succeed!
+        let daemon = start(dir.path()).await.unwrap();
+        let v2_tip = daemon.webvh_tips.get_record(&sender_did).unwrap();
+        assert!(v2_tip.last_seq == 2 && v2_tip.protected && !v2_tip.deactivated);
+
+        let v1_replay = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: sender_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v1,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&v1_replay, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+            "signed v1 registration after explicit v2 X25519 withdrawal must fail, got {v1_replay:?}"
+        );
+
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: sender_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x3.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v3,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+    }
+
+    /// Round 6 P1 #1 regression:
+    /// Authenticated unregistered sender (`Recv` persisted unprotected v1 tip) -> verified v2
+    /// keeps X25519 and withdraws the final ML-DSA-65 signing key -> BOTH `ObserveWebvhLog`
+    /// (MCP/CLI path) AND live `Recv` lookup advance and protect the v2 tip so restarting with
+    /// v1 served rejects stale-key mail and v1 registration, keeps X25519 transport usable, keeps
+    /// unknown first-contact DIDs read-only, and allows verified v3 restoring a signer to recover.
+    #[tokio::test]
+    async fn unregistered_sender_signing_key_withdrawal_persists_via_observe_and_live_recv() {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+
+        fn strip_mldsa_from_doc(doc: &serde_json::Value) -> serde_json::Value {
+            let mut stripped = doc.clone();
+            let keep_ids: HashSet<String> = stripped
+                .get("keyAgreement")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(vms) = stripped
+                .get_mut("verificationMethod")
+                .and_then(|v| v.as_array_mut())
+            {
+                vms.retain(|vm| {
+                    vm.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| keep_ids.contains(id))
+                });
+            }
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.insert("authentication".to_string(), serde_json::json!([]));
+                obj.insert("assertionMethod".to_string(), serde_json::json!([]));
+            }
+            stripped
+        }
+
+        for via_live_recv in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &crate::custody::InitIdentityOptions {
+                    host: "example.test".to_string(),
+                    path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                    with_legacy_ed25519: true,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+            drop(lock);
+
+            let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let did_port = did_listener.local_addr().unwrap().port();
+            let x1 = *IdentityKeypair::generate().public_key();
+            let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+            let mldsa_v3 = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let k3 = PreRotatedUpdateKey::generate();
+            let k4 = PreRotatedUpdateKey::generate();
+
+            let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r6-sign"),
+                mldsa_v1.public_key(),
+                x1.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (sender_did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None)
+                    .unwrap();
+            let state2 = strip_mldsa_from_doc(&e1.state);
+            let e2 = create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z")
+                .unwrap();
+            let state3 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &sender_did,
+                mldsa_v3.public_key(),
+                x1.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let e3 = create_update_entry(&e2.version_id, &state3, k3, &k4, "2026-12-08T10:10:00Z")
+                .unwrap();
+
+            let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+            let jsonl_v3 = serialize_did_jsonl(&[e1, e2, e3]).unwrap();
+
+            // Unknown first-contact DID (must remain read-only on v2 signing withdrawal).
+            let unk_x = *IdentityKeypair::generate().public_key();
+            let unk_mldsa = MlDsa65KeyPair::generate().unwrap();
+            let uk1 = PreRotatedUpdateKey::generate();
+            let uk2 = PreRotatedUpdateKey::generate();
+            let uk3 = PreRotatedUpdateKey::generate();
+            let unk_s1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r6-unknown"),
+                unk_mldsa.public_key(),
+                unk_x.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (unknown_did, ue1, _) =
+                create_initial_entry(&unk_s1, uk1, &uk2, "2026-12-08T10:00:00Z", false, None)
+                    .unwrap();
+            let ue2 = create_update_entry(
+                &ue1.version_id,
+                &strip_mldsa_from_doc(&ue1.state),
+                uk2,
+                &uk3,
+                "2026-12-08T10:05:00Z",
+            )
+            .unwrap();
+            let unknown_v2 = serialize_did_jsonl(&[ue1, ue2]).unwrap();
+
+            let served = Arc::new(Mutex::new(jsonl_v1.clone()));
+            let served_srv = Arc::clone(&served);
+            let _did_srv = tokio::spawn(async move {
+                use axum::{routing::get, Router};
+                let app = Router::new().route(
+                    "/agents/r6-sign/did.jsonl",
+                    get(move || {
+                        let s = Arc::clone(&served_srv);
+                        async move { s.lock().clone() }
+                    }),
+                );
+                let _ = axum::serve(did_listener, app).await;
+            });
+
+            let (relay_url, relay_inbox, _relay_acked) = spawn_sealed_mock_relay().await;
+            fs::write(
+                dir.path().join("policy.toml"),
+                format!(
+                    "allowed_peers = [\"{sender_did}\", \"{unknown_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"
+                ),
+            )
+            .unwrap();
+            let start = |p: &Path| {
+                let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+                cfg.accept_weak_custody = true;
+                cfg.allow_insecure_local_relay = true;
+                AgentDaemon::start(cfg)
+            };
+            let daemon = start(dir.path()).await.unwrap();
+            let creds = PeerCredentials {
+                pid: 0,
+                uid: daemon.daemon_uid,
+                gid: 0,
+            };
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::ConnectRelay {
+                            relay_url: relay_url.clone(),
+                        },
+                    )
+                    .await,
+                AgentResponse::RelayConnected { .. }
+            ));
+
+            // 0. Truly unknown first-contact DID observing v2 signing withdrawal MUST create zero tip.
+            let unk_obs = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::ObserveWebvhLog {
+                        peer_did: unknown_did.clone(),
+                        peer_webvh_log: WebvhLogBundle {
+                            did_jsonl: unknown_v2,
+                            witness_json: None,
+                        },
+                    },
+                )
+                .await;
+            assert!(matches!(unk_obs, AgentResponse::WebvhLogObserved { .. }));
+            assert!(
+                daemon.webvh_tips.get_record(&unknown_did).is_none(),
+                "unknown first-contact DID must stay read-only on signing withdrawal"
+            );
+
+            let (recip_did, recip_x, recip_mlkem) = {
+                let id = daemon.identity.read().await;
+                (
+                    id.did().to_string(),
+                    id.x25519_public_bytes(),
+                    id.mlkem768_public_bytes(),
+                )
+            };
+            let enqueue = |msg_id: &str, signer: &MlDsa65KeyPair, body: &[u8]| {
+                let env = seal_envelope(
+                    &sender_did,
+                    signer,
+                    SealedRecipient {
+                        did: &recip_did,
+                        x25519_pk: &recip_x,
+                        mlkem768_pk: &recip_mlkem,
+                    },
+                    body,
+                    Utc::now().timestamp().max(0) as u64,
+                    DEFAULT_SEALED_TTL_SECS,
+                )
+                .unwrap();
+                relay_inbox.lock().push((
+                    msg_id.to_string(),
+                    sender_did.clone(),
+                    BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+                ));
+            };
+
+            // 1. Successful sealed Recv from unregistered v1 sender -> unprotected v1 tip.
+            enqueue("r6-v1-ok", &mldsa_v1, b"hello-v1");
+            let r1 = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await;
+            assert!(matches!(&r1, AgentResponse::Received { messages } if messages.len() == 1));
+            assert!(!daemon.peers_by_did.lock().contains_key(&sender_did));
+            let t1 = daemon.webvh_tips.get_record(&sender_did).unwrap();
+            assert!(t1.last_seq == 1 && !t1.protected);
+
+            // 2. Observe v2 (X25519 active, ML-DSA-65 withdrawn) via ObserveWebvhLog OR live Recv.
+            if via_live_recv {
+                *served.lock() = jsonl_v2.clone();
+                daemon.sender_key_cache.lock().remove(&sender_did);
+                enqueue("r6-v2-live-reject", &mldsa_v1, b"stale-after-v2");
+                let r2 = daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Recv {
+                            max_messages: Some(10),
+                        },
+                    )
+                    .await;
+                assert!(matches!(&r2, AgentResponse::Received { messages } if messages.is_empty()));
+            } else {
+                let obs = daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::ObserveWebvhLog {
+                            peer_did: sender_did.clone(),
+                            peer_webvh_log: WebvhLogBundle {
+                                did_jsonl: jsonl_v2.clone(),
+                                witness_json: None,
+                            },
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(&obs, AgentResponse::WebvhLogObserved { retired: true, .. }),
+                    "expected retired=true for unregistered signing withdrawal, got {obs:?}"
+                );
+            }
+            drop(daemon);
+
+            // 3. Restart with directory serving v1 again -> protected v2 tip persists; v1 mail and
+            //    v1 registration BOTH fail closed!
+            *served.lock() = jsonl_v1.clone();
+            let daemon = start(dir.path()).await.unwrap();
+            let t2 = daemon.webvh_tips.get_record(&sender_did).unwrap();
+            assert!(
+                t2.last_seq == 2 && t2.protected && !t2.deactivated && !t2.transport_revoked,
+                "via_live_recv={via_live_recv}: expected protected v2 signing-withdrawal tip, got {t2:?}"
+            );
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::ConnectRelay {
+                            relay_url: relay_url.clone(),
+                        },
+                    )
+                    .await,
+                AgentResponse::RelayConnected { .. }
+            ));
+
+            enqueue("r6-v1-stale-after-restart", &mldsa_v1, b"stale-v1");
+            let r_stale = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&r_stale, AgentResponse::Received { messages } if messages.is_empty()),
+                "via_live_recv={via_live_recv}: stale v1 mail must be rejected after restart"
+            );
+
+            let v1_connect = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: sender_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: Some(
+                            BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                        ),
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v1,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&v1_connect, AgentResponse::Error { code, .. } if code == "webvh_pin_violation"),
+                "via_live_recv={via_live_recv}: v1 registration must fail closed, got {v1_connect:?}"
+            );
+
+            // 4. X25519 remains usable with transport-only v2 Connect, and v3 restoring mldsa_v3 recovers!
+            let v2_transport = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: sender_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: None,
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v2,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&v2_transport, AgentResponse::Connected { .. }),
+                "via_live_recv={via_live_recv}: transport-only v2 Connect must keep X25519 usable, got {v2_transport:?}"
+            );
+
+            *served.lock() = jsonl_v3.clone();
+            let v3_connect = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: sender_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: Some(
+                            BASE64_STANDARD.encode(mldsa_v3.public_key().as_bytes()),
+                        ),
+                        peer_webvh_log: Some(WebvhLogBundle {
+                            did_jsonl: jsonl_v3,
+                            witness_json: None,
+                        }),
+                    },
+                )
+                .await;
+            assert!(matches!(&v3_connect, AgentResponse::Connected { .. }));
+
+            enqueue("r6-v3-recovered", &mldsa_v3, b"recovered-v3");
+            let r_v3 = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&r_v3, AgentResponse::Received { messages } if messages.len() == 1),
+                "via_live_recv={via_live_recv}: verified v3 restoring signer must deliver, got {r_v3:?}"
+            );
+        }
+    }
+
+    /// Round 6 P1 #2 regression:
+    /// Interrupted manual signing-key removal (`webvh_tips.cbor` committed with
+    /// `pending_signing_key_removal = true` paired with unchanged `peers.cbor` carrying old
+    /// `Manual` signer) MUST suppress the stale signer on restart (0 stale-key deliveries),
+    /// preserve independent manual transport, reject manual re-injection of the withdrawn signer,
+    /// and allow verified v3 restoring a new signer to reconcile cleanly.
+    #[tokio::test]
+    async fn interrupted_manual_signing_key_removal_suppresses_stale_signer_on_restart() {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        CustodyIdentity::create_and_persist(
+            &lock,
+            &crate::custody::InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+        drop(lock);
+
+        let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let did_port = did_listener.local_addr().unwrap().port();
+        let x1 = *IdentityKeypair::generate().public_key();
+        let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+        let mldsa_v3 = MlDsa65KeyPair::generate().unwrap();
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2 = PreRotatedUpdateKey::generate();
+        let k3 = PreRotatedUpdateKey::generate();
+        let k4 = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r6-manual"),
+            mldsa_v1.public_key(),
+            x1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+        let mut state2 = e1.state.clone();
+        let keep_ids: HashSet<String> = state2
+            .get("keyAgreement")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(vms) = state2
+            .get_mut("verificationMethod")
+            .and_then(|v| v.as_array_mut())
+        {
+            vms.retain(|vm| {
+                vm.get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| keep_ids.contains(id))
+            });
+        }
+        if let Some(obj) = state2.as_object_mut() {
+            obj.insert("authentication".to_string(), serde_json::json!([]));
+            obj.insert("assertionMethod".to_string(), serde_json::json!([]));
+        }
+        let e2 =
+            create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+        let state3 = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa_v3.public_key(),
+            x1.as_bytes(),
+            None,
+            None,
+            None,
+            &[2, 1],
+        );
+        let e3 =
+            create_update_entry(&e2.version_id, &state3, k3, &k4, "2026-12-08T10:10:00Z").unwrap();
+
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+        let jsonl_v3 = serialize_did_jsonl(&[e1.clone(), e2.clone(), e3]).unwrap();
+
+        let served = Arc::new(Mutex::new(jsonl_v2.clone()));
+        let served_srv = Arc::clone(&served);
+        let _did_srv = tokio::spawn(async move {
+            use axum::{routing::get, Router};
+            let app = Router::new().route(
+                "/agents/r6-manual/did.jsonl",
+                get(move || {
+                    let s = Arc::clone(&served_srv);
+                    async move { s.lock().clone() }
+                }),
+            );
+            let _ = axum::serve(did_listener, app).await;
+        });
+
+        let (relay_url, relay_inbox, _relay_acked) = spawn_sealed_mock_relay().await;
+        fs::write(
+            dir.path().join("policy.toml"),
+            format!("allowed_peers = [\"{peer_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"),
+        )
+        .unwrap();
+        let start = |p: &Path| {
+            let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+            cfg.accept_weak_custody = true;
+            cfg.allow_insecure_local_relay = true;
+            AgentDaemon::start(cfg)
+        };
+        let daemon = start(dir.path()).await.unwrap();
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+
+        // 1. Register a Manual peer with x1 + mldsa_v1 and snapshot pre-removal peers.cbor.
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Connect {
+                        peer_did: peer_did.clone(),
+                        peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                        peer_wire_versions: vec![2, 1],
+                        peer_addr: None,
+                        peer_mlkem768_pub_b64: None,
+                        peer_mldsa65_pub_b64: Some(
+                            BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                        ),
+                        peer_webvh_log: None,
+                    },
+                )
+                .await,
+            AgentResponse::Connected { .. }
+        ));
+        let orig_peers_cbor = fs::read(dir.path().join("peers.cbor")).unwrap();
+
+        // 2. Exercise the REAL interrupted manual signing-key removal path: replace `peers.cbor`
+        //    with a non-empty directory so `webvh_tips.cbor` commits v2 with
+        //    `pending_signing_key_removal = true` and `peers.cbor` rename fails atomically.
+        fs::remove_file(dir.path().join("peers.cbor")).unwrap();
+        fs::create_dir(dir.path().join("peers.cbor")).unwrap();
+        fs::write(dir.path().join("peers.cbor").join("blocker"), b"x").unwrap();
+
+        let obs_fail = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::ObserveWebvhLog {
+                    peer_did: peer_did.clone(),
+                    peer_webvh_log: WebvhLogBundle {
+                        did_jsonl: jsonl_v2.clone(),
+                        witness_json: None,
+                    },
+                },
+            )
+            .await;
+        assert!(
+            matches!(&obs_fail, AgentResponse::Error { code, .. } if code == "persistence_failed"),
+            "peers.cbor rename failure during manual signing-key removal must fail closed, got {obs_fail:?}"
+        );
+        let interrupted_tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+        assert!(
+            interrupted_tip.last_seq == 2
+                && interrupted_tip.protected
+                && interrupted_tip.pending_signing_key_removal
+                && !interrupted_tip.transport_revoked,
+            "production ObserveWebvhLog must persist protected pending_signing_key_removal tip before peers.cbor write, got {interrupted_tip:?}"
+        );
+
+        // Restore the original untouched `peers.cbor` (exact split-crash disk state).
+        fs::remove_dir_all(dir.path().join("peers.cbor")).unwrap();
+        fs::write(dir.path().join("peers.cbor"), &orig_peers_cbor).unwrap();
+        drop(daemon);
+
+        // 3. Restart: startup MUST keep Manual transport intact while suppressing stale mldsa_v1!
+        let daemon = start(dir.path()).await.unwrap();
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).expect("manual transport preserved");
+            assert_eq!(entry.key_source, PeerKeySource::Manual);
+            assert_eq!(entry.x25519_pub.to_bytes(), *x1.as_bytes());
+            assert!(
+                entry.mldsa65_pub.is_none(),
+                "stale manual ML-DSA-65 signer must be suppressed on startup"
+            );
+        }
+        assert!(matches!(
+            daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::ConnectRelay {
+                        relay_url: relay_url.clone(),
+                    },
+                )
+                .await,
+            AgentResponse::RelayConnected { .. }
+        ));
+
+        let (recip_did, recip_x, recip_mlkem) = {
+            let id = daemon.identity.read().await;
+            (
+                id.did().to_string(),
+                id.x25519_public_bytes(),
+                id.mlkem768_public_bytes(),
+            )
+        };
+        let enqueue = |msg_id: &str, signer: &MlDsa65KeyPair, body: &[u8]| {
+            let env = seal_envelope(
+                &peer_did,
+                signer,
+                SealedRecipient {
+                    did: &recip_did,
+                    x25519_pk: &recip_x,
+                    mlkem768_pk: &recip_mlkem,
+                },
+                body,
+                Utc::now().timestamp().max(0) as u64,
+                DEFAULT_SEALED_TTL_SECS,
+            )
+            .unwrap();
+            relay_inbox.lock().push((
+                msg_id.to_string(),
+                peer_did.clone(),
+                BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+            ));
+        };
+
+        // 4. Stale-key sealed mail MUST be rejected (0 delivered)!
+        enqueue("r6-manual-stale", &mldsa_v1, b"stale-manual-signer");
+        let r_stale = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&r_stale, AgentResponse::Received { messages } if messages.is_empty()),
+            "interrupted manual signing-key removal must block stale signer after restart"
+        );
+
+        // 5. Re-injecting stale signer manually MUST fail; unchanged manual transport succeeds!
+        let reinject = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: Some(
+                        BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                    ),
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&reinject, AgentResponse::Error { code, .. } if code == "webvh_key_change_requires_log"),
+            "manual reconnect re-injecting suppressed signer must fail, got {reinject:?}"
+        );
+
+        let manual_transport_ok = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: None,
+                    peer_webvh_log: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(&manual_transport_ok, AgentResponse::Connected { .. }),
+            "unchanged manual transport must stay usable, got {manual_transport_ok:?}"
+        );
+
+        // 6. Verified v3 restoring mldsa_v3 reconciles cleanly and clears pending marker!
+        *served.lock() = jsonl_v3.clone();
+        let v3_ok = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Connect {
+                    peer_did: peer_did.clone(),
+                    peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                    peer_wire_versions: vec![2, 1],
+                    peer_addr: None,
+                    peer_mlkem768_pub_b64: None,
+                    peer_mldsa65_pub_b64: Some(
+                        BASE64_STANDARD.encode(mldsa_v3.public_key().as_bytes()),
+                    ),
+                    peer_webvh_log: Some(WebvhLogBundle {
+                        did_jsonl: jsonl_v3,
+                        witness_json: None,
+                    }),
+                },
+            )
+            .await;
+        assert!(matches!(&v3_ok, AgentResponse::Connected { .. }));
+        let v3_tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+        assert!(v3_tip.last_seq == 3 && !v3_tip.pending_signing_key_removal);
+
+        enqueue("r6-manual-v3-ok", &mldsa_v3, b"reconciled-v3");
+        let r_v3 = daemon
+            .handle_op_with_creds(
+                creds,
+                AgentOp::Recv {
+                    max_messages: Some(10),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&r_v3, AgentResponse::Received { messages } if messages.len() == 1),
+            "verified v3 must deliver after reconciliation, got {r_v3:?}"
+        );
+    }
+
+    /// Round 6 P1 #3 regression:
+    /// Direct `Connect` AND `EnsurePeer` carrying verified v2 (X25519 unchanged, ML-DSA-65
+    /// withdrawn) PLUS stale optional `peer_mldsa65_pub_b64` MUST return `webvh_key_mismatch`
+    /// AND advance disk to v2 with `mldsa65_pub = None` so restarting rejects stale-key mail,
+    /// while transport-only v2 registration (omitting the stale signing pin) succeeds!
+    #[tokio::test]
+    async fn direct_connect_and_ensure_peer_commit_signing_withdrawal_despite_stale_optional_signer(
+    ) {
+        use layr0_core::crypto::sealed::seal_envelope;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+
+        for use_ensure_peer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &crate::custody::InitIdentityOptions {
+                    host: "example.test".to_string(),
+                    path_segments: vec!["agents".to_string(), "daemon".to_string()],
+                    with_legacy_ed25519: true,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+            drop(lock);
+
+            let did_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let did_port = did_listener.local_addr().unwrap().port();
+            let x1 = *IdentityKeypair::generate().public_key();
+            let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+            let k1 = PreRotatedUpdateKey::generate();
+            let k2 = PreRotatedUpdateKey::generate();
+            let k3 = PreRotatedUpdateKey::generate();
+
+            let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+                &format!("did:webvh:{{SCID}}:127.0.0.1%3A{did_port}:agents:r6-rpc"),
+                mldsa_v1.public_key(),
+                x1.as_bytes(),
+                None,
+                None,
+                None,
+                &[2, 1],
+            );
+            let (peer_did, e1, _) =
+                create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None)
+                    .unwrap();
+            let mut state2 = e1.state.clone();
+            let keep_ids: HashSet<String> = state2
+                .get("keyAgreement")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(vms) = state2
+                .get_mut("verificationMethod")
+                .and_then(|v| v.as_array_mut())
+            {
+                vms.retain(|vm| {
+                    vm.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| keep_ids.contains(id))
+                });
+            }
+            if let Some(obj) = state2.as_object_mut() {
+                obj.insert("authentication".to_string(), serde_json::json!([]));
+                obj.insert("assertionMethod".to_string(), serde_json::json!([]));
+            }
+            let e2 = create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z")
+                .unwrap();
+
+            let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+            let jsonl_v2 = serialize_did_jsonl(&[e1, e2]).unwrap();
+
+            let served = Arc::new(Mutex::new(jsonl_v2.clone()));
+            let served_srv = Arc::clone(&served);
+            let _did_srv = tokio::spawn(async move {
+                use axum::{routing::get, Router};
+                let app = Router::new().route(
+                    "/agents/r6-rpc/did.jsonl",
+                    get(move || {
+                        let s = Arc::clone(&served_srv);
+                        async move { s.lock().clone() }
+                    }),
+                );
+                let _ = axum::serve(did_listener, app).await;
+            });
+
+            let (relay_url, relay_inbox, _relay_acked) = spawn_sealed_mock_relay().await;
+            fs::write(
+                dir.path().join("policy.toml"),
+                format!(
+                    "allowed_peers = [\"{peer_did}\"]\nallowed_relay_urls = [\"{relay_url}\"]\n"
+                ),
+            )
+            .unwrap();
+            let start = |p: &Path| {
+                let mut cfg = AgentDaemonConfig::for_state_dir(p.to_path_buf());
+                cfg.accept_weak_custody = true;
+                cfg.allow_insecure_local_relay = true;
+                AgentDaemon::start(cfg)
+            };
+            let daemon = start(dir.path()).await.unwrap();
+            let creds = PeerCredentials {
+                pid: 0,
+                uid: daemon.daemon_uid,
+                gid: 0,
+            };
+
+            // 1. Register verified v1 peer (X25519 + ML-DSA-65).
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: Some(
+                                BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                            ),
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v1,
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await,
+                AgentResponse::Connected { .. }
+            ));
+
+            // 2. Submit verified v2 (X25519 unchanged, ML-DSA-65 withdrawn) + stale optional signer.
+            let stale_resp = if use_ensure_peer {
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::EnsurePeer {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: Some(
+                                BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                            ),
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v2.clone(),
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await
+            } else {
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: Some(
+                                BASE64_STANDARD.encode(mldsa_v1.public_key().as_bytes()),
+                            ),
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v2.clone(),
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await
+            };
+            assert!(
+                matches!(&stale_resp, AgentResponse::Error { code, .. } if code == "webvh_key_mismatch"),
+                "use_ensure_peer={use_ensure_peer}: stale optional signer must return webvh_key_mismatch, got {stale_resp:?}"
+            );
+            drop(daemon);
+
+            // 3. Restart: disk MUST be at v2 with mldsa65_pub cleared so stale-key mail is rejected!
+            let daemon = start(dir.path()).await.unwrap();
+            {
+                let book = daemon.peers_by_did.lock();
+                let entry = book.get(&peer_did).expect("X25519 peer still registered");
+                assert_eq!(entry.last_webvh_seq, Some(2));
+                assert!(
+                    entry.mldsa65_pub.is_none(),
+                    "use_ensure_peer={use_ensure_peer}: withdrawn mldsa65_pub must be cleared on disk"
+                );
+            }
+            let tip = daemon.webvh_tips.get_record(&peer_did).unwrap();
+            assert!(tip.last_seq == 2 && tip.protected);
+
+            assert!(matches!(
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::ConnectRelay {
+                            relay_url: relay_url.clone(),
+                        },
+                    )
+                    .await,
+                AgentResponse::RelayConnected { .. }
+            ));
+            let (recip_did, recip_x, recip_mlkem) = {
+                let id = daemon.identity.read().await;
+                (
+                    id.did().to_string(),
+                    id.x25519_public_bytes(),
+                    id.mlkem768_public_bytes(),
+                )
+            };
+            let env = seal_envelope(
+                &peer_did,
+                &mldsa_v1,
+                SealedRecipient {
+                    did: &recip_did,
+                    x25519_pk: &recip_x,
+                    mlkem768_pk: &recip_mlkem,
+                },
+                b"stale-after-direct-rpc",
+                Utc::now().timestamp().max(0) as u64,
+                DEFAULT_SEALED_TTL_SECS,
+            )
+            .unwrap();
+            relay_inbox.lock().push((
+                "r6-rpc-stale".to_string(),
+                peer_did.clone(),
+                BASE64_STANDARD.encode(env.to_cbor().unwrap()),
+            ));
+            let r_stale = daemon
+                .handle_op_with_creds(
+                    creds,
+                    AgentOp::Recv {
+                        max_messages: Some(10),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(&r_stale, AgentResponse::Received { messages } if messages.is_empty()),
+                "use_ensure_peer={use_ensure_peer}: stale-key sealed mail must be rejected after restart"
+            );
+
+            // 4. Transport-only registration with v2 (no stale signing pin) still succeeds!
+            let transport_ok = if use_ensure_peer {
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::EnsurePeer {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v2,
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await
+            } else {
+                daemon
+                    .handle_op_with_creds(
+                        creds,
+                        AgentOp::Connect {
+                            peer_did: peer_did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(x1.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: Some(WebvhLogBundle {
+                                did_jsonl: jsonl_v2,
+                                witness_json: None,
+                            }),
+                        },
+                    )
+                    .await
+            };
+            assert!(
+                matches!(
+                    &transport_ok,
+                    AgentResponse::Connected { .. }
+                ),
+                "use_ensure_peer={use_ensure_peer}: transport-only v2 registration must succeed, got {transport_ok:?}"
+            );
+        }
     }
 }

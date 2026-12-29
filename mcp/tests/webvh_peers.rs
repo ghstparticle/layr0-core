@@ -17,7 +17,7 @@ use layr0_core::crypto::pq::ML_KEM_768_EK_LEN;
 use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
 use layr0_mcp::tools::{
     handle_tool_call, tool_list, AgentState, DaemonBridge, DaemonEmailStatus,
-    DaemonSignedHttpHeaders, InboxMessage,
+    DaemonSignedHttpHeaders, FetchedWebvhLog, InboxMessage,
 };
 use layr0_sdk::identity_v2::IdentityV2;
 use layr0_sdk::webvh::{compute_jcs_entry_hash, PreRotatedUpdateKey};
@@ -70,6 +70,27 @@ impl DaemonBridge for RecordingBridge {
             mldsa65,
         });
         Box::pin(async move { Ok(json!({ "status": "added", "peer_did": did })) })
+    }
+
+    fn connect_peer_with_pq_keys_and_webvh(
+        &self,
+        did: String,
+        x25519: String,
+        mlkem768: Option<String>,
+        mldsa65: Option<String>,
+        versions: Vec<u16>,
+        addr: Option<String>,
+        _webvh_log: Option<FetchedWebvhLog>,
+    ) -> BridgeFuture<'_, Value> {
+        self.connect_peer_with_pq_keys(did, x25519, mlkem768, mldsa65, versions, addr)
+    }
+
+    fn observe_webvh_log(
+        &self,
+        _peer_did: String,
+        _peer_webvh_log: FetchedWebvhLog,
+    ) -> BridgeFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     fn send_message(&self, did: String, _payload: Vec<u8>) -> BridgeFuture<'_, Value> {
@@ -666,4 +687,132 @@ fn every_peer_did_schema_names_both_methods() {
         })
         .collect();
     assert_eq!(described.len(), 10, "{described:?}");
+}
+
+#[tokio::test]
+async fn witnessed_did_http_500_on_witness_prohibits_x25519_fallback_in_mcp() {
+    use layr0_mcp::tools::resolve_peer_keys;
+    use layr0_sdk::webvh::{
+        create_initial_entry, serialize_did_jsonl, WitnessDescriptor, WitnessParameter,
+    };
+    use layr0_sdk::ValidatedPeerDid;
+
+    let host = Host::start().await;
+    let witness_signer = SigningIdentity::generate();
+    let wp = WitnessParameter {
+        threshold: 1,
+        witnesses: vec![WitnessDescriptor {
+            id: witness_signer.to_did_key(),
+            weight: 1,
+        }],
+    };
+    let x25519 = IdentityKeypair::generate();
+    let k1 = PreRotatedUpdateKey::generate();
+    let k2 = PreRotatedUpdateKey::generate();
+    let state = json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": format!(
+            "did:webvh:{{SCID}}:{}:agents:witnessed-mcp",
+            host.addr.replace(':', "%3A")
+        ),
+    });
+    let (did, entry1, _) = create_initial_entry(&state, k1, &k2, T0, false, Some(wp)).unwrap();
+    let jsonl = serialize_did_jsonl(std::slice::from_ref(&entry1)).unwrap();
+
+    host.serve("/agents/witnessed-mcp/did.jsonl", 200, jsonl);
+    host.serve(
+        "/agents/witnessed-mcp/did-witness.json",
+        500,
+        "witness down",
+    );
+
+    let peer = ValidatedPeerDid::parse(&did).unwrap();
+    let args = json!({
+        "peer_x25519_pub_b64": BASE64_STANDARD.encode(x25519.public_key().as_bytes()),
+    });
+    let err = resolve_peer_keys(&peer, &args, true)
+        .await
+        .err()
+        .expect("HTTP 500 on required did-witness.json must NEVER fall back to caller X25519 pin");
+    assert!(
+        err.contains("witness"),
+        "error should explain required witness fetch failure, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn default_daemon_bridge_rejects_unsupported_webvh_history_instead_of_dropping() {
+    struct MinimalBridge;
+    impl DaemonBridge for MinimalBridge {
+        fn connect_peer(
+            &self,
+            _did: String,
+            _x25519: String,
+            _versions: Vec<u16>,
+            _addr: Option<String>,
+        ) -> BridgeFuture<'_, Value> {
+            Box::pin(async { Ok(json!({ "status": "added" })) })
+        }
+        fn send_message(&self, _did: String, _payload: Vec<u8>) -> BridgeFuture<'_, Value> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn recv_messages(&self, _max: usize) -> BridgeFuture<'_, Vec<InboxMessage>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn sign_http_request(
+            &self,
+            _method: String,
+            _uri: String,
+            _body: Vec<u8>,
+            _ttl_secs: Option<u64>,
+        ) -> BridgeFuture<'_, DaemonSignedHttpHeaders> {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn issue_email_delegation(
+            &self,
+            _mailbox: String,
+            _ttl_secs: u64,
+            _service_did: Option<String>,
+        ) -> BridgeFuture<'_, Vec<u8>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+        fn email_status(&self) -> BridgeFuture<'_, DaemonEmailStatus> {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    let bridge = MinimalBridge;
+    let err = bridge
+        .connect_peer_with_pq_keys_and_webvh(
+            "did:webvh:QmTest:example.test:agents:a".to_string(),
+            BASE64_STANDARD.encode([7u8; 32]),
+            None,
+            None,
+            vec![2],
+            None,
+            Some(FetchedWebvhLog {
+                did_jsonl: "{}".to_string(),
+                witness_json: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("not supported"),
+        "default bridge must fail closed instead of dropping webvh log history: {err}"
+    );
+    let obs_err = bridge
+        .observe_webvh_log(
+            "did:webvh:QmTest:example.test:agents:a".to_string(),
+            FetchedWebvhLog {
+                did_jsonl: "{}".to_string(),
+                witness_json: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        obs_err.contains("not supported"),
+        "default bridge observe_webvh_log must fail closed instead of returning Ok: {obs_err}"
+    );
 }

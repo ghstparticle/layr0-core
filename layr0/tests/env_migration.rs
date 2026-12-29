@@ -246,6 +246,7 @@ async fn agent_socket_seam_ignores_bogus_key_env_and_wraps_untrusted_peer_data()
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -257,6 +258,7 @@ async fn agent_socket_seam_ignores_bogus_key_env_and_wraps_untrusted_peer_data()
             peer_addr: Some(handle_b.listen_addr().to_string()),
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();

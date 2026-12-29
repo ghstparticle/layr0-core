@@ -752,6 +752,7 @@ approval_timeout_secs = 1
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         },
         AgentOp::Send {
             peer_did: "did:webvh:unknown:example.test".into(),
@@ -766,6 +767,7 @@ approval_timeout_secs = 1
             peer_x25519_pub_b64: "not-base64!!!".into(),
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         },
         AgentOp::RecvFrom {
             from_did: "did:webvh:unknown:example.test".into(),

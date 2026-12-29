@@ -18,7 +18,7 @@ concurrency:
 jobs:
   fuzz:
     name: Fuzz all targets (${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false

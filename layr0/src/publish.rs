@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::json;
 
-use layr0_sdk::webvh::{verify_did_log, ParsedWebvhDid};
+use layr0_sdk::webvh::{did_log_requires_witness, verify_did_log, ParsedWebvhDid};
 
 use crate::custody::CustodyIdentity;
 
@@ -203,8 +203,25 @@ pub async fn run_publish(args: PublishArgs) -> Result<PublishResult, String> {
         .ok_or_else(|| format!("{} missing state.id", did_jsonl_path.display()))?;
 
     // Verify full did:webvh cryptographic chain locally before transmitting.
-    let verified = verify_did_log(did, &did_jsonl, None, Utc::now().timestamp())
-        .map_err(|e| format!("local did.jsonl verification failed: {e}"))?;
+    let witness_json = if did_log_requires_witness(&did_jsonl) {
+        let witness_path = state_dir.join("did-witness.json");
+        let raw = fs::read_to_string(&witness_path).map_err(|e| {
+            format!(
+                "local did.jsonl activates witnesses but {} could not be read: {e}",
+                witness_path.display()
+            )
+        })?;
+        Some(raw)
+    } else {
+        None
+    };
+    let verified = verify_did_log(
+        did,
+        &did_jsonl,
+        witness_json.as_deref(),
+        Utc::now().timestamp(),
+    )
+    .map_err(|e| format!("local did.jsonl verification failed: {e}"))?;
     let url = resolve_publish_url(
         verified.did(),
         args.directory.as_deref(),

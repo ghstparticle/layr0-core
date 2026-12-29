@@ -1789,19 +1789,66 @@ async fn p1_1_stale_inline_did_logs_never_bypass_live_deactivation_or_key_rotati
         "expected UNKNOWN_ISSUER on live deactivation, got: {err}"
     );
 
-    // 2. Live server rotates owner DID from #mldsa-1 to #mldsa-2; caller supplies stale genesis inline log
-    // with old #mldsa-1 delegation -> MUST fail closed!
+    // Because `rotated_jsonl` branches from entry 1 (a competing seq=2 fork against the observed
+    // `deactivated_jsonl` tip), the first daemon must reject it fail-closed; test the live key
+    // rotation scenario against a fresh daemon state_dir that has not observed the deactivation fork.
     routes
         .write()
         .unwrap()
         .insert(owner.path.clone(), owner.rotated_jsonl.clone());
-    let rot_err = handle_tool_call(
+    let fork_err = handle_tool_call(
         "layr0_verify_delegation",
         json!({
             "leaf": leaf_old_key,
             "did_logs": [owner.active_jsonl],
         }),
         &mut mcp,
+    )
+    .await
+    .expect_err("competing seq=2 fork after observed deactivation must fail closed");
+    assert!(
+        fork_err.contains("WEBVH_INTEGRITY_ERROR"),
+        "expected WEBVH_INTEGRITY_ERROR on forked history, got: {fork_err}"
+    );
+    handle.shutdown().await;
+
+    // 2. Live server rotates owner DID from #mldsa-1 to #mldsa-2; caller supplies stale genesis inline log
+    // with old #mldsa-1 delegation -> MUST fail closed!
+    let state_dir_rot = TempDir::new().unwrap();
+    let agent_id_rot = setup_daemon_identity(state_dir_rot.path(), "p11-bot-rot", &policy);
+    let leaf_old_key_rot = sign_delegation_v1(
+        &UnsignedDelegationV1 {
+            id: "01JQX7W3K9M2N4P5Q6R7S8T9P3".into(),
+            issuer: owner.did.clone(),
+            subject: agent_id_rot.did().to_string(),
+            scopes: vec![DelegationScopeV1::new("relay:message:*", false)],
+            not_before: now - 60,
+            expires_at: now + 3600,
+            prf: None,
+        },
+        &owner.kp,
+        true,
+    )
+    .unwrap()
+    .to_json_value();
+    let mut cfg_rot = AgentDaemonConfig::for_state_dir(state_dir_rot.path().to_path_buf());
+    cfg_rot.accept_weak_custody = true;
+    cfg_rot.allow_insecure_local_relay = true;
+    let handle_rot = AgentDaemon::start(cfg_rot)
+        .await
+        .unwrap()
+        .spawn_serving()
+        .await
+        .unwrap();
+    let mut mcp_rot = mcp_state_for_socket(handle_rot.socket_path());
+
+    let rot_err = handle_tool_call(
+        "layr0_verify_delegation",
+        json!({
+            "leaf": leaf_old_key_rot,
+            "did_logs": [owner.active_jsonl],
+        }),
+        &mut mcp_rot,
     )
     .await
     .expect_err("stale active inline log must NEVER bypass live key rotation");
@@ -1817,7 +1864,7 @@ async fn p1_1_stale_inline_did_logs_never_bypass_live_deactivation_or_key_rotati
         &UnsignedDelegationV1 {
             id: "01JQX7W3K9M2N4P5Q6R7S8T9P2".into(),
             issuer: owner.did.clone(),
-            subject: agent_id.did().to_string(),
+            subject: agent_id_rot.did().to_string(),
             scopes: vec![DelegationScopeV1::new("relay:message:*", false)],
             not_before: now - 60,
             expires_at: now + 3600,
@@ -1831,13 +1878,13 @@ async fn p1_1_stale_inline_did_logs_never_bypass_live_deactivation_or_key_rotati
     let ok = handle_tool_call(
         "layr0_verify_delegation",
         json!({ "leaf": leaf_rotated_key }),
-        &mut mcp,
+        &mut mcp_rot,
     )
     .await
     .expect("delegation signed with rotated live key must verify");
     assert_eq!(ok["valid"], true);
 
-    handle.shutdown().await;
+    handle_rot.shutdown().await;
     did_task.abort();
 }
 

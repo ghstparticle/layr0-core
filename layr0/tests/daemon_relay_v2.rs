@@ -879,6 +879,7 @@ async fn allowed_peers_policy_enforced_consistently_on_udp_and_relay() {
             peer_addr: Some("127.0.0.1:9999".to_string()),
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -896,6 +897,7 @@ async fn allowed_peers_policy_enforced_consistently_on_udp_and_relay() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -913,6 +915,7 @@ async fn allowed_peers_policy_enforced_consistently_on_udp_and_relay() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -1051,6 +1054,7 @@ async fn simultaneous_open_glare_and_responder_sends_first_converges_cleanly() {
         peer_addr: None,
         peer_mlkem768_pub_b64: None,
         peer_mldsa65_pub_b64: None,
+        peer_webvh_log: None,
     };
     let op_b = AgentOp::Connect {
         peer_did: did_a.clone(),
@@ -1059,6 +1063,7 @@ async fn simultaneous_open_glare_and_responder_sends_first_converges_cleanly() {
         peer_addr: None,
         peer_mlkem768_pub_b64: None,
         peer_mldsa65_pub_b64: None,
+        peer_webvh_log: None,
     };
     let (res_a, res_b) = tokio::join!(client_a.call(&op_a), client_b.call(&op_b));
     assert!(matches!(res_a.unwrap(), AgentResponse::Connected { .. }));
@@ -1388,6 +1393,7 @@ async fn p1_105_legitimate_unread_messages_do_not_starve_new_peer_handshake() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -1399,6 +1405,7 @@ async fn p1_105_legitimate_unread_messages_do_not_starve_new_peer_handshake() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -1433,6 +1440,7 @@ async fn p1_105_legitimate_unread_messages_do_not_starve_new_peer_handshake() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -1444,6 +1452,7 @@ async fn p1_105_legitimate_unread_messages_do_not_starve_new_peer_handshake() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -1639,6 +1648,7 @@ async fn p2_2_multi_fragment_envelopes_stay_unacked_until_full_reassembly() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -1939,6 +1949,7 @@ async fn p2_3_http_429_on_ack_preserves_queued_messages_and_caps_ack_bursts() {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -2799,6 +2810,7 @@ async fn p2_r2_batch_ack_404_and_405_fall_back_to_single_ack() {
                 peer_addr: None,
                 peer_mlkem768_pub_b64: None,
                 peer_mldsa65_pub_b64: None,
+                peer_webvh_log: None,
             })
             .await
             .unwrap();
@@ -3110,6 +3122,7 @@ async fn sealed_pq_v1_offline_and_daemon_restart_durability_over_relay() {
                 peer_addr: None,
                 peer_mlkem768_pub_b64: Some(alice.mlkem768_b64.clone()),
                 peer_mldsa65_pub_b64: Some(alice.mldsa65_b64.clone()),
+                peer_webvh_log: None,
             })
             .await
             .unwrap();
@@ -3384,6 +3397,7 @@ async fn sealed_pq_v1_cross_restart_replay_rejected_and_audited() {
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -3789,6 +3803,7 @@ async fn sealed_pq_v1_adversarial_forged_swapped_corrupted_unauthorized() {
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -3825,6 +3840,7 @@ async fn sealed_pq_v1_adversarial_forged_swapped_corrupted_unauthorized() {
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(alice.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(alice.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -3946,6 +3962,7 @@ async fn p1_3_background_poller_does_not_drain_or_ack_sealed_pq_v1_before_recv_p
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(alice.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(alice.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -3971,6 +3988,7 @@ async fn p1_3_background_poller_does_not_drain_or_ack_sealed_pq_v1_before_recv_p
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -4141,6 +4159,7 @@ async fn p1_4_peers_cbor_startup_restore_enforces_policy_allowed_peers() {
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(alice.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(alice.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -4211,6 +4230,7 @@ async fn p1_4_peers_cbor_startup_restore_enforces_policy_allowed_peers() {
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap()
@@ -4400,6 +4420,7 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
         peer_addr: None,
         peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
         peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+        peer_webvh_log: None,
     };
     let (alice_conn, bob_conn) = tokio::join!(alice_client.call(&alice_connect_op), async {
         wait_for_session_setup(&relay_server, &alice.did, &bob.did).await;
@@ -4411,6 +4432,7 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
                 peer_addr: None,
                 peer_mlkem768_pub_b64: Some(alice.mlkem768_b64.clone()),
                 peer_mldsa65_pub_b64: Some(alice.mldsa65_b64.clone()),
+                peer_webvh_log: None,
             })
             .await
     },);
@@ -4574,6 +4596,7 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap()
@@ -4617,6 +4640,7 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(bob.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(bob.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();
@@ -4678,6 +4702,7 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_addr: None,
             peer_mlkem768_pub_b64: Some(alice.mlkem768_b64.clone()),
             peer_mldsa65_pub_b64: Some(alice.mldsa65_b64.clone()),
+            peer_webvh_log: None,
         })
         .await
         .unwrap();

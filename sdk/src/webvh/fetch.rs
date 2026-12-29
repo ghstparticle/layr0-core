@@ -11,38 +11,82 @@ use thiserror::Error;
 
 use crate::error::SdkError;
 use crate::peer_did::ValidatedPeerDid;
-use crate::transport::{bounded_body, install_pq_tls_provider};
-use crate::webvh::{verify_did_log, VerifiedDidLog};
+use crate::transport::{bounded_body_typed, install_pq_tls_provider, BoundedBodyError};
+use crate::webvh::{did_log_requires_witness, verify_did_log, VerifiedDidLog};
 
 const MAX_DID_LOG_BYTES: usize = 256 * 1024;
+const MAX_DID_WITNESS_BYTES: usize = MAX_DID_LOG_BYTES;
 const MAX_DID_LOG_ENTRIES: usize = 100;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a peer's log could not be used.
 ///
-/// The variants separate "nothing was learned" from "the answer was bad", because a caller
-/// holding pinned keys may proceed in the first case and must not in the second.
+/// The variants separate "nothing was learned" from "the answer was bad or witness-gated",
+/// because a caller holding pinned keys may proceed only when `did.jsonl` itself could not be
+/// reached, and MUST fail closed on invalid logs or any failure to fetch required witness proofs.
 #[derive(Debug, Error)]
 pub enum DidLogFetchError {
     /// Local policy refused the target. No request was sent.
     #[error("did:webvh log fetch refused: {0}")]
     Blocked(String),
-    /// The host could not be reached, or answered with a server error.
+    /// The host could not be reached, or answered with a server error while fetching `did.jsonl`.
     #[error("did:webvh log unavailable: {0}")]
     Unavailable(String),
+    /// `did.jsonl` declared an active witness policy, and fetching the required sibling
+    /// `did-witness.json` hit a transient network/timeout/5xx error.
+    /// Callers MUST NOT fall back to pinned/embedded keys, but MAY leave inbound mail
+    /// unacknowledged for bounded retry.
+    #[error("did:webvh required witness temporarily unavailable: {0}")]
+    WitnessUnavailable(String),
+    /// `did.jsonl` declared an active witness policy, and fetching the required sibling
+    /// `did-witness.json` failed permanently (404, 4xx, non-200 2xx, redirect, oversize, non-UTF-8).
+    /// Callers MUST fail closed and MUST NOT fall back to caller-supplied or embedded keys.
+    #[error("did:webvh required witness fetch failed: {0}")]
+    WitnessFetchFailed(String),
     /// The host answered, and the answer is not an active, verifiable log for this DID.
     #[error("did:webvh log rejected: {0}")]
     Invalid(String),
 }
 
+impl DidLogFetchError {
+    /// Return `true` when falling back to pinned, cached, or embedded keys is prohibited.
+    ///
+    /// Both invalid/tampered/deactivated logs AND any failure (transient or permanent)
+    /// fetching a required `did-witness.json` forbid key fallback.
+    pub fn prohibits_fallback(&self) -> bool {
+        matches!(
+            self,
+            Self::Invalid(_) | Self::WitnessFetchFailed(_) | Self::WitnessUnavailable(_)
+        )
+    }
+
+    /// Return `true` when the failure is a transient transport/timeout/5xx outage that may
+    /// succeed on retry (without ever permitting key fallback when `prohibits_fallback()` is true).
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unavailable(_) | Self::WitnessUnavailable(_))
+    }
+}
+
 impl From<DidLogFetchError> for SdkError {
     fn from(e: DidLogFetchError) -> Self {
         match e {
-            DidLogFetchError::Invalid(_) => SdkError::InvalidAgentCard(e.to_string()),
+            DidLogFetchError::Invalid(_)
+            | DidLogFetchError::WitnessFetchFailed(_)
+            | DidLogFetchError::WitnessUnavailable(_) => SdkError::InvalidAgentCard(e.to_string()),
             _ => SdkError::DaemonError(e.to_string()),
         }
     }
+}
+
+/// A verified `did:webvh` log together with the exact raw `did.jsonl` (and optional
+/// `did-witness.json`) payloads that verified it, so a custody daemon can independently
+/// re-verify and bind derived keys and log-tip pins atomically.
+#[derive(Clone, Debug)]
+pub struct FetchedDidLog {
+    pub log: VerifiedDidLog,
+    pub did_jsonl: String,
+    pub witness_json: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +97,13 @@ struct LogTarget {
     loopback: bool,
 }
 
+/// Derive the sibling `did-witness.json` URL from an already-validated `did.jsonl` URL
+/// by strictly replacing the trailing `/did.jsonl` path segment.
+pub fn derive_sibling_witness_url(did_log_url: &str) -> Option<String> {
+    let prefix = did_log_url.strip_suffix("/did.jsonl")?;
+    Some(format!("{prefix}/did-witness.json"))
+}
+
 /// Map a DID to its log URL, applying the host policy.
 fn log_target(did: &ValidatedPeerDid, allow_loopback_http: bool) -> Result<LogTarget, String> {
     let parsed = did.as_webvh().ok_or("not a did:webvh")?;
@@ -61,8 +112,9 @@ fn log_target(did: &ValidatedPeerDid, allow_loopback_http: bool) -> Result<LogTa
     // `0x7f.1` and `2130706433` into the IPv4 address they denote.
     let url = reqwest::Url::parse(&https_url).map_err(|e| format!("invalid log URL: {e}"))?;
     let host = url.host_str().ok_or("log URL has no host")?.to_string();
+    let host_ip_str = host.trim_start_matches('[').trim_end_matches(']');
     let port = url.port_or_known_default().unwrap_or(443);
-    match host.parse::<IpAddr>() {
+    match host_ip_str.parse::<IpAddr>() {
         Ok(ip) if ip.is_loopback() && allow_loopback_http => Ok(LogTarget {
             url: https_url.replacen("https://", "http://", 1),
             host,
@@ -102,18 +154,36 @@ async fn resolve_public(target: &LogTarget) -> Result<Vec<SocketAddr>, DidLogFet
     Ok(addrs)
 }
 
-/// Fetch and verify the log for `did`, requiring an active DID.
+/// Fetch and cryptographically verify the log for `did`, lazily fetching sibling
+/// `did-witness.json` when any log entry activates `parameters.witness`.
 ///
 /// HTTPS with TLS 1.3, no proxy, no redirects, 256 KiB and 100 entries at most. DNS answers
-/// must all be public, and the connection is pinned to them. A log with an active witness
-/// policy is rejected because witness proofs are not fetched here.
+/// must all be public, and the connection is pinned to them. Unwitnessed logs make zero extra
+/// HTTP requests.
+///
+/// Returns both active and deactivated logs so historical verification callers (such as
+/// delegation chains) can observe deactivation fail-closed. Callers requiring a live peer
+/// should use [`fetch_active_did_log`].
 ///
 /// `allow_loopback_http` permits plain HTTP to a loopback IP address and nothing else. It
 /// exists for local tests; production callers pass `false`.
-pub async fn fetch_active_did_log(
+pub async fn fetch_verified_did_log(
     did: &ValidatedPeerDid,
     allow_loopback_http: bool,
 ) -> Result<VerifiedDidLog, DidLogFetchError> {
+    fetch_verified_did_log_with_raw(did, allow_loopback_http)
+        .await
+        .map(|f| f.log)
+}
+
+/// Like [`fetch_verified_did_log`], returning the exact raw `did.jsonl` and optional
+/// `did-witness.json` alongside the verified log (including deactivated logs so daemon-backed
+/// clients can forward verified disabling evidence to the custody daemon before returning an
+/// eligibility error).
+pub async fn fetch_verified_did_log_with_raw(
+    did: &ValidatedPeerDid,
+    allow_loopback_http: bool,
+) -> Result<FetchedDidLog, DidLogFetchError> {
     let target = log_target(did, allow_loopback_http).map_err(DidLogFetchError::Blocked)?;
 
     install_pq_tls_provider();
@@ -132,34 +202,155 @@ pub async fn fetch_active_did_log(
         .build()
         .map_err(|e| DidLogFetchError::Unavailable(format!("HTTP client: {e}")))?;
 
-    let response = client
-        .get(&target.url)
-        .header("Accept", "application/jsonl+json, text/plain")
-        .send()
-        .await
-        .map_err(|e| DidLogFetchError::Unavailable(format!("request failed: {e}")))?;
-    let status = response.status();
-    if status.is_server_error() {
-        return Err(DidLogFetchError::Unavailable(format!("HTTP {status}")));
-    }
-    if !status.is_success() {
-        return Err(DidLogFetchError::Invalid(format!("HTTP {status}")));
-    }
-    let raw = bounded_body(response, MAX_DID_LOG_BYTES, "did.jsonl")
-        .await
-        .map_err(|e| DidLogFetchError::Invalid(e.to_string()))?;
-    let jsonl = String::from_utf8(raw)
-        .map_err(|_| DidLogFetchError::Invalid("did.jsonl is not UTF-8".into()))?;
+    let jsonl = fetch_bounded_utf8(
+        &client,
+        &target.url,
+        "application/jsonl+json, text/plain",
+        MAX_DID_LOG_BYTES,
+        "did.jsonl",
+    )
+    .await?;
 
-    let did = did.as_str().to_string();
-    // Verification hashes and checks signatures for every entry; keep it off the async workers.
-    tokio::task::spawn_blocking(move || verify_active(&did, &jsonl))
+    if jsonl.lines().filter(|l| !l.trim().is_empty()).count() > MAX_DID_LOG_ENTRIES {
+        return Err(DidLogFetchError::Invalid(format!(
+            "more than {MAX_DID_LOG_ENTRIES} entries"
+        )));
+    }
+
+    let witness_json = if did_log_requires_witness(&jsonl) {
+        let witness_url = derive_sibling_witness_url(&target.url).ok_or_else(|| {
+            DidLogFetchError::WitnessFetchFailed(
+                "cannot derive sibling did-witness.json URL from did.jsonl URL".into(),
+            )
+        })?;
+        // Once `did.jsonl` declares an active witness policy, ANY failure retrieving the
+        // required sibling `did-witness.json` prohibits key fallback, while preserving the
+        // distinction between transient outages (5xx/timeout -> `WitnessUnavailable`, retryable)
+        // and permanent rejections (404/201/302/oversize -> `WitnessFetchFailed`).
+        let raw_witness = fetch_bounded_utf8(
+            &client,
+            &witness_url,
+            "application/json",
+            MAX_DID_WITNESS_BYTES,
+            "did-witness.json",
+        )
         .await
-        .map_err(|e| DidLogFetchError::Invalid(format!("verification aborted: {e}")))?
-        .map_err(DidLogFetchError::Invalid)
+        .map_err(|e| match e {
+            DidLogFetchError::Unavailable(m) => DidLogFetchError::WitnessUnavailable(m),
+            other => DidLogFetchError::WitnessFetchFailed(other.to_string()),
+        })?;
+        Some(raw_witness)
+    } else {
+        None
+    };
+
+    let did_str = did.as_str().to_string();
+    let jsonl_for_verify = jsonl.clone();
+    let witness_for_verify = witness_json.clone();
+    // Verification hashes and checks signatures for every entry; keep it off the async workers.
+    let log = tokio::task::spawn_blocking(move || {
+        verify_log(&did_str, &jsonl_for_verify, witness_for_verify.as_deref())
+    })
+    .await
+    .map_err(|e| DidLogFetchError::Invalid(format!("verification aborted: {e}")))?
+    .map_err(DidLogFetchError::Invalid)?;
+
+    Ok(FetchedDidLog {
+        log,
+        did_jsonl: jsonl,
+        witness_json,
+    })
 }
 
-fn verify_active(did: &str, jsonl: &str) -> Result<VerifiedDidLog, String> {
+async fn fetch_bounded_utf8(
+    client: &reqwest::Client,
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, DidLogFetchError> {
+    let response = client
+        .get(url)
+        .header("Accept", accept)
+        .send()
+        .await
+        .map_err(|e| DidLogFetchError::Unavailable(format!("{label} request failed: {e}")))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(DidLogFetchError::Invalid(format!(
+            "{label} returned forbidden redirect HTTP {status}"
+        )));
+    }
+    if status.is_server_error() {
+        return Err(DidLogFetchError::Unavailable(format!(
+            "{label} HTTP {status}"
+        )));
+    }
+    if status != reqwest::StatusCode::OK {
+        return Err(DidLogFetchError::Invalid(format!(
+            "{label} HTTP {status} (expected 200 OK)"
+        )));
+    }
+    let raw = bounded_body_typed(response, max_bytes, label)
+        .await
+        .map_err(|e| match e {
+            BoundedBodyError::Transport(msg) => DidLogFetchError::Unavailable(msg),
+            BoundedBodyError::Oversized(msg) => DidLogFetchError::Invalid(msg),
+        })?;
+    String::from_utf8(raw).map_err(|_| DidLogFetchError::Invalid(format!("{label} is not UTF-8")))
+}
+
+/// Fetch and verify the log for `did`, requiring an active DID.
+///
+/// HTTPS with TLS 1.3, no proxy, no redirects, exact HTTP 200 OK, 256 KiB and 100 entries at most.
+/// DNS answers must all be public, and the connection is pinned to them. When the log activates
+/// `parameters.witness`, the sibling `did-witness.json` is fetched lazily under the same
+/// SSRF, TLS, redirect, and size-cap guards; unwitnessed logs make zero extra HTTP requests.
+///
+/// `allow_loopback_http` permits plain HTTP to a loopback IP address and nothing else. It
+/// exists for local tests; production callers pass `false`.
+pub async fn fetch_active_did_log(
+    did: &ValidatedPeerDid,
+    allow_loopback_http: bool,
+) -> Result<VerifiedDidLog, DidLogFetchError> {
+    fetch_active_did_log_with_raw(did, allow_loopback_http)
+        .await
+        .map(|f| f.log)
+}
+
+/// Like [`fetch_active_did_log`], returning the exact raw `did.jsonl` and optional
+/// `did-witness.json` alongside the verified log.
+pub async fn fetch_active_did_log_with_raw(
+    did: &ValidatedPeerDid,
+    allow_loopback_http: bool,
+) -> Result<FetchedDidLog, DidLogFetchError> {
+    let fetched = fetch_verified_did_log_with_raw(did, allow_loopback_http).await?;
+    let did_str = did.as_str();
+    if fetched.log.is_deactivated() {
+        return Err(DidLogFetchError::Invalid(format!(
+            "DID '{did_str}' is deactivated"
+        )));
+    }
+    // A portable log verifies for every DID it has ever carried. Only the current one is live.
+    let current = fetched
+        .log
+        .latest_document()
+        .get("id")
+        .and_then(|v| v.as_str());
+    if current != Some(did_str) {
+        return Err(DidLogFetchError::Invalid(format!(
+            "DID '{did_str}' has moved to '{}'",
+            current.unwrap_or("")
+        )));
+    }
+    Ok(fetched)
+}
+
+fn verify_log(
+    did: &str,
+    jsonl: &str,
+    witness_json: Option<&str>,
+) -> Result<VerifiedDidLog, String> {
     if jsonl.lines().filter(|l| !l.trim().is_empty()).count() > MAX_DID_LOG_ENTRIES {
         return Err(format!("more than {MAX_DID_LOG_ENTRIES} entries"));
     }
@@ -167,19 +358,7 @@ fn verify_active(did: &str, jsonl: &str) -> Result<VerifiedDidLog, String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "system clock is before 1970")?
         .as_secs() as i64;
-    let log = verify_did_log(did, jsonl, None, now).map_err(|e| e.to_string())?;
-    if log.is_deactivated() {
-        return Err(format!("DID '{did}' is deactivated"));
-    }
-    // A portable log verifies for every DID it has ever carried. Only the current one is live.
-    let current = log.latest_document().get("id").and_then(|v| v.as_str());
-    if current != Some(did) {
-        return Err(format!(
-            "DID '{did}' has moved to '{}'",
-            current.unwrap_or("")
-        ));
-    }
-    Ok(log)
+    verify_did_log(did, jsonl, witness_json, now).map_err(|e| e.to_string())
 }
 
 /// Return `true` iff `ip` is a globally routable public address (rejecting loopback, RFC 1918

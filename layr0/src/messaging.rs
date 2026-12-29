@@ -17,14 +17,14 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use layr0_mcp::tools::{
-    config_dir, load_blocklist_at, resolve_directory_url, resolve_peer_keys, same_peer,
-    stored_trust_level, wrap_untrusted_peer_data,
+    config_dir, load_blocklist_at, resolve_directory_url, resolve_peer_keys_with_evidence,
+    same_peer, stored_trust_level, wrap_untrusted_peer_data,
 };
 use layr0_sdk::directory::DirectoryClient;
 use layr0_sdk::peer_did::ValidatedPeerDid;
 use layr0_sdk::WakeMode;
 
-use crate::agent::ops::{AgentOp, AgentResponse, DaemonInboxMessage};
+use crate::agent::ops::{AgentOp, AgentResponse, DaemonInboxMessage, WebvhLogBundle};
 use crate::agent::relay_http::{normalize_relay_origin, DEFAULT_MANAGED_RELAY_URL};
 use crate::agent::socket::AgentClient;
 use crate::cli::{AskArgs, DaemonArgs, SendArgs, WaitArgs};
@@ -254,13 +254,29 @@ async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
         "peer_mlkem768_pub_b64": args.pin_mlkem768,
         "peer_mldsa65_pub_b64": args.pin_mldsa65,
     });
-    let keys = resolve_peer_keys(&peer, &pins, args.allow_insecure_local_did)
-        .await
-        .map_err(|e| {
-            e.replace("peer_x25519_pub_b64", "--pin-x25519")
-                .replace("peer_mlkem768_pub_b64", "--pin-mlkem768")
-                .replace("peer_mldsa65_pub_b64", "--pin-mldsa65")
-        })?;
+    let keys =
+        match resolve_peer_keys_with_evidence(&peer, &pins, args.allow_insecure_local_did).await {
+            Ok(keys) => keys,
+            Err(err) => {
+                if let Some(disabling_log) = err.disabling_webvh_log {
+                    daemon
+                        .call(&AgentOp::ObserveWebvhLog {
+                            peer_did: peer.as_str().to_string(),
+                            peer_webvh_log: WebvhLogBundle {
+                                did_jsonl: disabling_log.did_jsonl,
+                                witness_json: disabling_log.witness_json,
+                            },
+                        })
+                        .await?;
+                }
+                return Err(err
+                    .message
+                    .replace("peer_x25519_pub_b64", "--pin-x25519")
+                    .replace("peer_mlkem768_pub_b64", "--pin-mlkem768")
+                    .replace("peer_mldsa65_pub_b64", "--pin-mldsa65")
+                    .into());
+            }
+        };
     if let Some(warning) = keys.report["warning"].as_str() {
         eprintln!("layr0: warning: {}", sanitize_terminal_str(warning));
     }
@@ -274,6 +290,10 @@ async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
             peer_x25519_pub_b64: BASE64_STANDARD.encode(keys.x25519),
             peer_mlkem768_pub_b64: keys.mlkem768_b64,
             peer_mldsa65_pub_b64: keys.mldsa65_b64,
+            peer_webvh_log: keys.webvh_log.map(|l| WebvhLogBundle {
+                did_jsonl: l.did_jsonl,
+                witness_json: l.witness_json,
+            }),
         })
         .await?;
     Ok(OpenPeer {

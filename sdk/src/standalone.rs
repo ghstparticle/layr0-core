@@ -50,7 +50,7 @@ const MAX_UDP_DATAGRAM: usize = 65_507;
 /// loss-prone) and stays under macOS's default `net.inet.udp.maxdgram` (9216).
 /// Payloads above `MAX_FRAGMENTS (1024) * (1400 - 36)` ≈ 1.3 MiB fail cleanly
 /// with `MessageTooLarge`.
-const UDP_FRAGMENT_BUDGET: usize = 1400;
+pub const UDP_FRAGMENT_BUDGET: usize = 1400;
 
 /// Per-packet budget the relay send path fragments to (W2 follow-up to B3,
 /// GHST-1165). The relay is a stream transport, but not an unbounded one: the

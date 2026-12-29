@@ -27,7 +27,7 @@ use layr0_sdk::delegation_v1::{
 use layr0_sdk::directory::DirectoryClient;
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
 use layr0_sdk::standalone::{StandaloneAgent, RELAY_FRAGMENT_BUDGET};
-use layr0_sdk::webvh::{fetch_active_did_log, DidLogFetchError};
+use layr0_sdk::webvh::fetch_verified_did_log_with_raw;
 use layr0_sdk::ws_relay::WsRelayClient;
 use layr0_sdk::ValidatedPeerDid;
 
@@ -158,6 +158,52 @@ pub trait DaemonBridge: Send + Sync {
                 Err("PQ peer key pinning is not supported by this daemon bridge".to_string())
             })
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_peer_with_pq_keys_and_webvh(
+        &self,
+        peer_did: String,
+        peer_x25519_pub_b64: String,
+        peer_mlkem768_pub_b64: Option<String>,
+        peer_mldsa65_pub_b64: Option<String>,
+        peer_wire_versions: Vec<u16>,
+        peer_addr: Option<String>,
+        peer_webvh_log: Option<FetchedWebvhLog>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        if peer_webvh_log.is_some() {
+            return Box::pin(async {
+                Err(
+                    "verified did:webvh log pinning is not supported by this daemon bridge"
+                        .to_string(),
+                )
+            });
+        }
+        self.connect_peer_with_pq_keys(
+            peer_did,
+            peer_x25519_pub_b64,
+            peer_mlkem768_pub_b64,
+            peer_mldsa65_pub_b64,
+            peer_wire_versions,
+            peer_addr,
+        )
+    }
+
+    /// Submit a verified disabling `did:webvh` log bundle (deactivation, final X25519
+    /// withdrawal, or final ML-DSA-65 signing-key withdrawal) to the custody daemon so any known
+    /// or quarantined peer registration is durably updated/retired before the client returns an
+    /// eligibility error (P1 #1).
+    fn observe_webvh_log(
+        &self,
+        _peer_did: String,
+        _peer_webvh_log: FetchedWebvhLog,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async {
+            Err(
+                "verified did:webvh log observation is not supported by this daemon bridge"
+                    .to_string(),
+            )
+        })
     }
 
     fn send_message(
@@ -1210,11 +1256,23 @@ pub fn stored_trust_level(did: &str) -> &'static str {
     }
 }
 
+/// Raw verified `did:webvh` log bundle forwarded to the custody daemon so the daemon
+/// cryptographically verifies the log itself and binds derived keys and log-tip pins atomically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedWebvhLog {
+    pub did_jsonl: String,
+    pub witness_json: Option<String>,
+}
+
 /// Public keys for opening a session with a peer, base64-encoded for the custody daemon.
 pub struct PeerKeys {
     pub x25519: [u8; 32],
     pub mlkem768_b64: Option<String>,
     pub mldsa65_b64: Option<String>,
+    /// Verified `did:webvh` log payloads (`did.jsonl` + optional `did-witness.json`) when keys
+    /// were resolved from a live `did.jsonl` log, forwarded to the daemon for independent
+    /// verification, key binding, and monotonic log-tip pinning.
+    pub webvh_log: Option<FetchedWebvhLog>,
     /// Where each key came from, plus any warning. Returned to the caller as `peer_keys`.
     pub report: Value,
 }
@@ -1230,6 +1288,25 @@ fn pinned_key_arg(args: &Value, field: &str, len: usize) -> Result<Option<Vec<u8
     match BASE64_STANDARD.decode(b64.trim()) {
         Ok(raw) if raw.len() == len => Ok(Some(raw)),
         _ => Err(format!("{field} must be base64 of exactly {len} bytes")),
+    }
+}
+
+/// Error returned by [`resolve_peer_keys_with_evidence`], optionally carrying a
+/// cryptographically verified disabling `did:webvh` log bundle (deactivation or final X25519
+/// withdrawal) that daemon-backed clients MUST submit via `ObserveWebvhLog` before returning
+/// the eligibility error.
+#[derive(Debug)]
+pub struct PeerKeyResolutionError {
+    pub message: String,
+    pub disabling_webvh_log: Option<FetchedWebvhLog>,
+}
+
+impl PeerKeyResolutionError {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            disabling_webvh_log: None,
+        }
     }
 }
 
@@ -1253,9 +1330,27 @@ pub async fn resolve_peer_keys(
     args: &Value,
     allow_insecure_local_did: bool,
 ) -> Result<PeerKeys, String> {
-    let mut x25519 = pinned_key_arg(args, "peer_x25519_pub_b64", 32)?;
-    let mut mlkem768 = pinned_key_arg(args, "peer_mlkem768_pub_b64", ML_KEM_768_EK_LEN)?;
-    let mut mldsa65 = pinned_key_arg(args, "peer_mldsa65_pub_b64", ML_DSA_65_PK_LEN)?;
+    resolve_peer_keys_with_evidence(peer, args, allow_insecure_local_did)
+        .await
+        .map_err(|e| e.message)
+}
+
+/// Like [`resolve_peer_keys`], preserving the verified raw `did.jsonl` and optional
+/// `did-witness.json` when a peer's log verified cleanly but disabled transport eligibility
+/// (DID deactivation or withdrawal of all X25519 keys) so daemon-backed callers can commit the
+/// retirement before surfacing the error.
+pub async fn resolve_peer_keys_with_evidence(
+    peer: &ValidatedPeerDid,
+    args: &Value,
+    allow_insecure_local_did: bool,
+) -> Result<PeerKeys, PeerKeyResolutionError> {
+    let mut x25519 =
+        pinned_key_arg(args, "peer_x25519_pub_b64", 32).map_err(PeerKeyResolutionError::plain)?;
+    let mut mlkem768 = pinned_key_arg(args, "peer_mlkem768_pub_b64", ML_KEM_768_EK_LEN)
+        .map_err(PeerKeyResolutionError::plain)?;
+    let mut mldsa65 = pinned_key_arg(args, "peer_mldsa65_pub_b64", ML_DSA_65_PK_LEN)
+        .map_err(PeerKeyResolutionError::plain)?;
+    let mut webvh_log: Option<FetchedWebvhLog> = None;
     let source = |pin: &Option<Vec<u8>>| if pin.is_some() { "pinned" } else { "absent" };
     let mut report = json!({
         "x25519": source(&x25519),
@@ -1266,18 +1361,58 @@ pub async fn resolve_peer_keys(
 
     if !peer.is_webvh() {
         if x25519.is_none() {
-            x25519 = Some(did_key_x25519(peer.as_str())?.to_vec());
+            x25519 = Some(
+                did_key_x25519(peer.as_str())
+                    .map_err(PeerKeyResolutionError::plain)?
+                    .to_vec(),
+            );
             report["x25519"] = json!("did_key");
         }
     } else if !all_pinned {
-        match fetch_active_did_log(peer, allow_insecure_local_did).await {
-            Ok(log) => {
+        match fetch_verified_did_log_with_raw(peer, allow_insecure_local_did).await {
+            Ok(fetched) => {
+                let log = &fetched.log;
+                let current_id = log.latest_document().get("id").and_then(|v| v.as_str());
+                if current_id != Some(peer.as_str()) {
+                    return Err(PeerKeyResolutionError::plain(format!(
+                        "did:webvh log rejected: DID '{peer}' has moved to '{}'",
+                        current_id.unwrap_or("")
+                    )));
+                }
+                let raw_bundle = FetchedWebvhLog {
+                    did_jsonl: fetched.did_jsonl,
+                    witness_json: fetched.witness_json,
+                };
+                if log.is_deactivated() {
+                    return Err(PeerKeyResolutionError {
+                        message: format!("did:webvh log rejected: DID '{peer}' is deactivated"),
+                        disabling_webvh_log: Some(raw_bundle),
+                    });
+                }
+                let active_x25519 = log.current_x25519_keys();
+                if active_x25519.is_empty() {
+                    return Err(PeerKeyResolutionError {
+                        message: format!("verified log of {peer} has no active X25519 key"),
+                        disabling_webvh_log: Some(raw_bundle),
+                    });
+                }
+                // Check active ML-DSA-65 signing keys BEFORE filling supplied pins so withdrawing
+                // the final signing key forwards the verified bundle to `ObserveWebvhLog` (clearing
+                // stale stored signing keys while keeping valid X25519 transport where appropriate).
+                let active_mldsa65 = log.current_mldsa65_keys();
+                if active_mldsa65.is_empty() {
+                    return Err(PeerKeyResolutionError {
+                        message: format!("verified log of {peer} has no active ML-DSA-65 key"),
+                        disabling_webvh_log: Some(raw_bundle),
+                    });
+                }
+
                 let mut fill = |field: &str, key: &mut Option<Vec<u8>>, active: Vec<&[u8]>| {
                     match key {
                         Some(pin) if !active.is_empty() && !active.contains(&pin.as_slice()) => {
-                            return Err(format!(
+                            return Err(PeerKeyResolutionError::plain(format!(
                                 "pinned {field} key is not an active key in the verified log of {peer}"
-                            ));
+                            )));
                         }
                         None if !active.is_empty() => {
                             *key = Some(active[0].to_vec());
@@ -1287,32 +1422,38 @@ pub async fn resolve_peer_keys(
                     }
                     Ok(())
                 };
-                let keys = log.current_x25519_keys();
-                fill("x25519", &mut x25519, keys.iter().map(|k| &k[..]).collect())?;
+                fill(
+                    "x25519",
+                    &mut x25519,
+                    active_x25519.iter().map(|k| &k[..]).collect(),
+                )?;
                 let keys = log.current_mlkem768_keys();
                 fill(
                     "mlkem768",
                     &mut mlkem768,
                     keys.iter().map(|k| &k[..]).collect(),
                 )?;
-                let keys = log.current_mldsa65_keys();
                 fill(
                     "mldsa65",
                     &mut mldsa65,
-                    keys.iter().map(|k| &k.as_bytes()[..]).collect(),
+                    active_mldsa65.iter().map(|k| &k.as_bytes()[..]).collect(),
                 )?;
                 if mldsa65.is_none() {
-                    return Err(format!(
-                        "verified log of {peer} has no active ML-DSA-65 key"
-                    ));
+                    return Err(PeerKeyResolutionError {
+                        message: format!("verified log of {peer} has no active ML-DSA-65 key"),
+                        disabling_webvh_log: Some(raw_bundle),
+                    });
                 }
+                webvh_log = Some(raw_bundle);
             }
-            Err(e @ DidLogFetchError::Invalid(_)) => return Err(e.to_string()),
+            Err(e) if e.prohibits_fallback() => {
+                return Err(PeerKeyResolutionError::plain(e.to_string()))
+            }
             Err(e) if x25519.is_none() => {
-                return Err(format!(
+                return Err(PeerKeyResolutionError::plain(format!(
                     "cannot resolve keys for {peer}: {e}. Retry, or pin peer_x25519_pub_b64, \
                      peer_mlkem768_pub_b64 and peer_mldsa65_pub_b64"
-                ));
+                )));
             }
             Err(e) => {
                 tracing::warn!(peer_did = %peer, error = %e, "using pinned keys without checking the peer's log");
@@ -1325,11 +1466,16 @@ pub async fn resolve_peer_keys(
 
     let x25519 = x25519
         .and_then(|k| <[u8; 32]>::try_from(k).ok())
-        .ok_or_else(|| format!("verified log of {peer} has no active X25519 key"))?;
+        .ok_or_else(|| {
+            PeerKeyResolutionError::plain(format!(
+                "verified log of {peer} has no active X25519 key"
+            ))
+        })?;
     Ok(PeerKeys {
         x25519,
         mlkem768_b64: mlkem768.map(|k| BASE64_STANDARD.encode(k)),
         mldsa65_b64: mldsa65.map(|k| BASE64_STANDARD.encode(k)),
+        webvh_log,
         report,
     })
 }
@@ -1360,19 +1506,30 @@ async fn connect_daemon_peer(
     args: &Value,
     allow_insecure_local_did: bool,
 ) -> Result<Value, String> {
-    let keys = resolve_peer_keys(peer, args, allow_insecure_local_did).await?;
+    let keys = match resolve_peer_keys_with_evidence(peer, args, allow_insecure_local_did).await {
+        Ok(keys) => keys,
+        Err(err) => {
+            if let Some(disabling_log) = err.disabling_webvh_log {
+                bridge
+                    .observe_webvh_log(peer.to_string(), disabling_log)
+                    .await?;
+            }
+            return Err(err.message);
+        }
+    };
     let peer_addr = args
         .get("peer_addr")
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let mut res = bridge
-        .connect_peer_with_pq_keys(
+        .connect_peer_with_pq_keys_and_webvh(
             peer.to_string(),
             BASE64_STANDARD.encode(keys.x25519),
             keys.mlkem768_b64,
             keys.mldsa65_b64,
             AgentCard::DEFAULT_WIRE_VERSIONS.to_vec(),
             peer_addr,
+            keys.webvh_log,
         )
         .await?;
     if let Some(obj) = res.as_object_mut() {

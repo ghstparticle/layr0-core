@@ -41,14 +41,41 @@ pub(crate) const MAX_DIRECTORY_COLLECTION_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_ATTESTATION_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_DIRECTORY_ITEMS: usize = 1000;
 
-/// Enforce the actual byte count even when Content-Length is absent or false.
-/// Dropping the response on overflow stops retaining the untrusted stream.
-pub(crate) async fn bounded_body(
+/// Typed failure modes when reading a size-bounded HTTP response body.
+#[derive(Debug)]
+pub(crate) enum BoundedBodyError {
+    /// `Content-Length` or streamed bytes exceeded the configured limit.
+    Oversized(String),
+    /// Mid-body timeout, connection reset, or interrupted stream I/O (transient).
+    Transport(String),
+}
+
+impl std::fmt::Display for BoundedBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Oversized(m) | Self::Transport(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<BoundedBodyError> for SdkError {
+    fn from(err: BoundedBodyError) -> Self {
+        SdkError::DaemonError(err.to_string())
+    }
+}
+
+/// Enforce the actual byte count even when Content-Length is absent or false, preserving
+/// the distinction between size-limit violations and transient body-read timeouts or
+/// interrupted stream I/O (`reqwest::Response::chunk` wraps mid-body timeouts in `Decode`,
+/// and `layr0-sdk` disables automatic content-encoding decompression, so chunk-read errors
+/// are transport failures while size, UTF-8, JSON, and witness checks remain terminal).
+pub(crate) async fn bounded_body_typed(
     mut response: reqwest::Response,
     limit: usize,
     context: &str,
-) -> Result<Vec<u8>> {
-    let oversized = || SdkError::DaemonError(format!("{context} response exceeds {limit} bytes"));
+) -> std::result::Result<Vec<u8>, BoundedBodyError> {
+    let oversized =
+        || BoundedBodyError::Oversized(format!("{context} response exceeds {limit} bytes"));
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -59,7 +86,7 @@ pub(crate) async fn bounded_body(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| SdkError::DaemonError(format!("{context} response read failed")))?
+        .map_err(|e| BoundedBodyError::Transport(format!("{context} response read failed: {e}")))?
     {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err(oversized());
@@ -67,6 +94,18 @@ pub(crate) async fn bounded_body(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Enforce the actual byte count even when Content-Length is absent or false.
+/// Dropping the response on overflow stops retaining the untrusted stream.
+pub(crate) async fn bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+    context: &str,
+) -> Result<Vec<u8>> {
+    bounded_body_typed(response, limit, context)
+        .await
+        .map_err(Into::into)
 }
 
 pub(crate) async fn bounded_json<T: serde::de::DeserializeOwned>(

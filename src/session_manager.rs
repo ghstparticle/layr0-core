@@ -1102,20 +1102,38 @@ impl SessionManager {
     /// the assembler's creation-time action binding (equality, not epoch).
     pub fn update_oversight_mode(&self, peer_id: PeerId, mode: OversightMode) -> Result<()> {
         let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
-        let recv_idx = self
-            .receiver_index_for_peer(peer_id)
-            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        let entry = self
+        if !self.peers.contains_key(&peer_id.0) {
+            return Err(ProofNetError::PeerNotFound(peer_id.0));
+        }
+        let mut seen = HashSet::new();
+        let entries: Vec<Arc<SessionEntry>> = self
             .index_table
-            .lookup(recv_idx)
-            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        entry.set_oversight_mode(mode);
+            .iter()
+            .filter_map(|(_, entry)| {
+                if entry.peer_id == peer_id && seen.insert(Arc::as_ptr(&entry) as usize) {
+                    Some(entry)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err(ProofNetError::PeerNotFound(peer_id.0));
+        }
+        for entry in &entries {
+            entry.set_oversight_mode(mode);
+        }
         // Kill partial reassemblies started under the previous mode — same
         // flush the other session-boundary seams (`add_peer` / `remove_peer`)
-        // perform — and bump the policy generation inside the same assembler
-        // lock hold so a decrypt paused across this call is rejected as stale
-        // (GHST-1176 B2).
-        self.flush_assembler_for(peer_id, Some(&entry.policy_generation));
+        // perform — and bump every routed entry's policy generation inside the
+        // same assembler lock hold so any decrypt (active, parked candidate, or
+        // superseded) paused across this call — including A -> B -> A — is
+        // rejected as stale (GHST-1176 B2).
+        let mut assembler = self.assembler.lock().expect("assembler mutex poisoned");
+        for entry in &entries {
+            entry.policy_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        assembler.flush_peer(peer_id);
         Ok(())
     }
 
@@ -1616,11 +1634,9 @@ impl SessionManager {
                 }
             }
         }
-        if confirm_responder {
+        if confirm_responder && !entry.superseded.load(Ordering::Acquire) {
             entry.session.confirm_responder_from_initiator();
-            if !entry.superseded.load(Ordering::Acquire)
-                && entry.is_candidate.swap(false, Ordering::AcqRel)
-            {
+            if entry.is_candidate.swap(false, Ordering::AcqRel) {
                 self.install_candidate_locked(entry);
             }
         }
@@ -1701,6 +1717,11 @@ impl SessionManager {
         run_inbound_commit_hook(&self.before_inbound_commit);
 
         let _lifecycle = self.lock_current_inbound(entry, receiver_index)?;
+        if entry.generation() != generation {
+            return Err(ProofNetError::FragmentReassembly(
+                "stale decrypt: session or policy changed before delivery".into(),
+            ));
+        }
         self.apply_inbound_confirmations_locked(entry, promote_rekey, confirm_responder);
         let _assembler = self.assembler.lock().expect("assembler mutex poisoned");
         if entry.generation() != generation {
@@ -1857,6 +1878,11 @@ impl SessionManager {
     /// done under these guards; they span the complete reassembly commit.
     fn insert_decrypted(&self, d: DecryptedTypeSix) -> Result<Option<(Vec<u8>, OversightAction)>> {
         let _lifecycle = self.lock_current_inbound(&d.entry, d.header.receiver_index)?;
+        if d.entry.generation() != d.generation {
+            return Err(ProofNetError::FragmentReassembly(
+                "stale decrypt: session or policy changed before delivery".into(),
+            ));
+        }
         self.apply_inbound_confirmations_locked(&d.entry, d.promote_rekey, d.confirm_responder);
         let mut assembler = self.assembler.lock().expect("assembler mutex poisoned");
         let current = d.entry.generation();
@@ -2186,54 +2212,160 @@ impl SessionManager {
         )
     }
 
-    /// Start our own handshake with a peer whose `0x07` we answered but which has
-    /// not sent a packet since, so that we can send without waiting for one.
+    /// Start (or retry) our own handshake with a peer whose `0x07` we answered
+    /// but which has not sent a packet since, so that we can send without
+    /// waiting for one.
     ///
     /// The accepted session stays receive-only next to the new one. If the peer
     /// uses it before the new handshake completes, it becomes the session after
     /// all and the new handshake is dropped. Otherwise it only decrypts what was
     /// already on its way.
     ///
-    /// Errors unless the session is [`SessionState::ResponderUnconfirmed`].
+    /// When the current session is already an unanswered `AwaitingConfirm`
+    /// replacement with a live parked candidate in `pending_v2_candidates`,
+    /// replaces only that pending `AwaitingConfirm` attempt under the same
+    /// `lifecycle` hold while preserving the parked accepted session route,
+    /// replay window, oversight policy, and original upgrade deadline.
+    ///
+    /// Errors unless the session is [`SessionState::ResponderUnconfirmed`], or
+    /// [`SessionState::AwaitingConfirm`] with a live non-superseded parked
+    /// candidate.
     pub fn reinitiate_v2_handshake(
         &self,
         peer_id: PeerId,
         offered_versions: u16,
     ) -> Result<Vec<u8>> {
         let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
-        let accepted = self
+        let current = self
             .peers
             .get(&peer_id.0)
             .map(|peer| Arc::clone(&peer.session))
             .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        let accepted_idx = accepted.our_receiver_index();
-        let entry = self
+        let current_idx = current.our_receiver_index();
+        let current_entry = self
             .index_table
-            .lookup(accepted_idx)
+            .lookup(current_idx)
             .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        if accepted.state() != SessionState::ResponderUnconfirmed {
-            return Err(ProofNetError::InvalidStateTransition {
-                from: format!("{:?}", accepted.state()),
+
+        match current.state() {
+            SessionState::ResponderUnconfirmed => {
+                let init = self.initiate_v2_handshake_locked(
+                    current.peer_static_public(),
+                    peer_id,
+                    current_entry.oversight_mode(),
+                    offered_versions,
+                    None,
+                )?;
+                current_entry.is_candidate.store(true, Ordering::Release);
+                self.pending_v2_candidates
+                    .write()
+                    .insert(peer_id.0, current_idx);
+                Ok(init)
+            }
+            SessionState::AwaitingConfirm => {
+                let candidate_entry = self
+                    .pending_v2_candidates
+                    .read()
+                    .get(&peer_id.0)
+                    .copied()
+                    .and_then(|idx| self.index_table.lookup(idx))
+                    .filter(|entry| {
+                        entry.peer_id == peer_id && !entry.superseded.load(Ordering::Acquire)
+                    });
+                let Some(candidate) = candidate_entry else {
+                    return Err(ProofNetError::InvalidStateTransition {
+                        from: format!("{:?}", current.state()),
+                        to: "AwaitingConfirm (re-initiate)".into(),
+                    });
+                };
+                let init = self.initiate_v2_handshake_locked(
+                    current.peer_static_public(),
+                    peer_id,
+                    candidate.oversight_mode(),
+                    offered_versions,
+                    None,
+                )?;
+                self.index_table.remove(current_idx);
+                Ok(init)
+            }
+            other => Err(ProofNetError::InvalidStateTransition {
+                from: format!("{other:?}"),
                 to: "AwaitingConfirm (re-initiate)".into(),
-            });
+            }),
         }
-        let init = self.initiate_v2_handshake_locked(
-            accepted.peer_static_public(),
-            peer_id,
-            entry.oversight_mode(),
-            offered_versions,
-            None,
-        )?;
-        entry.is_candidate.store(true, Ordering::Release);
-        self.pending_v2_candidates
-            .write()
-            .insert(peer_id.0, accepted_idx);
-        Ok(init)
     }
 
     /// Whether a session we accepted is waiting to replace the peer's current one.
     pub fn has_replacement_candidate(&self, peer_id: PeerId) -> bool {
         self.pending_v2_candidates.read().contains_key(&peer_id.0)
+    }
+
+    /// Roll back a failed pending `AwaitingConfirm` handshake (either fresh or
+    /// re-initiated) whose `0x07` could not be sent.
+    ///
+    /// Matches `failed_receiver_index` and [`SessionState::AwaitingConfirm`]
+    /// under `lifecycle`. If the peer's active session no longer matches (for
+    /// example because an in-flight packet promoted a parked candidate, a
+    /// concurrent UDP `0x07` won glare and installed `ResponderUnconfirmed`, or
+    /// another handshake replaced it), this is a no-op and returns `Ok(false)`.
+    ///
+    /// When it matches:
+    /// - If a live, non-superseded parked candidate exists in
+    ///   `pending_v2_candidates`, unroutes only `failed_receiver_index` and
+    ///   restores the parked candidate as the peer's session without disturbing
+    ///   its index-table slot, replay window, oversight policy, or original
+    ///   upgrade deadline.
+    /// - Otherwise, removes only `failed_receiver_index` and the peer's
+    ///   outbound `AwaitingConfirm` entry.
+    ///
+    /// Returns `Ok(true)` when the matching failed attempt was cancelled.
+    pub fn cancel_pending_v2_handshake(
+        &self,
+        peer_id: PeerId,
+        failed_receiver_index: ReceiverIndex,
+    ) -> Result<bool> {
+        let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
+        let is_matching_failed = self.peers.get(&peer_id.0).is_some_and(|peer| {
+            peer.session.our_receiver_index() == failed_receiver_index
+                && peer.session.state() == SessionState::AwaitingConfirm
+        });
+        if !is_matching_failed {
+            return Ok(false);
+        }
+
+        let candidate_entry = self
+            .pending_v2_candidates
+            .write()
+            .remove(&peer_id.0)
+            .and_then(|idx| self.index_table.lookup(idx))
+            .filter(|entry| entry.peer_id == peer_id && !entry.superseded.load(Ordering::Acquire));
+
+        // Unroute ONLY the failed AwaitingConfirm index; keep any parked
+        // accepted session's index-table entry untouched.
+        let failed_entry = self.index_table.lookup(failed_receiver_index);
+        self.index_table.remove(failed_receiver_index);
+
+        if let Some(candidate) = candidate_entry {
+            candidate.is_candidate.store(false, Ordering::Release);
+            self.peers.insert(
+                peer_id.0,
+                PeerSession {
+                    session: Arc::clone(&candidate.session),
+                    their_receiver_index: candidate
+                        .session
+                        .their_receiver_index()
+                        .unwrap_or(ReceiverIndex::NONE),
+                    next_msg_id: AtomicU64::new(0),
+                },
+            );
+        } else {
+            self.peers.remove(&peer_id.0);
+            self.flush_assembler_for(
+                peer_id,
+                failed_entry.as_ref().map(|e| &e.session_generation),
+            );
+        }
+        Ok(true)
     }
 
     /// Create the initiator session and install it; caller holds `lifecycle`.
@@ -4436,6 +4568,473 @@ mod tests {
                 Err(ProofNetError::ReplayDetected(_))
             ));
         }
+    }
+
+    #[test]
+    fn cancel_pending_handshake_restores_accepted_session() {
+        let (alice, bob) = v2_pair();
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let accepted_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+        let in_flight = alice.prepare_outbound(PeerId(0), b"in flight").unwrap();
+
+        let reinit_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let failed_idx = HandshakeInitPQ::decode_from(&reinit_pkt)
+            .unwrap()
+            .sender_index;
+        assert_ne!(failed_idx, accepted_idx);
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::AwaitingConfirm)
+        );
+        assert!(bob.has_replacement_candidate(PeerId(0)));
+
+        // Cancel the failed re-initiation: only `failed_idx` is removed and the
+        // accepted `ResponderUnconfirmed` session is restored intact.
+        assert!(bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx)
+            .unwrap());
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(accepted_idx));
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+        assert!(!bob.has_replacement_candidate(PeerId(0)));
+        assert!(bob.index_table.lookup(failed_idx).is_none());
+        assert!(bob.index_table.lookup(accepted_idx).is_some());
+
+        // Calling cancel a second time is an idempotent no-op.
+        assert!(!bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx)
+            .unwrap());
+
+        // Alice's queued message decrypts cleanly and confirms the session.
+        assert_eq!(
+            bob.process_inbound(in_flight.as_bytes()).unwrap().1,
+            b"in flight"
+        );
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::Upgraded)
+        );
+        assert!(matches!(
+            bob.process_inbound(in_flight.as_bytes()),
+            Err(ProofNetError::ReplayDetected(_))
+        ));
+
+        // Bidirectional traffic now succeeds over the confirmed session.
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+    }
+
+    #[test]
+    fn cancel_pending_handshake_does_not_clobber_promoted_candidate() {
+        let (alice, bob) = v2_pair();
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let accepted_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+        let in_flight = alice.prepare_outbound(PeerId(0), b"in flight").unwrap();
+
+        let reinit_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let failed_idx = HandshakeInitPQ::decode_from(&reinit_pkt)
+            .unwrap()
+            .sender_index;
+
+        // Race: Alice's in-flight message arrives and promotes the accepted
+        // candidate BEFORE the failed POST rollback runs.
+        assert_eq!(
+            bob.process_inbound(in_flight.as_bytes()).unwrap().1,
+            b"in flight"
+        );
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::Upgraded)
+        );
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(accepted_idx));
+
+        // Rollback must be a no-op and leave the promoted session untouched.
+        assert!(!bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx)
+            .unwrap());
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::Upgraded)
+        );
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(accepted_idx));
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+    }
+
+    #[test]
+    fn cancel_pending_handshake_preserves_deadline_and_handles_expiry_and_replacement() {
+        // 1. Restoring preserves the original upgrade deadline (does not reset it).
+        let clock = Arc::new(ManualClock {
+            start: Instant::now(),
+            offset: std::sync::Mutex::new(Duration::ZERO),
+        });
+        let cfg = SessionConfig::default();
+        let alice = SessionManager::new_with_clock(
+            IdentityKeypair::generate(),
+            cfg.clone(),
+            false,
+            clock.clone(),
+        );
+        let bob = SessionManager::new_with_clock(
+            IdentityKeypair::generate(),
+            cfg.clone(),
+            false,
+            clock.clone(),
+        );
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let accepted_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+
+        clock.advance(cfg.upgrade_deadline - Duration::from_secs(5));
+        let reinit_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let failed_idx = HandshakeInitPQ::decode_from(&reinit_pkt)
+            .unwrap()
+            .sender_index;
+        assert!(bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx)
+            .unwrap());
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(accepted_idx));
+        // Advancing past the original deadline expires the restored session.
+        clock.advance(Duration::from_secs(6));
+        let actions = bob.tick();
+        assert!(actions
+            .iter()
+            .any(|(p, a)| *p == PeerId(0) && matches!(a, SessionAction::UpgradeDeadlineExpired)));
+        bob.remove_peer(PeerId(0)).unwrap();
+
+        // 2. If the parked candidate expires before cancel, cancel cleans up the
+        //    failed AwaitingConfirm session and returns true.
+        alice.remove_peer(PeerId(0)).unwrap();
+        let init2 = v2_initiate(&alice, &bob);
+        let resp2 = v2_accept(&bob, &alice, &init2).unwrap();
+        assert_eq!(v2_complete(&alice, &resp2), None);
+        clock.advance(cfg.upgrade_deadline - Duration::from_secs(5));
+        let reinit_pkt2 = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let failed_idx2 = HandshakeInitPQ::decode_from(&reinit_pkt2)
+            .unwrap()
+            .sender_index;
+        // Advance past candidate's deadline (but NOT failed_idx2's deadline).
+        clock.advance(Duration::from_secs(6));
+        let _ = bob.tick();
+        assert!(!bob.has_replacement_candidate(PeerId(0)));
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::AwaitingConfirm)
+        );
+        assert!(bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx2)
+            .unwrap());
+        assert_eq!(bob.peer_session_state(PeerId(0)), None);
+        assert!(bob.index_table.lookup(failed_idx2).is_none());
+
+        // 3. Passing a stale failed_idx does not disturb a newer AwaitingConfirm session.
+        let newer_pkt = bob
+            .initiate_v2_handshake(
+                alice.identity.public_key(),
+                PeerId(0),
+                OversightMode::Autonomous,
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let newer_idx = HandshakeInitPQ::decode_from(&newer_pkt)
+            .unwrap()
+            .sender_index;
+        assert!(!bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx2)
+            .unwrap());
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(newer_idx));
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::AwaitingConfirm)
+        );
+    }
+
+    #[test]
+    fn oversight_mode_persists_across_cancellation_promotion_and_aba_flip() {
+        use std::sync::mpsc::channel;
+
+        // 1. Cancellation after update_oversight_mode preserves Blocked on the restored session.
+        let (alice, bob) = v2_pair();
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let in_flight = alice.prepare_outbound(PeerId(0), b"blocked").unwrap();
+
+        let reinit_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let failed_idx = HandshakeInitPQ::decode_from(&reinit_pkt)
+            .unwrap()
+            .sender_index;
+
+        bob.update_oversight_mode(PeerId(0), OversightMode::Blocked)
+            .unwrap();
+        assert_eq!(
+            bob.get_oversight_mode(PeerId(0)),
+            Some(OversightMode::Blocked)
+        );
+
+        assert!(bob
+            .cancel_pending_v2_handshake(PeerId(0), failed_idx)
+            .unwrap());
+        assert_eq!(
+            bob.get_oversight_mode(PeerId(0)),
+            Some(OversightMode::Blocked)
+        );
+        let (_, payload, action) = bob.process_inbound(in_flight.as_bytes()).unwrap();
+        assert_eq!(action, OversightAction::Drop);
+        assert!(payload.is_empty());
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+
+        // 2. Promotion after update_oversight_mode sees the updated mode (Gated) on the candidate.
+        let (alice, bob) = v2_pair();
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let in_flight = alice.prepare_outbound(PeerId(0), b"gated").unwrap();
+        let _ = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        bob.update_oversight_mode(PeerId(0), OversightMode::Gated)
+            .unwrap();
+        let (_, payload, action) = bob.process_inbound(in_flight.as_bytes()).unwrap();
+        assert_eq!(payload, b"gated");
+        assert_eq!(action, OversightAction::Queue);
+        assert_eq!(
+            bob.get_oversight_mode(PeerId(0)),
+            Some(OversightMode::Gated)
+        );
+
+        // 3. Concurrent A -> B -> A policy flip while a decrypt on the parked candidate
+        //    is paused before commit invalidates the read and prevents promotion.
+        let (alice, bob) = v2_pair();
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let in_flight = alice.prepare_outbound(PeerId(0), b"paused").unwrap();
+        let reinit_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let pending_idx = HandshakeInitPQ::decode_from(&reinit_pkt)
+            .unwrap()
+            .sender_index;
+
+        let bob = Arc::new(bob);
+        let (paused_tx, paused_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        *bob.before_inbound_commit.lock().unwrap() = Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let receiver = {
+            let bob = Arc::clone(&bob);
+            let raw = in_flight.as_bytes().to_vec();
+            std::thread::spawn(move || bob.process_inbound(&raw))
+        };
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Flip Autonomous -> Blocked -> Autonomous while the parked decrypt is paused.
+        bob.update_oversight_mode(PeerId(0), OversightMode::Blocked)
+            .unwrap();
+        bob.update_oversight_mode(PeerId(0), OversightMode::Autonomous)
+            .unwrap();
+        resume_tx.send(()).unwrap();
+
+        let err = receiver.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, ProofNetError::FragmentReassembly(_)),
+            "expected stale decrypt rejection after A->B->A flip, got {err:?}"
+        );
+        // Stale decrypt must NOT have promoted the parked candidate.
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(pending_idx));
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::AwaitingConfirm)
+        );
+        assert!(bob.has_replacement_candidate(PeerId(0)));
+    }
+
+    #[test]
+    fn retrying_pending_replacement_preserves_parked_candidate_and_deadline() {
+        let clock = Arc::new(ManualClock {
+            start: Instant::now(),
+            offset: std::sync::Mutex::new(Duration::ZERO),
+        });
+        let cfg = SessionConfig::default();
+        let alice = SessionManager::new_with_clock(
+            IdentityKeypair::generate(),
+            cfg.clone(),
+            false,
+            clock.clone(),
+        );
+        let bob = SessionManager::new_with_clock(
+            IdentityKeypair::generate(),
+            cfg.clone(),
+            false,
+            clock.clone(),
+        );
+
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let accepted_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+
+        // First re-initiation attempt succeeds on wire (unanswered).
+        clock.advance(Duration::from_secs(3));
+        let attempt1_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let attempt1_idx = HandshakeInitPQ::decode_from(&attempt1_pkt)
+            .unwrap()
+            .sender_index;
+        assert!(bob.has_replacement_candidate(PeerId(0)));
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(attempt1_idx));
+
+        // Second re-initiation retry replaces ONLY attempt1, keeping accepted_idx parked.
+        clock.advance(Duration::from_secs(3));
+        let attempt2_pkt = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let attempt2_idx = HandshakeInitPQ::decode_from(&attempt2_pkt)
+            .unwrap()
+            .sender_index;
+        assert_ne!(attempt2_idx, attempt1_idx);
+        assert_ne!(attempt2_idx, accepted_idx);
+        assert!(bob.index_table.lookup(attempt1_idx).is_none());
+        assert!(bob.index_table.lookup(accepted_idx).is_some());
+        assert!(bob.has_replacement_candidate(PeerId(0)));
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(attempt2_idx));
+
+        // Cancelling the second attempt restores accepted_idx with its ORIGINAL deadline
+        // (6s already elapsed out of 10s upgrade_deadline, so +5s expires it).
+        assert!(bob
+            .cancel_pending_v2_handshake(PeerId(0), attempt2_idx)
+            .unwrap());
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(accepted_idx));
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+        clock.advance(cfg.upgrade_deadline - Duration::from_secs(5));
+        let actions = bob.tick();
+        assert!(actions
+            .iter()
+            .any(|(p, a)| *p == PeerId(0) && matches!(a, SessionAction::UpgradeDeadlineExpired)));
+    }
+
+    #[test]
+    fn cancel_fresh_handshake_preserves_concurrent_glare_acceptance() {
+        // Ensure Alice has the lower static key so Bob yields on glare.
+        let (alice, bob) = loop {
+            let (a, b) = v2_pair();
+            if a.identity.public_key().as_bytes() < b.identity.public_key().as_bytes() {
+                break (a, b);
+            }
+        };
+        let bob_init = v2_initiate(&bob, &alice);
+        let bob_failed_idx = HandshakeInitPQ::decode_from(&bob_init)
+            .unwrap()
+            .sender_index;
+
+        // Concurrent UDP initiation from Alice wins glare and installs ResponderUnconfirmed.
+        let alice_init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &alice_init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let accepted_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+        assert_ne!(accepted_idx, bob_failed_idx);
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+
+        // Bob's earlier relay POST fails and cancels `bob_failed_idx`: must be a no-op.
+        assert!(!bob
+            .cancel_pending_v2_handshake(PeerId(0), bob_failed_idx)
+            .unwrap());
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(accepted_idx));
+        assert_eq!(
+            bob.peer_session_state(PeerId(0)),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+        let msg = alice.prepare_outbound(PeerId(0), b"via udp").unwrap();
+        assert_eq!(bob.process_inbound(msg.as_bytes()).unwrap().1, b"via udp");
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+    }
+
+    #[test]
+    fn superseded_route_keeps_upgrade_deadline_after_late_data() {
+        let clock = Arc::new(ManualClock {
+            start: Instant::now(),
+            offset: std::sync::Mutex::new(Duration::ZERO),
+        });
+        let cfg = SessionConfig::default();
+        let alice = SessionManager::new_with_clock(
+            IdentityKeypair::generate(),
+            cfg.clone(),
+            false,
+            clock.clone(),
+        );
+        let bob = SessionManager::new_with_clock(
+            IdentityKeypair::generate(),
+            cfg.clone(),
+            false,
+            clock.clone(),
+        );
+
+        // Alice initiates; Bob accepts (`old_idx`). Alice queues two messages under `old_idx`.
+        let init = v2_initiate(&alice, &bob);
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        assert_eq!(v2_complete(&alice, &resp), None);
+        let old_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+        let late1 = alice.prepare_outbound(PeerId(0), b"late 1").unwrap();
+        let late2 = alice.prepare_outbound(PeerId(0), b"late 2").unwrap();
+
+        // Bob re-initiates and completes a brand-new session (`new_idx`), superseding `old_idx`.
+        let reinit = bob
+            .reinitiate_v2_handshake(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let reinit_resp = v2_accept(&alice, &bob, &reinit).unwrap();
+        let confirm = v2_complete(&bob, &reinit_resp).expect("Alice has initiated");
+        alice.process_inbound_assembled(&confirm).unwrap();
+        let new_idx = bob.receiver_index_for_peer(PeerId(0)).unwrap();
+        assert_ne!(new_idx, old_idx);
+        assert!(bob.index_table.lookup(old_idx).is_some());
+
+        // Late old-session data decrypts cleanly without clearing `old_idx`'s upgrade deadline.
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(bob.process_inbound(late1.as_bytes()).unwrap().1, b"late 1");
+        assert_eq!(bob.process_inbound(late2.as_bytes()).unwrap().1, b"late 2");
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(new_idx));
+
+        // Past the original upgrade_deadline (well before session_lifetime), `tick()`
+        // MUST retire the superseded `old_idx` while keeping `new_idx` live.
+        clock.advance(cfg.upgrade_deadline);
+        let _ = bob.tick();
+        assert!(
+            bob.index_table.lookup(old_idx).is_none(),
+            "superseded route must retire at upgrade_deadline even after late data"
+        );
+        assert_eq!(bob.receiver_index_for_peer(PeerId(0)), Some(new_idx));
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
     }
 
     #[test]

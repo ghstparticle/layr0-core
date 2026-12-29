@@ -94,6 +94,7 @@ impl Agent {
             peer_addr: None,
             peer_mlkem768_pub_b64: None,
             peer_mldsa65_pub_b64: None,
+            peer_webvh_log: None,
         };
         match self.op(op).await {
             AgentResponse::Connected { session_ready, .. } => session_ready,
@@ -524,4 +525,481 @@ async fn both_sides_waiting_at_once_become_ready() {
     );
     assert!(winner_ready && loser_ready);
     pair.assert_both_can_send(loser, winner).await;
+}
+
+/// Minimal HTTP stub that answers `/health` and empty `/v2/messages`, and fails every
+/// `POST /v2/send` carrying a `session_setup` payload with `fail_status`.
+fn serve_failing_setup_relay(fail_status: u16) -> (String, Arc<AtomicU32>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let setup_posts = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&setup_posts);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let response = if request_line.starts_with("GET /health") {
+                let payload = r#"{"status":"ok"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else if request_line.starts_with("GET /v2/messages") {
+                let payload = r#"{"messages":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else if request_line.starts_with("POST ") && path.starts_with("/v2/send") {
+                if String::from_utf8_lossy(&body).contains("\"session_setup\"") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                let reason = match fail_status {
+                    429 => "Too Many Requests",
+                    _ => "Internal Server Error",
+                };
+                format!(
+                    "HTTP/1.1 {fail_status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), setup_posts)
+}
+
+/// If the answering side tries to re-initiate so it can send, and the relay rejects that
+/// `session_setup` POST (500 or 429), the previously accepted session must stay intact so
+/// messages the peer already queued under it still decrypt without poison drops, and the
+/// answering side can send back once the session confirms.
+#[tokio::test]
+async fn failed_reinit_post_preserves_accepted_session() {
+    for fail_status in [500u16, 429u16] {
+        let pair = Pair::new().await;
+        pair.winner.add(&pair.loser).await;
+        pair.loser.add(&pair.winner).await;
+        pair.use_relay().await;
+        let (first, second) = (&pair.winner, &pair.loser);
+        answered(first, second).await;
+        let accepted = second.session_index(first);
+        assert!(accepted.is_some());
+
+        // Peer A queues a data message encrypted under the session B accepted.
+        assert_sent(first.send(second, "in flight").await);
+
+        // Point B at a relay that rejects the re-initiated `session_setup` POST.
+        let (bad_relay_url, setup_posts) = serve_failing_setup_relay(fail_status);
+        second.use_relay(&bad_relay_url).await;
+
+        let err = second.send(first, "early").await;
+        assert!(
+            matches!(err, AgentResponse::Error { ref code, .. } if code == "relay_send_failed"),
+            "status {fail_status}: expected relay_send_failed, got {err:?}"
+        );
+        assert_eq!(
+            setup_posts.load(Ordering::SeqCst),
+            1,
+            "status {fail_status}: expected one failed session_setup POST"
+        );
+        assert_eq!(
+            second.session_index(first),
+            accepted,
+            "status {fail_status}: accepted session index must be restored after failed re-init"
+        );
+        assert_eq!(
+            second.state(first),
+            Some(SessionState::ResponderUnconfirmed),
+            "status {fail_status}: accepted session must remain ResponderUnconfirmed"
+        );
+        assert!(
+            !second
+                .daemon
+                .session_manager
+                .has_replacement_candidate(second.peer_id(first)),
+            "status {fail_status}: parked candidate map must be cleared on rollback"
+        );
+        {
+            let book = second.daemon.peers_by_did.lock();
+            let entry = &book[&first.did];
+            assert!(!entry.awaiting_confirm);
+            assert!(entry.repeatable_init.is_none());
+        }
+
+        // Reconnect B to the real relay and drain A's queued message.
+        second.use_relay(&pair.relay.base_url()).await;
+        assert_eq!(
+            second.receive().await,
+            ["in flight"],
+            "status {fail_status}: queued message under accepted session must decrypt cleanly"
+        );
+        assert_eq!(
+            second.poison_count(),
+            0,
+            "status {fail_status}: no poison drops allowed"
+        );
+        assert_eq!(second.state(first), Some(SessionState::Upgraded));
+        assert_eq!(second.session_index(first), accepted);
+
+        // B can now send back over the confirmed session.
+        assert_sent(second.send(first, "reply after recovery").await);
+        assert_eq!(first.receive().await, ["reply after recovery"]);
+    }
+}
+
+/// Retrying an unanswered pending replacement must replace only the pending `AwaitingConfirm`
+/// attempt while keeping the parked accepted session intact — both when the second POST fails
+/// and when the second POST succeeds and delayed mail arrives under the parked session.
+#[tokio::test]
+async fn retrying_pending_replacement_preserves_queued_mail() {
+    for second_post_fails in [true, false] {
+        let pair = Pair::new().await;
+        pair.winner.add(&pair.loser).await;
+        pair.loser.add(&pair.winner).await;
+        pair.use_relay().await;
+        let (first, second) = (&pair.winner, &pair.loser);
+        answered(first, second).await;
+        let accepted = second.session_index(first);
+        assert!(accepted.is_some());
+
+        // First replacement attempt: B posts `0x07` to the real relay, A does not poll, so
+        // B's send returns an error leaving `AwaitingConfirm` active with `accepted` parked.
+        let first_attempt_pkt = second
+            .daemon
+            .reinitiate_peer_handshake(&first.did, second.peer_id(first))
+            .unwrap();
+        let attempt1 = second.session_index(first);
+        assert_ne!(attempt1, accepted);
+        assert_eq!(second.state(first), Some(SessionState::AwaitingConfirm));
+        assert!(second
+            .daemon
+            .session_manager
+            .has_replacement_candidate(second.peer_id(first)));
+        second
+            .daemon
+            .current_relay_client()
+            .unwrap()
+            .send_session_setup(
+                &second.daemon.identity,
+                &first.did,
+                attempt1,
+                None,
+                &first_attempt_pkt,
+            )
+            .await
+            .unwrap();
+
+        // Make B immediately eligible for a retry while still well within the 10s deadline.
+        if let Some(entry) = second.daemon.peers_by_did.lock().get_mut(&first.did) {
+            entry.last_handshake_init_at =
+                Some(Instant::now() - HANDSHAKE_REINIT_COOLDOWN - Duration::from_secs(1));
+        }
+
+        if second_post_fails {
+            // A queues a message under the parked accepted session before B retries.
+            assert_sent(first.send(second, "in flight").await);
+
+            let (bad_relay_url, setup_posts) = serve_failing_setup_relay(500);
+            second.use_relay(&bad_relay_url).await;
+
+            let err = second.send(first, "second try").await;
+            assert!(
+                matches!(err, AgentResponse::Error { ref code, .. } if code == "relay_send_failed"),
+                "expected relay_send_failed on failed retry POST, got {err:?}"
+            );
+            assert_eq!(setup_posts.load(Ordering::SeqCst), 1);
+            assert_eq!(second.session_index(first), accepted);
+            assert_eq!(
+                second.state(first),
+                Some(SessionState::ResponderUnconfirmed)
+            );
+            assert!(!second
+                .daemon
+                .session_manager
+                .has_replacement_candidate(second.peer_id(first)));
+
+            // Reconnect to the real relay: queued message decrypts cleanly with zero poison drops.
+            second.use_relay(&pair.relay.base_url()).await;
+            assert_eq!(second.receive().await, ["in flight"]);
+            assert_eq!(second.poison_count(), 0);
+            assert_eq!(second.state(first), Some(SessionState::Upgraded));
+            assert_sent(second.send(first, "reply").await);
+            assert_eq!(first.receive().await, ["reply"]);
+        } else {
+            // Encrypt A's message under the original accepted session now, but hold it outside
+            // the relay inbox until B's distinct second replacement attempt has completed so B
+            // cannot skip the second POST by promoting `accepted` during its pre-retry poll.
+            let delayed_pkt = first
+                .daemon
+                .session_manager
+                .prepare_outbound(first.peer_id(second), b"in flight")
+                .unwrap();
+
+            let (sent, attempt2) = tokio::join!(second.send(first, "second try"), async {
+                let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let attempt2 = loop {
+                    let cur = second.session_index(first);
+                    if let Some(idx) = cur {
+                        if Some(idx) != attempt1 && Some(idx) != accepted {
+                            break idx;
+                        }
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < wait_deadline,
+                        "timed out waiting for a distinct second replacement attempt (current={cur:?}, attempt1={attempt1:?}, accepted={accepted:?})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                assert_ne!(Some(attempt2), attempt1);
+                assert_ne!(Some(attempt2), accepted);
+
+                let upgrade_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    first.poll().await;
+                    if second.state(first) == Some(SessionState::Upgraded) {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < upgrade_deadline,
+                        "timed out waiting for second replacement attempt {attempt2} to upgrade"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                attempt2
+            });
+
+            assert_sent(sent);
+            assert_eq!(
+                second.session_index(first),
+                Some(attempt2),
+                "session must upgrade on the distinct second replacement attempt, not by promoting accepted"
+            );
+            assert_eq!(first.receive().await, ["second try"]);
+
+            // Separate stale 0x08 handling for retired `attempt1` from delayed data delivery.
+            let poisons_before_delayed = second.poison_count();
+            let audit_before =
+                fs::read_to_string(second.dir.path().join("audit.jsonl")).unwrap_or_default();
+            assert!(
+                !audit_before.contains("decrypt failed"),
+                "unexpected decrypt failure before delayed delivery:\n{audit_before}"
+            );
+
+            // Now deliver A's delayed message encrypted under the original accepted session.
+            first
+                .daemon
+                .current_relay_client()
+                .unwrap()
+                .send_encrypted_message(&first.daemon.identity, &second.did, &delayed_pkt)
+                .await
+                .unwrap();
+            assert_eq!(second.receive().await, ["in flight"]);
+            assert_eq!(
+                second.poison_count(),
+                poisons_before_delayed,
+                "delayed data delivery under superseded accepted session must cause zero new poison drops"
+            );
+            assert_eq!(second.session_index(first), Some(attempt2));
+            pair.assert_both_can_send(first, second).await;
+        }
+    }
+}
+
+/// Stub relay that pauses a `POST /v2/send` carrying `session_setup` on a channel before
+/// returning HTTP 500, so tests can inject a concurrent UDP acceptance mid-POST.
+fn serve_gated_failing_setup_relay() -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut started_tx = Some(started_tx);
+        let mut release_rx = Some(release_rx);
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+                continue;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body);
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let response = if request_line.starts_with("GET /health") {
+                let payload = r#"{"status":"ok"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else if request_line.starts_with("GET /v2/messages") {
+                let payload = r#"{"messages":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else if request_line.starts_with("POST ") && path.starts_with("/v2/send") {
+                if String::from_utf8_lossy(&body).contains("\"session_setup\"") {
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.take() {
+                        let _ = rx.blocking_recv();
+                    }
+                }
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), started_rx, release_tx)
+}
+
+/// A fresh relay `session_setup` POST failure (in either `op_send` or `op_connect`) must NOT
+/// wipe a newer UDP `ResponderUnconfirmed` session accepted while the POST was in flight.
+#[tokio::test]
+async fn fresh_post_failure_preserves_concurrent_udp_acceptance() {
+    for via_connect in [false, true] {
+        let pair = Pair::new().await;
+        let (winner, loser) = (&pair.winner, &pair.loser);
+        winner.add(loser).await;
+        if !via_connect {
+            loser.add(winner).await;
+        }
+
+        let (gated_url, started_rx, release_tx) = serve_gated_failing_setup_relay();
+        loser.use_relay(&gated_url).await;
+
+        let winner_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let winner_udp_addr = winner_udp.local_addr().unwrap();
+
+        let (op_resp, accepted_udp_idx) = tokio::join!(
+            async {
+                if via_connect {
+                    loser
+                        .op(AgentOp::Connect {
+                            peer_did: winner.did.clone(),
+                            peer_x25519_pub_b64: BASE64_STANDARD.encode(winner.public.as_bytes()),
+                            peer_wire_versions: vec![2, 1],
+                            peer_addr: None,
+                            peer_mlkem768_pub_b64: None,
+                            peer_mldsa65_pub_b64: None,
+                            peer_webvh_log: None,
+                        })
+                        .await
+                } else {
+                    loser.send(winner, "fresh relay send").await
+                }
+            },
+            async {
+                started_rx.await.unwrap();
+                // While loser's fresh relay POST is paused, winner sends a UDP 0x07 that
+                // wins glare (winner has the lower static key) and installs ResponderUnconfirmed.
+                let init_pkt = winner
+                    .daemon
+                    .initiate_peer_handshake(&loser.did, &loser.public, winner.peer_id(loser))
+                    .unwrap();
+                loser
+                    .daemon
+                    .handle_udp_packet(&init_pkt, winner_udp_addr)
+                    .await;
+
+                // Read the UDP 0x08 reply so winner can complete the session.
+                let mut resp_buf = [0u8; 4096];
+                let (n, _) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    winner_udp.recv_from(&mut resp_buf),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                winner
+                    .daemon
+                    .session_manager
+                    .complete_v2_handshake_resp(&resp_buf[..n], Some(&loser.did))
+                    .unwrap();
+                let udp_idx = loser.session_index(winner).unwrap();
+                assert_eq!(
+                    loser.state(winner),
+                    Some(SessionState::ResponderUnconfirmed)
+                );
+
+                // Release the paused relay POST so it fails with HTTP 500.
+                let _ = release_tx.send(());
+                udp_idx
+            }
+        );
+
+        assert!(
+            matches!(op_resp, AgentResponse::Error { ref code, .. } if code == "relay_send_failed"),
+            "via_connect={via_connect}: expected relay_send_failed, got {op_resp:?}"
+        );
+        assert_eq!(
+            loser.session_index(winner),
+            Some(accepted_udp_idx),
+            "via_connect={via_connect}: concurrent UDP acceptance must survive fresh POST failure"
+        );
+        assert_eq!(
+            loser.state(winner),
+            Some(SessionState::ResponderUnconfirmed)
+        );
+
+        // Winner can immediately send over that preserved UDP-accepted session.
+        let pkt = winner
+            .daemon
+            .session_manager
+            .prepare_outbound(winner.peer_id(loser), b"after udp glare")
+            .unwrap();
+        let (_, payload, _) = loser
+            .daemon
+            .session_manager
+            .process_inbound(pkt.as_bytes())
+            .unwrap();
+        assert_eq!(payload, b"after udp glare");
+        assert_eq!(loser.state(winner), Some(SessionState::Upgraded));
+    }
 }

@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       dependencies: ${{ steps.scope.outputs.dependencies }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,7 +39,7 @@ jobs:
   trufflehog:
     timeout-minutes: 10
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -58,7 +58,7 @@ jobs:
     needs: gitleaks
     if: ${{ !cancelled() && needs.gitleaks.outputs.dependencies == 'true' }}
     name: cargo-deny (advisories / licenses / sources / bans)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
       # Reads deny.toml. Scans all-features so optional deps are not a blind spot.
@@ -70,7 +70,7 @@ jobs:
     needs: gitleaks
     if: ${{ !cancelled() && needs.gitleaks.outputs.dependencies == 'true' }}
     name: cargo-audit (RustSec CVE scan, full Cargo.lock)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)

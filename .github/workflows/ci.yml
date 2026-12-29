@@ -23,7 +23,7 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       security: ${{ steps.scope.outputs.security }}
       explore: ${{ steps.scope.outputs.explore }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -39,7 +39,7 @@ jobs:
   test:
     name: Test + Clippy
     timeout-minutes: 30
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
       - name: Check CI scope classification
@@ -86,7 +86,7 @@ jobs:
   adapters:
     name: Adapter examples
     timeout-minutes: 10
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -103,7 +103,7 @@ jobs:
   cross-runtime-mldsa:
     name: Cross-runtime ML-DSA-65 (Rust <-> workerd)
     timeout-minutes: 15
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
@@ -127,7 +127,7 @@ jobs:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust == 'true') }}
     name: MSRV ${{ matrix.toolchain }} (${{ matrix.expectation }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -188,7 +188,7 @@ jobs:
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.security == 'true') }}
     name: Fuzz regression gate (${{ matrix.shard }}/4)
     timeout-minutes: 45
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     continue-on-error: false
     strategy:
       fail-fast: false

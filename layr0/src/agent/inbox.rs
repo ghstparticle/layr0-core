@@ -7,22 +7,30 @@
 //! The blocking-wait design follows `tincan wait` in Matt Van Horn's
 //! [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
 use tokio::time::Instant as TokioInstant;
 
+use layr0_core::crypto::pq::validate_encapsulation_key;
 use layr0_core::crypto::sealed::SEALED_PQ_V1_RELAY_TYPE;
+use layr0_core::identity::MlDsa65PublicKey;
 use layr0_core::protocol::wire::WIRE_VERSION_2;
+use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::types::SessionState;
 use layr0_sdk::peer_did::ValidatedPeerDid;
 
-use super::{AgentDaemon, PeerBookEntry};
-use crate::agent::ops::{AgentResponse, PendingSender};
+use super::webvh_tips::{TipUpdateOptions, WebvhTipError};
+use super::{
+    resolve_next_webvh_pin, AgentDaemon, PeerBookEntry, PeerKeySource, PersistedPeerBookEntry,
+};
+use crate::agent::ops::{AgentResponse, PendingSender, WebvhLogBundle};
 use crate::agent::policy::PolicyDecision;
 use crate::agent::relay_http::{RelayMessagesPage, MAX_RELAY_POLL_BATCH};
 use crate::agent::socket::PeerCredentials;
+use crate::custody::AtomicWriteError;
 
 /// Longest single `WaitInbox` call; clients loop for longer waits.
 pub const MAX_WAIT_INBOX: Duration = Duration::from_secs(30);
@@ -239,6 +247,7 @@ impl AgentDaemon {
         x25519_b64: String,
         mlkem768_b64: Option<String>,
         mldsa65_b64: Option<String>,
+        peer_webvh_log: Option<WebvhLogBundle>,
     ) -> AgentResponse {
         if let PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } =
             self.policy.evaluate_peer(&peer_did)
@@ -256,21 +265,140 @@ impl AgentDaemon {
             };
         }
 
+        if self.persistence_quarantined.load(Ordering::SeqCst) {
+            return AgentResponse::Error {
+                code: "persistence_failed".to_string(),
+                message: "daemon persistence state is quarantined after a post-rename sync failure; restart daemon to reconcile".to_string(),
+            };
+        }
+
+        // If a `did:webvh` log bundle was supplied, verify it independently inside the daemon
+        // and derive the exact authoritative key set BEFORE checking whether an existing session
+        // can be reused (so withdrawn keys, rotated keys, rollbacks, and forks are never hidden).
+        let bound_webvh = if let Some(ref bundle) = peer_webvh_log {
+            let pk_bytes = match BASE64_STANDARD.decode(x25519_b64.trim()) {
+                Ok(b) if b.len() == 32 => {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&b);
+                    arr
+                }
+                _ => {
+                    return AgentResponse::Error {
+                        code: "invalid_pubkey".to_string(),
+                        message: "peer_x25519_pub_b64 must decode to 32 bytes".to_string(),
+                    };
+                }
+            };
+            let peer_pub = x25519_dalek::PublicKey::from(pk_bytes);
+            let supplied_mlkem = match mlkem768_b64 {
+                Some(ref b64) => match BASE64_STANDARD
+                    .decode(b64.trim())
+                    .ok()
+                    .and_then(|raw| validate_encapsulation_key(&raw).ok())
+                {
+                    Some(ek) => Some(ek),
+                    None => {
+                        return AgentResponse::Error {
+                            code: "invalid_pubkey".to_string(),
+                            message: "peer_mlkem768_pub_b64 must decode to a valid 1,184-byte ML-KEM-768 encapsulation key".to_string(),
+                        };
+                    }
+                },
+                None => None,
+            };
+            let supplied_mldsa = match mldsa65_b64 {
+                Some(ref b64) => match BASE64_STANDARD
+                    .decode(b64.trim())
+                    .ok()
+                    .and_then(|raw| MlDsa65PublicKey::from_bytes(&raw).ok())
+                {
+                    Some(pk) => Some(pk),
+                    None => {
+                        return AgentResponse::Error {
+                            code: "invalid_pubkey".to_string(),
+                            message:
+                                "peer_mldsa65_pub_b64 must decode to a 1,952-byte ML-DSA-65 public key"
+                                    .to_string(),
+                        };
+                    }
+                },
+                None => None,
+            };
+            match self
+                .verify_and_bind_rpc_webvh(
+                    &peer_did,
+                    bundle,
+                    peer_pub,
+                    supplied_mlkem,
+                    supplied_mldsa.as_ref(),
+                )
+                .await
+            {
+                Ok(bound) => Some(bound),
+                Err((code, message)) => {
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        "ensure_peer",
+                        "denied_webvh_log",
+                        Some(&message),
+                    );
+                    return AgentResponse::Error { code, message };
+                }
+            }
+        } else {
+            None
+        };
+
         let (known, peer_addr) = {
             let book = self.peers_by_did.lock();
             let entry = book.get(&peer_did);
-            let known = entry
-                .filter(|e| {
-                    e.wire_version == WIRE_VERSION_2
-                        && has_pins(
-                            e,
-                            &x25519_b64,
-                            mlkem768_b64.as_deref(),
-                            mldsa65_b64.as_deref(),
-                        )
-                })
-                .map(|e| (e.peer_id, e.wire_version));
-            (known, entry.and_then(|e| e.addr))
+            if let Some(ref bound) = bound_webvh {
+                let existing_pin =
+                    entry.map(|e| (e.last_webvh_seq, e.last_webvh_version_id.as_deref()));
+                if let Err(reason) =
+                    resolve_next_webvh_pin(&peer_did, existing_pin, Some(&bound.version_ids))
+                        .and_then(|_| self.webvh_tips.check_only(&peer_did, &bound.version_ids))
+                {
+                    drop(book);
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        "ensure_peer",
+                        "denied_webvh_pin",
+                        Some(&reason),
+                    );
+                    return AgentResponse::Error {
+                        code: "webvh_pin_violation".to_string(),
+                        message: reason,
+                    };
+                }
+                // Compare the FULL key set so withdrawing ML-KEM or ML-DSA-65 forces a full
+                // peer update instead of reusing an entry carrying stale withdrawn keys.
+                let known = entry
+                    .filter(|e| {
+                        e.wire_version == WIRE_VERSION_2
+                            && e.key_source == PeerKeySource::VerifiedWebvhLog
+                            && e.x25519_pub == bound.x25519_pub
+                            && e.mlkem768_pub == bound.mlkem768_pub
+                            && e.mldsa65_pub == bound.mldsa65_pub
+                    })
+                    .map(|e| (e.peer_id, e.wire_version));
+                (known, entry.and_then(|e| e.addr))
+            } else {
+                let known = entry
+                    .filter(|e| {
+                        e.wire_version == WIRE_VERSION_2
+                            && has_pins(
+                                e,
+                                &x25519_b64,
+                                mlkem768_b64.as_deref(),
+                                mldsa65_b64.as_deref(),
+                            )
+                    })
+                    .map(|e| (e.peer_id, e.wire_version));
+                (known, entry.and_then(|e| e.addr))
+            }
         };
         if let Some((peer_id, wire_version)) = known {
             let is_alive = || {
@@ -289,19 +417,214 @@ impl AgentDaemon {
             let accepted = self.session_manager.peer_session_state(peer_id)
                 == Some(SessionState::ResponderUnconfirmed);
             if alive || accepted {
-                let _ = self.audit.record(
-                    creds.pid,
-                    creds.uid,
-                    "ensure_peer",
-                    "allowed",
-                    Some(&format!("peer={peer_did} session=reused")),
-                );
-                return AgentResponse::Connected {
-                    peer_did,
-                    peer_id: peer_id.0,
-                    wire_version,
-                    session_ready: alive,
+                enum EnsureReuseOutcome {
+                    StillCurrent,
+                    PeerChanged,
+                    PinViolation(String),
+                    PersistenceFailed(String),
+                }
+
+                let reuse_outcome = {
+                    let _persist_guard = self.peers_persist_lock.lock();
+                    if self.persistence_quarantined.load(Ordering::SeqCst) {
+                        EnsureReuseOutcome::PersistenceFailed(
+                            "daemon persistence state is quarantined after post-rename sync failure"
+                                .to_string(),
+                        )
+                    } else {
+                        let mut book = self.peers_by_did.lock();
+                        match book.get(&peer_did) {
+                            Some(entry) if entry.peer_id == peer_id => {
+                                if let Some(ref bound) = bound_webvh {
+                                    // Re-verify key set and monotonic pin atomically under lock
+                                    // after awaiting `poll_relay_inbox`.
+                                    if entry.x25519_pub != bound.x25519_pub
+                                        || entry.mlkem768_pub != bound.mlkem768_pub
+                                        || entry.mldsa65_pub != bound.mldsa65_pub
+                                    {
+                                        EnsureReuseOutcome::PeerChanged
+                                    } else {
+                                        match resolve_next_webvh_pin(
+                                            &peer_did,
+                                            Some((
+                                                entry.last_webvh_seq,
+                                                entry.last_webvh_version_id.as_deref(),
+                                            )),
+                                            Some(&bound.version_ids),
+                                        ) {
+                                            Err(reason) => EnsureReuseOutcome::PinViolation(reason),
+                                            Ok(next_pin) => {
+                                                let protected_dids: HashSet<String> =
+                                                    book.keys().cloned().collect();
+                                                match self.webvh_tips.check_and_persist(
+                                                    self.state_dir(),
+                                                    &peer_did,
+                                                    &bound.version_ids,
+                                                    TipUpdateOptions {
+                                                        peer_verified: true,
+                                                        ..Default::default()
+                                                    },
+                                                    &protected_dids,
+                                                ) {
+                                                    Err(WebvhTipError::PinViolation(reason)) => {
+                                                        EnsureReuseOutcome::PinViolation(reason)
+                                                    }
+                                                    Err(WebvhTipError::PersistenceFailed(e)) => {
+                                                        EnsureReuseOutcome::PersistenceFailed(e)
+                                                    }
+                                                    Err(WebvhTipError::PostRenameSyncFailed(e)) => {
+                                                        self.persistence_quarantined
+                                                            .store(true, Ordering::SeqCst);
+                                                        self.quarantine_peer_in_ram_locked(
+                                                            &mut book, &peer_did,
+                                                        );
+                                                        EnsureReuseOutcome::PersistenceFailed(e)
+                                                    }
+                                                    Ok(_) => {
+                                                        let changed = entry.last_webvh_seq
+                                                            != next_pin.0
+                                                            || entry.last_webvh_version_id
+                                                                != next_pin.1;
+                                                        if changed {
+                                                            let updated = PeerBookEntry {
+                                                                peer_id: entry.peer_id,
+                                                                did: entry.did.clone(),
+                                                                x25519_pub: entry.x25519_pub,
+                                                                mlkem768_pub: entry.mlkem768_pub,
+                                                                mldsa65_pub: entry
+                                                                    .mldsa65_pub
+                                                                    .clone(),
+                                                                addr: entry.addr,
+                                                                wire_version: entry.wire_version,
+                                                                key_source:
+                                                                    PeerKeySource::VerifiedWebvhLog,
+                                                                last_webvh_seq: next_pin.0,
+                                                                last_webvh_version_id: next_pin.1,
+                                                                awaiting_confirm: entry
+                                                                    .awaiting_confirm,
+                                                                last_handshake_init_at: entry
+                                                                    .last_handshake_init_at,
+                                                                repeatable_init: entry
+                                                                    .repeatable_init
+                                                                    .clone(),
+                                                                answered_init: entry
+                                                                    .answered_init
+                                                                    .clone(),
+                                                            };
+                                                            let mut staged_peers: Vec<
+                                                                PersistedPeerBookEntry,
+                                                            > = book
+                                                                .values()
+                                                                .filter(|e| e.did != peer_did)
+                                                                .map(Self::peer_entry_to_persisted)
+                                                                .collect();
+                                                            staged_peers.push(
+                                                                Self::peer_entry_to_persisted(
+                                                                    &updated,
+                                                                ),
+                                                            );
+                                                            match self.write_persisted_peers_locked(
+                                                            staged_peers,
+                                                        ) {
+                                                            Err(
+                                                                AtomicWriteError::BeforeRename(e),
+                                                            ) => {
+                                                                self.quarantine_peer_in_ram_locked(
+                                                                    &mut book, &peer_did,
+                                                                );
+                                                                EnsureReuseOutcome::PersistenceFailed(
+                                                                    e.to_string(),
+                                                                )
+                                                            }
+                                                            Err(
+                                                                AtomicWriteError::AfterRenameSync(
+                                                                    e,
+                                                                ),
+                                                            ) => {
+                                                                self.persistence_quarantined
+                                                                    .store(true, Ordering::SeqCst);
+                                                                self.quarantine_peer_in_ram_locked(
+                                                                    &mut book, &peer_did,
+                                                                );
+                                                                EnsureReuseOutcome::PersistenceFailed(
+                                                                    e.to_string(),
+                                                                )
+                                                            }
+                                                            Ok(()) => {
+                                                                book.insert(
+                                                                    peer_did.clone(),
+                                                                    updated,
+                                                                );
+                                                                self.sender_key_cache
+                                                                    .lock()
+                                                                    .remove(&peer_did);
+                                                                EnsureReuseOutcome::StillCurrent
+                                                            }
+                                                        }
+                                                        } else {
+                                                            EnsureReuseOutcome::StillCurrent
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    EnsureReuseOutcome::StillCurrent
+                                }
+                            }
+                            // Peer was replaced or removed concurrently during `poll_relay_inbox`:
+                            // never return `Connected` for the obsolete `peer_id`.
+                            _ => EnsureReuseOutcome::PeerChanged,
+                        }
+                    }
                 };
+                match reuse_outcome {
+                    EnsureReuseOutcome::StillCurrent => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            "ensure_peer",
+                            "allowed",
+                            Some(&format!("peer={peer_did} session=reused")),
+                        );
+                        return AgentResponse::Connected {
+                            peer_did,
+                            peer_id: peer_id.0,
+                            wire_version,
+                            session_ready: alive,
+                        };
+                    }
+                    EnsureReuseOutcome::PeerChanged => {
+                        // Fall through to full `op_connect` against current peer state.
+                    }
+                    EnsureReuseOutcome::PinViolation(reason) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            "ensure_peer",
+                            "denied_webvh_pin",
+                            Some(&reason),
+                        );
+                        return AgentResponse::Error {
+                            code: "webvh_pin_violation".to_string(),
+                            message: reason,
+                        };
+                    }
+                    EnsureReuseOutcome::PersistenceFailed(reason) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            "ensure_peer",
+                            "error_persistence",
+                            Some(&reason),
+                        );
+                        return AgentResponse::Error {
+                            code: "persistence_failed".to_string(),
+                            message: format!("failed to persist peer state: {reason}"),
+                        };
+                    }
+                }
             }
         }
 
@@ -314,15 +637,27 @@ impl AgentDaemon {
                 peer_addr.map(|a| a.to_string()),
                 mlkem768_b64,
                 mldsa65_b64,
+                peer_webvh_log,
             )
             .await;
         if let AgentResponse::Connected {
             peer_did,
-            session_ready: true,
+            peer_id,
+            session_ready,
             ..
         } = &resp
         {
-            self.inbox_tracker.lock().confirm_session(peer_did);
+            if !self.is_current_peer_id(peer_did, PeerId(*peer_id)) {
+                return AgentResponse::Error {
+                    code: "peer_replaced".to_string(),
+                    message: format!(
+                        "peer '{peer_did}' registration was superseded while connecting"
+                    ),
+                };
+            }
+            if *session_ready {
+                self.inbox_tracker.lock().confirm_session(peer_did);
+            }
         }
         resp
     }

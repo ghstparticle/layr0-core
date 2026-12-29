@@ -201,6 +201,7 @@ async fn known_peers_use_wire_v2_and_sealed_is_opt_in() {
         peer_x25519_pub_b64: x25519_pub_b64,
         peer_mlkem768_pub_b64: Some(mlkem768_pub_b64),
         peer_mldsa65_pub_b64: Some(mldsa65_pub_b64),
+        peer_webvh_log: None,
     };
     let mut sessions = Vec::new();
     for _ in 0..2 {
@@ -803,4 +804,462 @@ async fn mcp_client_is_told_about_messages_but_not_their_text() {
         "{text}"
     );
     drop(stdin);
+}
+
+/// P1 #1 Round-4 regression test (CLI): `layr0 send` MUST submit verified v2 deactivation and
+/// final X25519 withdrawal to the custody daemon via `ObserveWebvhLog` BEFORE returning the
+/// eligibility error so replaying signed v1 fails closed before and after daemon restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_send_commits_v2_deactivation_and_x25519_withdrawal_and_blocks_v1_replay() {
+    use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+    use layr0_sdk::webvh::{
+        create_initial_entry, create_update_entry, serialize_did_jsonl, WebvhLogEntry,
+        WebvhParameters,
+    };
+
+    let net = Net::start().await;
+    let alice = net.agent("alice-cli-r4").await;
+
+    // Peer A: v1 active -> v2 deactivated.
+    let xa = *IdentityKeypair::generate().public_key();
+    let mldsa_a = MlDsa65KeyPair::generate().unwrap();
+    let ka1 = PreRotatedUpdateKey::generate();
+    let ka2 = PreRotatedUpdateKey::generate();
+    let state_a1 = build_v2_did_document_from_pubkeys_with_mlkem(
+        &format!(
+            "did:webvh:{{SCID}}:127.0.0.1%3A{}:agents:cli-deact",
+            net.host.port
+        ),
+        mldsa_a.public_key(),
+        xa.as_bytes(),
+        None,
+        None,
+        None,
+        &[2, 1],
+    );
+    let (did_a, ea1, _) =
+        create_initial_entry(&state_a1, ka1, &ka2, "2026-12-08T10:00:00Z", false, None).unwrap();
+    let deact_params = WebvhParameters {
+        method: None,
+        scid: None,
+        update_keys: Some(vec![ka2.multikey()]),
+        next_key_hashes: Some(vec![]),
+        witness: None,
+        watchers: None,
+        portable: None,
+        deactivated: Some(true),
+        ttl: None,
+    };
+    let hash_doc = json!({
+        "versionId": ea1.version_id,
+        "versionTime": "2026-12-08T10:05:00Z",
+        "parameters": deact_params,
+        "state": ea1.state,
+    });
+    let deact_vid = format!("2-{}", compute_jcs_entry_hash(&hash_doc).unwrap());
+    let sign_doc = json!({
+        "versionId": deact_vid,
+        "versionTime": "2026-12-08T10:05:00Z",
+        "parameters": deact_params,
+        "state": ea1.state,
+    });
+    let deact_proof = serde_json::to_value(
+        ka2.consume_to_sign(&sign_doc, "2026-12-08T10:05:00Z")
+            .unwrap(),
+    )
+    .unwrap();
+    let ea2 = WebvhLogEntry {
+        version_id: deact_vid,
+        version_time: "2026-12-08T10:05:00Z".to_string(),
+        parameters: deact_params,
+        state: ea1.state.clone(),
+        proof: vec![deact_proof],
+    };
+    let jsonl_a1 = serialize_did_jsonl(std::slice::from_ref(&ea1)).unwrap();
+    let jsonl_a2 = serialize_did_jsonl(&[ea1.clone(), ea2]).unwrap();
+
+    // Peer B: v1 active -> v2 final X25519 withdrawal.
+    let xb = *IdentityKeypair::generate().public_key();
+    let mldsa_b = MlDsa65KeyPair::generate().unwrap();
+    let kb1 = PreRotatedUpdateKey::generate();
+    let kb2 = PreRotatedUpdateKey::generate();
+    let kb3 = PreRotatedUpdateKey::generate();
+    let state_b1 = build_v2_did_document_from_pubkeys_with_mlkem(
+        &format!(
+            "did:webvh:{{SCID}}:127.0.0.1%3A{}:agents:cli-nox",
+            net.host.port
+        ),
+        mldsa_b.public_key(),
+        xb.as_bytes(),
+        None,
+        None,
+        None,
+        &[2, 1],
+    );
+    let (did_b, eb1, _) =
+        create_initial_entry(&state_b1, kb1, &kb2, "2026-12-08T10:00:00Z", false, None).unwrap();
+    let mut state_b2 = eb1.state.clone();
+    if let Some(vms) = state_b2
+        .get_mut("verificationMethod")
+        .and_then(|v| v.as_array_mut())
+    {
+        vms.retain(|vm| {
+            vm.get("id").and_then(|v| v.as_str()) != Some(&format!("{did_b}#key-x25519"))
+        });
+    }
+    if let Some(obj) = state_b2.as_object_mut() {
+        obj.insert("keyAgreement".to_string(), json!([]));
+    }
+    let eb2 = create_update_entry(
+        &eb1.version_id,
+        &state_b2,
+        kb2,
+        &kb3,
+        "2026-12-08T10:05:00Z",
+    )
+    .unwrap();
+    let jsonl_b1 = serialize_did_jsonl(std::slice::from_ref(&eb1)).unwrap();
+    let jsonl_b2 = serialize_did_jsonl(&[eb1.clone(), eb2]).unwrap();
+
+    // 1. Register signed v1 for both peers via `layr0 send` (EnsurePeer registers v1 even when
+    //    the peer has no active responder online; we verify the peer is persisted in peers.cbor).
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-deact/did.jsonl".into(), jsonl_a1.clone());
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-nox/did.jsonl".into(), jsonl_b1.clone());
+    let _ = alice.output(&["send", &did_a, "v1-a", LOCAL_DID]).await;
+    let _ = alice.output(&["send", &did_b, "v1-b", LOCAL_DID]).await;
+
+    // 2. Serve v2 deactivation / v2 final X25519 withdrawal -> `layr0 send` MUST fail AND
+    //    commit both retirements to the daemon via `ObserveWebvhLog`!
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-deact/did.jsonl".into(), jsonl_a2);
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-nox/did.jsonl".into(), jsonl_b2);
+    let out_a = alice.output(&["send", &did_a, "v2-a", LOCAL_DID]).await;
+    assert_ne!(code(&out_a), 0);
+    assert!(
+        stderr(&out_a).contains("deactivated"),
+        "expected deactivated error, got: {}",
+        stderr(&out_a)
+    );
+    let out_b = alice.output(&["send", &did_b, "v2-b", LOCAL_DID]).await;
+    assert_ne!(code(&out_b), 0);
+    assert!(
+        stderr(&out_b).contains("no active X25519"),
+        "expected no active X25519 error, got: {}",
+        stderr(&out_b)
+    );
+
+    // 3. Replay signed v1 via `layr0 send` before AND after daemon restart -> MUST fail with
+    //    `webvh_pin_violation` (never re-registering v1)!
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-deact/did.jsonl".into(), jsonl_a1.clone());
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-nox/did.jsonl".into(), jsonl_b1.clone());
+    let replay_a = alice.output(&["send", &did_a, "replay-a", LOCAL_DID]).await;
+    assert_ne!(code(&replay_a), 0);
+    assert!(
+        stderr(&replay_a).contains("webvh_pin_violation"),
+        "replaying v1 after CLI deactivation must fail with webvh_pin_violation, got: {}",
+        stderr(&replay_a)
+    );
+    let replay_b = alice.output(&["send", &did_b, "replay-b", LOCAL_DID]).await;
+    assert_ne!(code(&replay_b), 0);
+    assert!(
+        stderr(&replay_b).contains("webvh_pin_violation"),
+        "replaying v1 after CLI X25519 withdrawal must fail with webvh_pin_violation, got: {}",
+        stderr(&replay_b)
+    );
+
+    // Restart daemon and confirm v1 replay STILL fails closed!
+    let alice_dir = alice.dir;
+    alice.daemon.shutdown().await;
+    let alice_daemon2 = daemon(alice_dir.path(), &net.relay.base_url()).await;
+    let replay_a2 = layr0(alice_dir.path(), &["send", &did_a, "replay-a2", LOCAL_DID])
+        .output()
+        .await
+        .unwrap();
+    assert_ne!(code(&replay_a2), 0);
+    assert!(
+        stderr(&replay_a2).contains("webvh_pin_violation"),
+        "{}",
+        stderr(&replay_a2)
+    );
+    let replay_b2 = layr0(alice_dir.path(), &["send", &did_b, "replay-b2", LOCAL_DID])
+        .output()
+        .await
+        .unwrap();
+    assert_ne!(code(&replay_b2), 0);
+    assert!(
+        stderr(&replay_b2).contains("webvh_pin_violation"),
+        "{}",
+        stderr(&replay_b2)
+    );
+
+    alice_daemon2.shutdown().await;
+}
+
+/// P1 #1 Round-5 regression test (CLI): when verified v2 keeps X25519 and withdraws the last
+/// ML-DSA-65 signing key, `layr0 send` MUST submit v2 via `ObserveWebvhLog` BEFORE returning
+/// the missing-signing-key error so the daemon clears the stored ML-DSA-65 key, rejects stale
+/// v1-signed sealed mail after restart, and recovers cleanly on verified v3.
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_send_commits_mldsa_withdrawal_rejects_stale_sealed_mail_and_recovers_on_v3() {
+    use base64::prelude::*;
+    use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+    use layr0_core::crypto::sealed::{
+        seal_envelope, SealedRecipient, DEFAULT_SEALED_TTL_SECS, SEALED_PQ_V1_RELAY_TYPE,
+    };
+    use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+    use layr0_sdk::webvh::{create_initial_entry, create_update_entry, serialize_did_jsonl};
+
+    let net = Net::start().await;
+    let alice = net.agent("alice-cli-mldsa").await;
+
+    let x_peer = *IdentityKeypair::generate().public_key();
+    let (_, mlkem_peer) = MlKem768DecapsulationKey::generate().unwrap();
+    let mldsa_v1 = MlDsa65KeyPair::generate().unwrap();
+    let mldsa_v3 = MlDsa65KeyPair::generate().unwrap();
+    let k1 = PreRotatedUpdateKey::generate();
+    let k2 = PreRotatedUpdateKey::generate();
+    let k3 = PreRotatedUpdateKey::generate();
+    let k4 = PreRotatedUpdateKey::generate();
+
+    let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+        &format!(
+            "did:webvh:{{SCID}}:127.0.0.1%3A{}:agents:cli-mldsa-w",
+            net.host.port
+        ),
+        mldsa_v1.public_key(),
+        x_peer.as_bytes(),
+        Some(&mlkem_peer),
+        None,
+        None,
+        &[2, 1],
+    );
+    let (peer_did, e1, _) =
+        create_initial_entry(&state1, k1, &k2, "2026-12-08T10:00:00Z", false, None).unwrap();
+
+    // v2 keeps X25519 and removes the ML-DSA-65 signing key.
+    let mut state2 = e1.state.clone();
+    if let Some(vms) = state2
+        .get_mut("verificationMethod")
+        .and_then(|v| v.as_array_mut())
+    {
+        vms.retain(|vm| {
+            !vm.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id.contains("#key-mldsa"))
+        });
+    }
+    if let Some(obj) = state2.as_object_mut() {
+        obj.insert("authentication".to_string(), json!([]));
+        obj.insert("assertionMethod".to_string(), json!([]));
+    }
+    let e2 = create_update_entry(&e1.version_id, &state2, k2, &k3, "2026-12-08T10:05:00Z").unwrap();
+
+    // v3 restores a fresh ML-DSA-65 key.
+    let state3 = build_v2_did_document_from_pubkeys_with_mlkem(
+        &peer_did,
+        mldsa_v3.public_key(),
+        x_peer.as_bytes(),
+        Some(&mlkem_peer),
+        None,
+        None,
+        &[2, 1],
+    );
+    let e3 = create_update_entry(&e2.version_id, &state3, k3, &k4, "2026-12-08T10:10:00Z").unwrap();
+
+    let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+    let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2.clone()]).unwrap();
+    let jsonl_v3 = serialize_did_jsonl(&[e1, e2, e3]).unwrap();
+
+    // 1. Register signed v1 via `layr0 send --sealed`.
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-mldsa-w/did.jsonl".into(), jsonl_v1);
+    alice
+        .json(&["send", &peer_did, "v1", "--sealed", "--json", LOCAL_DID])
+        .await;
+
+    // 2. Serve v2 (ML-DSA-65 withdrawn) -> `layr0 send` MUST fail AND commit v2 via ObserveWebvhLog!
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-mldsa-w/did.jsonl".into(), jsonl_v2);
+    let out_v2 = alice
+        .output(&["send", &peer_did, "v2", "--sealed", LOCAL_DID])
+        .await;
+    assert_ne!(code(&out_v2), 0);
+    assert!(
+        stderr(&out_v2).contains("no active ML-DSA-65"),
+        "expected missing ML-DSA-65 error, got: {}",
+        stderr(&out_v2)
+    );
+
+    // 3. Restart daemon and deliver a fresh sealed envelope signed by withdrawn v1 key ->
+    //    MUST deliver 0 messages!
+    let alice_dir = alice.dir;
+    let alice_did = alice.did;
+    let alice_jsonl = std::fs::read_to_string(alice_dir.path().join("did.jsonl")).unwrap();
+    let alice_log = layr0_sdk::webvh::verify_did_log(
+        &alice_did,
+        &alice_jsonl,
+        None,
+        chrono::Utc::now().timestamp(),
+    )
+    .unwrap();
+    let alice_x = alice_log.current_x25519_keys()[0];
+    let alice_mlkem = alice_log.current_mlkem768_keys()[0];
+
+    alice.daemon.shutdown().await;
+    let alice_daemon2 = daemon(alice_dir.path(), &net.relay.base_url()).await;
+    let client2 = AgentClient::new(alice_daemon2.socket_path());
+
+    let store =
+        layr0_relay::store::RelayStore::open(&net._relay_dir.path().join("r.db").to_string_lossy())
+            .unwrap();
+    let limits = layr0_relay::store::StorageLimits {
+        max_inbox_depth: 1000,
+        max_total_messages: 50_000,
+        max_total_bytes: 64 * 1024 * 1024,
+        max_sender_bytes: 16 * 1024 * 1024,
+    };
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    let stale_env = seal_envelope(
+        &peer_did,
+        &mldsa_v1,
+        SealedRecipient {
+            did: &alice_did,
+            x25519_pk: &alice_x,
+            mlkem768_pk: &alice_mlkem,
+        },
+        b"cli-stale-v1-signed",
+        now_secs,
+        DEFAULT_SEALED_TTL_SECS,
+    )
+    .unwrap();
+    store
+        .enqueue_message(
+            layr0_relay::store::NewMessage {
+                recipient_did: alice_did.clone(),
+                sender_did: peer_did.clone(),
+                msg_type: SEALED_PQ_V1_RELAY_TYPE.to_string(),
+                payload: BASE64_STANDARD.encode(stale_env.to_cbor().unwrap()),
+                receiver_index: None,
+                setup_mac: None,
+                created_at: now_secs,
+                expires_at: now_secs + DEFAULT_SEALED_TTL_SECS,
+            },
+            limits,
+            now_secs,
+        )
+        .await
+        .unwrap();
+
+    let recv1 = client2
+        .call(&AgentOp::Recv {
+            max_messages: Some(10),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&recv1, AgentResponse::Received { messages } if messages.is_empty()),
+        "stale v1-signed mail after CLI ML-DSA-65 withdrawal must be rejected, got {recv1:?}"
+    );
+
+    // 4. Serve v3 restoring fresh ML-DSA-65 key -> CLI `send --sealed` succeeds and v3-signed
+    //    sealed mail delivers once!
+    net.host
+        .routes
+        .lock()
+        .insert("/agents/cli-mldsa-w/did.jsonl".into(), jsonl_v3);
+    let out_v3 = layr0(
+        alice_dir.path(),
+        &["send", &peer_did, "v3", "--sealed", "--json", LOCAL_DID],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert_eq!(code(&out_v3), 0, "v3 send failed: {}", stderr(&out_v3));
+
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    let fresh_env = seal_envelope(
+        &peer_did,
+        &mldsa_v3,
+        SealedRecipient {
+            did: &alice_did,
+            x25519_pk: &alice_x,
+            mlkem768_pk: &alice_mlkem,
+        },
+        b"cli-fresh-v3-signed",
+        now_secs,
+        DEFAULT_SEALED_TTL_SECS,
+    )
+    .unwrap();
+    store
+        .enqueue_message(
+            layr0_relay::store::NewMessage {
+                recipient_did: alice_did.clone(),
+                sender_did: peer_did.clone(),
+                msg_type: SEALED_PQ_V1_RELAY_TYPE.to_string(),
+                payload: BASE64_STANDARD.encode(fresh_env.to_cbor().unwrap()),
+                receiver_index: None,
+                setup_mac: None,
+                created_at: now_secs,
+                expires_at: now_secs + DEFAULT_SEALED_TTL_SECS,
+            },
+            limits,
+            now_secs,
+        )
+        .await
+        .unwrap();
+    let mut delivered = Vec::new();
+    for _ in 0..30 {
+        let recv2 = client2
+            .call(&AgentOp::Recv {
+                max_messages: Some(10),
+            })
+            .await
+            .unwrap();
+        if let AgentResponse::Received { messages } = recv2 {
+            if !messages.is_empty() {
+                delivered = messages;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (remaining_msgs, _) = store
+        .list_messages_filtered(alice_did.clone(), 20, 4 * 1024 * 1024, 0, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "remaining_on_relay={:?} v3_send_stderr={} audit={}",
+        remaining_msgs
+            .iter()
+            .map(|m| (&m.id, &m.msg_type, &m.from))
+            .collect::<Vec<_>>(),
+        stderr(&out_v3),
+        std::fs::read_to_string(alice_dir.path().join("audit.jsonl")).unwrap_or_default()
+    );
+    assert_eq!(delivered[0].payload, b"cli-fresh-v3-signed");
+
+    alice_daemon2.shutdown().await;
 }

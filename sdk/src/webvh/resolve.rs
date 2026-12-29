@@ -160,6 +160,28 @@ impl VerifiedDidLog {
             .expect("VerifiedDidLog always has at least one verified version")
     }
 
+    pub fn latest_version_num(&self) -> u64 {
+        self.latest().version_num
+    }
+
+    pub fn latest_version_id(&self) -> &str {
+        &self.latest().version_id
+    }
+
+    /// Look up the verified `versionId` at 1-based sequence number `version_num` in O(1).
+    pub fn version_id_at(&self, version_num: u64) -> Option<&str> {
+        let idx = usize::try_from(version_num.checked_sub(1)?).ok()?;
+        self.versions
+            .get(idx)
+            .filter(|v| v.version_num == version_num)
+            .map(|v| v.version_id.as_str())
+    }
+
+    /// Return the ordered list of verified `versionId` strings (`1-...`, `2-...`, ...).
+    pub fn version_ids(&self) -> Vec<String> {
+        self.versions.iter().map(|v| v.version_id.clone()).collect()
+    }
+
     pub fn latest_document(&self) -> &Value {
         &self.latest().state
     }
@@ -323,6 +345,33 @@ impl VerifiedDidLog {
         }
         vec![]
     }
+}
+
+/// Return `true` if any entry in `did_jsonl` activates a non-empty `did:webvh` witness policy
+/// (`parameters.witness` with `threshold > 0` and at least one witness), meaning verification
+/// requires a sibling `did-witness.json` file.
+///
+/// Unwitnessed logs return `false` so fetchers avoid any extra HTTP request.
+pub fn did_log_requires_witness(did_jsonl: &str) -> bool {
+    let mut count = 0usize;
+    for line in did_jsonl.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        count += 1;
+        if count > MAX_LOG_ENTRIES {
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let Some(witness_val) = val.get("parameters").and_then(|p| p.get("witness")) else {
+            continue;
+        };
+        if let Ok(param) = serde_json::from_value::<WitnessParameter>(witness_val.clone()) {
+            if param.is_active() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Verify an entire `did.jsonl` log (and optional `did-witness.json`) for `target_did`.

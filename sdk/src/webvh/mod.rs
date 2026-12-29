@@ -15,15 +15,18 @@ pub use eddsa_jcs::{
     sign_eddsa_jcs_2022, verify_eddsa_jcs_2022_proof, DataIntegrityProof, PreRotatedUpdateKey,
     DI_CRYPTOSUITE_EDDSA_JCS_2022,
 };
-pub use fetch::{fetch_active_did_log, DidLogFetchError};
+pub use fetch::{
+    derive_sibling_witness_url, fetch_active_did_log, fetch_active_did_log_with_raw,
+    fetch_verified_did_log, fetch_verified_did_log_with_raw, DidLogFetchError, FetchedDidLog,
+};
 pub use log::{
     alias_proof_message, create_initial_entry, create_update_entry, serialize_did_jsonl,
     WebvhLogEntry, WebvhParameters, WitnessDescriptor, WitnessFileEntry, WitnessParameter,
     ALIAS_PROOF_DOMAIN_LABEL,
 };
 pub use resolve::{
-    parse_utc_iso8601, verify_did_log, AliasStatus, KeyResolutionStatus, KeyValidityWindow,
-    VerifiedDidLog, VerifiedLogVersion,
+    did_log_requires_witness, parse_utc_iso8601, verify_did_log, AliasStatus, KeyResolutionStatus,
+    KeyValidityWindow, VerifiedDidLog, VerifiedLogVersion,
 };
 pub use scid::{
     compute_jcs_entry_hash, compute_next_key_hash, sha256_multihash_b58, ParsedWebvhDid,

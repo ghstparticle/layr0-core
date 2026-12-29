@@ -22,13 +22,67 @@
 #
 # Exit 0 only if every requested row's outcome == its EXPECT.
 set -uo pipefail
-REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; cd "$REPO"
+REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO" || { echo "ERROR: cannot cd to repository root $REPO" >&2; exit 1; }
+if ! dirty="$(git status --porcelain --untracked-files=all -- src sdk/src layr0/src)"; then
+  echo "ERROR: teeth.sh requires a git working tree (git status failed)." >&2
+  exit 1
+fi
+if [ -n "$dirty" ]; then
+  {
+    echo "ERROR: teeth.sh refuses to run with uncommitted or untracked changes in src/, sdk/src/, or layr0/src/:"
+    echo "$dirty"
+    echo "Commit, stash, or remove these changes before running teeth.sh."
+  } >&2
+  exit 1
+fi
+if ! HEAD_COMMIT="$(git rev-parse --verify HEAD)"; then
+  echo "ERROR: teeth.sh requires a valid HEAD commit (git rev-parse HEAD failed)." >&2
+  exit 1
+fi
+if ! head_tree="$(git ls-tree -r "$HEAD_COMMIT" -- src sdk layr0)"; then
+  echo "ERROR: teeth.sh requires a valid HEAD commit (git ls-tree failed)." >&2
+  exit 1
+fi
+symlinks="$(printf '%s\n' "$head_tree" | awk '$1 == "120000" { print $4 }')"
+if [ -n "$symlinks" ]; then
+  {
+    echo "ERROR: teeth.sh refuses symlinked entries in HEAD under src/, sdk/, or layr0/:"
+    echo "$symlinks"
+  } >&2
+  exit 1
+fi
+
 export PATH="$HOME/.cargo/bin:$PATH" RUSTUP_TOOLCHAIN=nightly
 SECS="${TEETH_SECS:-60}"
 ONLY="${1:-}"
-TMP="$(mktemp -d)"
-cleanup() { git checkout -- src/ sdk/src/ layr0/src/ 2>/dev/null || true; rm -rf "$TMP"; }
+TMP="$(mktemp -d)" || { echo "ERROR: mktemp -d failed." >&2; exit 1; }
+cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
+
+# Export the pinned HEAD commit into a disposable copy so all bug injections,
+# builds, and cleanup happen completely outside the user's working tree (never
+# running git checkout).
+WORK="$TMP/work"
+mkdir -p "$WORK" || { echo "ERROR: failed to create disposable workspace." >&2; exit 1; }
+if ! git archive "$HEAD_COMMIT" | tar -x -C "$WORK"; then
+  echo "ERROR: failed to export HEAD ($HEAD_COMMIT) into disposable workspace." >&2
+  exit 1
+fi
+
+reject_symlinks() {
+  local cur="$1" rel="$2" part
+  local IFS='/'
+  for part in $rel; do
+    [ -z "$part" ] && continue
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      echo "ERROR: refusing symlinked path component: $cur" >&2
+      return 1
+    fi
+  done
+  [ -f "$cur" ] && [ ! -L "$cur" ]
+}
 
 # target | src-file | injected-bug (sed) | EXPECT | catch-signal-regex
 # Anchors are unique (verified). Robustness rows disable a guard -> OOB panic, or
@@ -76,20 +130,44 @@ while IFS='|' read -r target file inject expect sig1 sig2; do
   [ -z "$target" ] && continue
   if [ -n "$ONLY" ]; then case " $ONLY " in *" $target "*) ;; *) continue;; esac; fi
 
-  cdir="$TMP/$target"; mkdir -p "$cdir"
-  while IFS= read -r f; do [ -f "$f" ] && cp "$f" "$cdir/"; done < <(git ls-files "stress/fuzz/corpus/$target")
+  cdir="$TMP/corpus/$target"; mkdir -p "$cdir"
+  while IFS= read -r f; do
+    [ -n "$f" ] && [ -f "$WORK/$f" ] && [ ! -L "$WORK/$f" ] && cp "$WORK/$f" "$cdir/"
+  done < <(git -C "$REPO" ls-tree -r --name-only "$HEAD_COMMIT" -- "stress/fuzz/corpus/$target")
   seeds=$(ls -1 "$cdir" 2>/dev/null | wc -l | tr -d ' ')
 
-  before=$(shasum "$file" | awk '{print $1}')
-  sed -i '' "$inject" "$file"
-  after=$(shasum "$file" | awk '{print $1}')
+  work_file="$WORK/$file"
+  orig_file="$TMP/orig_file"
+  if ! reject_symlinks "$WORK" "$file"; then
+    printf '%-22s %-7s %-7s %s\n' "$target" "$expect" "INJ-FAIL" "missing or symlinked path"
+    fail=$((fail+1)); continue
+  fi
+  if ! cp "$work_file" "$orig_file"; then
+    echo "ERROR: failed to back up $work_file before injection." >&2
+    exit 1
+  fi
+  before=$(shasum "$work_file" | awk '{print $1}')
+  if ! sed "$inject" "$orig_file" > "$work_file"; then
+    echo "ERROR: failed to inject mutation into $work_file." >&2
+    exit 1
+  fi
+  after=$(shasum "$work_file" | awk '{print $1}')
   if [ "$before" = "$after" ]; then
+    if ! mv -f "$orig_file" "$work_file" || ! touch "$work_file"; then
+      echo "ERROR: failed to restore $work_file after anchor mismatch." >&2
+      exit 1
+    fi
     printf '%-22s %-7s %-7s %s\n' "$target" "$expect" "INJ-FAIL" "anchor did not match"
-    git checkout -- "$file"; fail=$((fail+1)); continue
+    fail=$((fail+1)); continue
   fi
 
-  out=$(cargo fuzz run --fuzz-dir stress/fuzz "$target" "$cdir" -- -max_total_time="$SECS" 2>&1)
-  git checkout -- "$file"
+  out=$(cd "$WORK" && cargo fuzz run --fuzz-dir stress/fuzz "$target" "$cdir" -- -max_total_time="$SECS" 2>&1)
+  # Restore clean source and explicitly refresh mtime so Cargo never treats the
+  # prior mutated dependency build artifact as fresh on subsequent rows.
+  if ! mv -f "$orig_file" "$work_file" || ! touch "$work_file"; then
+    echo "ERROR: failed to restore $work_file or refresh its timestamp." >&2
+    exit 1
+  fi
 
   if echo "$out" | grep -qiE 'error\[|could not compile|linking with'; then
     got="BUILD-FAIL"
