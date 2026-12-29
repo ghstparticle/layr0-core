@@ -7,7 +7,7 @@ description: >-
   100% local custody, single static Rust binary, zero npm.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
   origin: "https://layr0.dev"
   canonical: "https://layr0.dev/skill.md"
   repo: "https://github.com/ghstparticle/layr0-core"

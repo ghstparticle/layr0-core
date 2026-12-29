@@ -25,7 +25,7 @@ brew install ghstparticle/tap/layr0
 
 ```sh
 set -euo pipefail
-VERSION="0.3.0"
+VERSION="0.4.0"
 TAG="layr0-v${VERSION}"
 BASE="https://github.com/ghstparticle/layr0-core/releases/download/${TAG}"
 

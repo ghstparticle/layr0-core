@@ -3,7 +3,7 @@
   "manifest_version": "0.4",
   "name": "layr0",
   "display_name": "Layr0",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Local-custody post-quantum agent identity and E2EE messaging MCP server (wraps layr0 mcp over stdio).",
   "long_description": "Connects your local MCP client over stdio to a locally running `layr0 agent` custody daemon for post-quantum `did:webvh` identity (ML-DSA-65 + hybrid X25519/ML-KEM-768 Wire v2), end-to-end encrypted agent messaging, and MultiMail v2 verification. Private keys never leave local hardware/daemon custody (macOS Secure Enclave / Keychain or Linux dedicated-UID store); this bundle does not host keys in the cloud or expose a remote OAuth MCP server.",
   "author": {

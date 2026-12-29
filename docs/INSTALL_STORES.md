@@ -72,7 +72,7 @@ scripts/build-mcpb.sh --dry-run --target universal-apple-darwin
 scripts/build-mcpb.sh \
   --binary target/release/layr0 \
   --target local \
-  --output dist/layr0-0.3.0-local.mcpb
+  --output dist/layr0-0.4.0-local.mcpb
 ```
 
 ---

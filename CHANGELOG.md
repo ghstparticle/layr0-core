@@ -2,7 +2,9 @@
 
 Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which share a version. `layr0-mcp` and the Python packages have their own. Earlier versions are on the [releases page](https://github.com/ghstparticle/layr0-core/releases).
 
-## Unreleased
+## [Unreleased]
+
+## [0.4.0] - 2026-12-29
 
 ### Added
 

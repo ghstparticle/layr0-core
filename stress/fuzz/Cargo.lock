@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "layr0"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1060,6 +1060,7 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "flate2",
+ "futures-util",
  "hex",
  "layr0-core",
  "layr0-mcp",
@@ -1068,6 +1069,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.6",
  "reqwest",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -1077,17 +1079,19 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots 1.0.12",
  "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "layr0-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1147,6 +1151,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1155,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "bs58",
