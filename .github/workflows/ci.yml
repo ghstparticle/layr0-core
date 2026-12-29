@@ -13,6 +13,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Ephemeral runners never benefit from incremental dep-graphs; disabling
+# incremental compilation avoids wasted disk/CPU and keeps build caches lean.
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   # Its own job so the conditional jobs below do not wait for the test suite. Those
   # jobs also run when this one fails: a broken classifier must not skip a gate.
@@ -20,9 +29,12 @@ jobs:
     name: Classify changed paths
     timeout-minutes: 5
     outputs:
-      rust: ${{ steps.scope.outputs.rust }}
-      security: ${{ steps.scope.outputs.security }}
+      rust_changed: ${{ steps.scope.outputs.rust_changed }}
+      fuzz_changed: ${{ steps.scope.outputs.fuzz_changed }}
       explore: ${{ steps.scope.outputs.explore }}
+      workerd_changed: ${{ steps.scope.outputs.workerd_changed }}
+      adapters_changed: ${{ steps.scope.outputs.adapters_changed }}
+      policy_changed: ${{ steps.scope.outputs.policy_changed }}
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v5
@@ -38,6 +50,13 @@ jobs:
 
   test:
     name: Test + Clippy
+    needs: scope
+    if: >-
+      ${{ !cancelled() && (
+        needs.scope.result != 'success' ||
+        needs.scope.outputs.rust_changed == 'true' ||
+        needs.scope.outputs.policy_changed == 'true'
+      ) }}
     timeout-minutes: 30
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
@@ -51,18 +70,21 @@ jobs:
       - name: Check SKILL.md against the CLI, MCP tools and installer
         run: python3 scripts/tests/test_skill_md_sync.py
       - name: No ignored normative MCP cases
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         run: |
           if grep -rn '#\[ignore' mcp/tests mcp/src; then
             echo "::error::ignored test found — workspace tests must run all normative MCP cases"
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (resolved 2026-07-01)
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         with:
           # Explicit: with a SHA ref the action can no longer infer the
           # toolchain from the @ref name (it reads @stable/@1.x from the ref).
           toolchain: stable
           components: clippy, rustfmt
       - uses: actions/cache@v5
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         with:
           path: |
             ~/.cargo/registry/
@@ -72,19 +94,32 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
       - name: Fetch locked dependencies for offline artifact checks
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         run: cargo fetch --locked
       - uses: taiki-e/install-action@16b05812d776ae1dfaabc8277e421fb6d2506419 # v2 (v2.82.7)
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         with:
           tool: cargo-nextest@0.9.138
-      - run: cargo nextest run --workspace
+      - if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
+        run: cargo nextest run --workspace
       # nextest does not run doctests.
-      - run: cargo test --workspace --doc
-      - run: cargo clippy --workspace -- -D warnings
-      - run: cargo fmt --all -- --check
+      - if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
+        run: cargo test --workspace --doc
+      - if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
+        run: cargo clippy --workspace -- -D warnings
+      - if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
+        run: cargo fmt --all -- --check
 
   # Adapter examples use only the Python and Node standard libraries.
   adapters:
     name: Adapter examples
+    needs: scope
+    if: >-
+      ${{ !cancelled() && (
+        needs.scope.result != 'success' ||
+        needs.scope.outputs.adapters_changed == 'true' ||
+        needs.scope.outputs.rust_changed == 'true'
+      ) }}
     timeout-minutes: 10
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
@@ -102,6 +137,13 @@ jobs:
   # for raw ML-DSA-65 (empty ctx passes, non-empty ctx fails), COSE_Sign1, and RFC 9421 sig2.
   cross-runtime-mldsa:
     name: Cross-runtime ML-DSA-65 (Rust <-> workerd)
+    needs: scope
+    if: >-
+      ${{ !cancelled() && (
+        needs.scope.result != 'success' ||
+        needs.scope.outputs.rust_changed == 'true' ||
+        needs.scope.outputs.workerd_changed == 'true'
+      ) }}
     timeout-minutes: 15
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
@@ -122,33 +164,22 @@ jobs:
       - name: Run Rust <-> workerd bidirectional ML-DSA-65 harness
         run: bash tests/xruntime/run.sh
 
-  # A Rust/MSRV promise matters when Rust code, manifests or CI checks change.
+  # A Rust/MSRV promise matters when Rust code, manifests or ci.yml change.
+  # Both the declared 1.86.0 floor and the 1.84.0 negative boundary run in one
+  # job so the 10-second rejection check does not boot a separate runner VM.
   msrv:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust == 'true') }}
-    name: MSRV ${{ matrix.toolchain }} (${{ matrix.expectation }})
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true') }}
+    name: MSRV 1.86.0 (supported)
+    timeout-minutes: 25
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # 1.86 is the DECLARED floor: the strictest dependency declaration in the
-          # locked graph (icu_* 2.2.0 / idna_adapter 1.2.2 declare rust-version 1.86).
-          - toolchain: 1.86.0
-            expectation: supported
-          # Below-floor guard uses 1.84, NOT 1.85: cargo does not hard-enforce a
-          # dependency's declared rust-version at check time, and 1.85 happens to
-          # compile the tree. 1.84 is the mechanically-enforceable boundary — edition
-          # 2024 (base64ct 1.8.3) stabilized in 1.85, so 1.84 cannot even parse it and
-          # fails hard. This proves the tree needs >1.84; the 1.86 declaration is the
-          # honest promise above that.
-          - toolchain: 1.84.0
-            expectation: rejected
     steps:
       - uses: actions/checkout@v5
+      # 1.86 is the DECLARED floor: the strictest dependency declaration in the
+      # locked graph (icu_* 2.2.0 / idna_adapter 1.2.2 declare rust-version 1.86).
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # 1.x (resolved 2026-07-01)
         with:
-          toolchain: ${{ matrix.toolchain }}
+          toolchain: 1.86.0
       - uses: actions/cache@v5
         with:
           path: |
@@ -156,36 +187,48 @@ jobs:
             ~/.cargo/git/
             target/
           # Not "-cargo-": the test job's restore key would match this cache.
-          key: ${{ runner.os }}-msrv-${{ matrix.toolchain }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-msrv-1.86.0-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-msrv-${{ matrix.toolchain }}-
-      - name: Check locked workspace at the MSRV boundary
-        env:
-          EXPECTATION: ${{ matrix.expectation }}
+            ${{ runner.os }}-msrv-1.86.0-
+      - name: Check locked workspace at declared MSRV (1.86.0)
+        run: |
+          if ! cargo +1.86.0 check --workspace --locked --all-targets --all-features; then
+            echo "::error::declared MSRV (1.86.0) failed the locked workspace check"
+            exit 1
+          fi
+      # Below-floor guard uses 1.84, NOT 1.85: cargo does not hard-enforce a
+      # dependency's declared rust-version at check time, and 1.85 happens to
+      # compile the tree. 1.84 is the mechanically-enforceable boundary — edition
+      # 2024 (base64ct 1.8.3) stabilized in 1.85, so 1.84 cannot even parse it and
+      # fails hard. This proves the tree needs >1.84; the 1.86 declaration is the
+      # honest promise above that.
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # 1.x (resolved 2026-07-01)
+        with:
+          toolchain: 1.84.0
+      - name: Check below-floor MSRV (1.84.0) is rejected
         run: |
           set +e
-          cargo check --workspace --locked --all-targets --all-features
+          cargo +1.84.0 check --workspace --locked --all-targets --all-features --target-dir target-msrv-1.84
           check_status=$?
           set -e
-
-          if [ "$EXPECTATION" = "supported" ]; then
-            [ "$check_status" -eq 0 ] || {
-              echo "::error::declared MSRV failed the locked workspace check"
-              exit 1
-            }
-          else
-            [ "$check_status" -ne 0 ] || {
-              echo "::error::below-floor toolchain (1.84, edition-2024 boundary) unexpectedly passed"
-              exit 1
-            }
+          rm -rf target-msrv-1.84
+          if [ "$check_status" -eq 0 ]; then
+            echo "::error::below-floor toolchain (1.84.0, edition-2024 boundary) unexpectedly passed"
+            exit 1
           fi
 
-  # Replay corpus on SDK/agent changes. Core/parser, dependency, harness or CI
-  # changes keep pre-merge exploration; relevant main/manual runs do so too.
+  # Replay corpus on SDK/agent changes. Core/parser, dependency, or harness
+  # changes keep pre-merge exploration. Runs on pull_request (when fuzz_changed)
+  # and workflow_dispatch — skipped on post-merge push to main because the PR
+  # already ran the gate and fuzz-weekly.yml runs all targets weekly.
   # Targets are dealt out to the shards in turn, so each one runs exactly once.
   fuzz-gate:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.security == 'true') }}
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && (needs.scope.result != 'success' || needs.scope.outputs.fuzz_changed == 'true'))
+      ) }}
     name: Fuzz regression gate (${{ matrix.shard }}/4)
     timeout-minutes: 45
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
@@ -213,8 +256,8 @@ jobs:
         run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
       # Teeth proven where they ship: teeth.sh shows every gate target CATCHes a
       # representative injected bug at the full budget/corpus (GHST-657).
-      # Core/parser/dependency/harness/CI PRs retain that budget; other agent PRs
-      # replay corpus seeds. Main/manual runs explore. Vacuous CBOR diffs are excluded
+      # Core/parser/dependency/harness PRs retain that budget; other agent PRs
+      # replay corpus seeds. Manual runs explore. Vacuous CBOR diffs are excluded
       # via gate-targets.txt (weekly canaries in fuzz-weekly.yml instead).
       - name: Fuzz gate — committed corpus replay + bounded fuzz per target
         env:

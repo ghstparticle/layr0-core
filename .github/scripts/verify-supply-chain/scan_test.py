@@ -957,22 +957,19 @@ class ScanIntegrationTest(unittest.TestCase):
         uses python3 -P, and that full fetch handles both a 206-commit harmless PR
         and a 205-filler-commit scanner deletion merge attack."""
         wf_path = Path(__file__).resolve().parents[3] / ".github/workflows/verify-supply-chain.yml"
-        if wf_path.is_file():
-            wf_text = wf_path.read_text(encoding="utf-8")
-        else:
-            # First-introduction bootstrap run: base worktree does not have
-            # verify-supply-chain.yml yet, so inspect it from HEAD_SHA via git show.
-            head_sha = os.environ.get("HEAD_SHA", "")
-            self.assertTrue(head_sha, f"Missing {wf_path} and HEAD_SHA is unset")
-            wf_text = subprocess.run(
-                ["git", "show", f"{head_sha}:.github/workflows/verify-supply-chain.yml"],
-                cwd=Path(__file__).resolve().parents[3],
-                check=True,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            ).stdout
+        self.assertTrue(wf_path.is_file(), f"Missing trusted workflow at {wf_path}")
+        wf_text = wf_path.read_text(encoding="utf-8")
         self.assertNotIn("--depth=", wf_text, "PR fetch must not truncate history with --depth=")
+        self.assertNotIn(
+            "git restore",
+            wf_text,
+            "verify-supply-chain.yml must never restore PR-head files into the base worktree",
+        )
+        self.assertNotIn(
+            "git checkout",
+            wf_text,
+            "verify-supply-chain.yml must never check out PR-head files into the base worktree",
+        )
         self.assertIn("python3 -P .github/scripts/verify-supply-chain/scan.py", wf_text)
         self.assertIn("python3 -P -m unittest discover", wf_text)
 

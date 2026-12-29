@@ -97,13 +97,16 @@ jobs:
             fi
           done
 
-          # Bootstrap case: base branch has no scanner yet (only reached on
-          # the PR that first introduces the scanner; no-op once merged).
-          if [ ! -f .github/scripts/verify-supply-chain/scan.py ]; then
-            echo "::notice::Base branch has no scanner — bootstrap mode, restoring scanner from PR head ${HEAD_SHA}."
-            mkdir -p .github/scripts/verify-supply-chain
-            git restore --source="${HEAD_SHA}" --worktree -- .github/scripts/verify-supply-chain/
-          fi
+          # Base branch must already contain the trusted scanner — never
+          # restore any PR-head file into the base worktree.
+          for base_file in \
+            .github/scripts/verify-supply-chain/scan.py \
+            .github/scripts/verify-supply-chain/signals.py; do
+            if [ ! -f "${base_file}" ]; then
+              echo "::error::Trusted base branch is missing ${base_file}; refusing to execute scanner from PR head."
+              exit 1
+            fi
+          done
 
           # Verify the trusted scanner's own unit tests before scanning the diff.
           # Use -P so CWD or a sibling file cannot shadow system PyYAML.

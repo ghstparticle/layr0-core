@@ -13,6 +13,7 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which s
 ### Changed
 
 - Linux x64 GitHub Actions jobs route private repositories (or repositories with `vars.CI_USE_R440 == 'true'`) to ephemeral self-hosted runners while keeping public repositories and non-Linux-x64 release jobs on GitHub-hosted runners.
+- Path-gated heavy CI jobs (`Test + Clippy`, `MSRV 1.86.0 (supported)`, `Cross-runtime ML-DSA-65 (Rust <-> workerd)`, `Adapter examples`, and `Fuzz regression gate`) via `scripts/ci-change-scope.sh` so docs and unrelated workflow PRs skip unnecessary Rust builds and 4-shard fuzz runs, skipped redundant post-merge `main` push fuzzing (retaining PR fuzzing, `workflow_dispatch`, and `fuzz-weekly.yml`), folded the 1.84.0 negative MSRV check into `MSRV 1.86.0 (supported)`, enabled `CARGO_INCREMENTAL=0` and PR concurrency cancellation in `ci.yml`, and removed the obsolete first-introduction `git restore` bootstrap fallback from `verify-supply-chain.yml`.
 
 ### Fixed
 
