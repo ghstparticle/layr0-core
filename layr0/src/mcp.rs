@@ -510,6 +510,22 @@ pub struct McpSubcommandArgs {
 }
 
 pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // 0. Fail closed on unexpanded template placeholders (e.g. `${user_config.state_dir}`)
+    //    before any custody or fallback check runs.
+    if let Some(ref dir) = args.state_dir {
+        CustodyIdentity::reject_unexpanded_template_path("--state-dir", dir)?;
+    }
+    if let Some(ref sock) = args.socket {
+        CustodyIdentity::reject_unexpanded_template_path("--socket", sock)?;
+    }
+    for var in ["LAYR0_STATE_DIR", "LAYR0_CONFIG_DIR", "LAYR0_AGENT_SOCKET"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                CustodyIdentity::reject_unexpanded_template_path(var, std::path::Path::new(&val))?;
+            }
+        }
+    }
+
     // 1. Check explicit --socket, then --state-dir/agent.sock, then LAYR0_AGENT_SOCKET
     //    (R20 production identity seam).
     let explicit_state_dir = args.state_dir.clone();

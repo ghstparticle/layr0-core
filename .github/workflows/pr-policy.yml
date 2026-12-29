@@ -1,11 +1,13 @@
-name: Conversation resolution check
+name: PR policy
 
-# Enforces that a pull request has zero unresolved review threads and zero
-# active CHANGES_REQUESTED reviews from repository writers before merge.
+# Two API-only pull request checks in one job:
+# - The title follows Conventional Commits.
+# - There are zero unresolved review threads and zero active CHANGES_REQUESTED
+#   reviews from repository writers (skipped while the PR is a draft).
 #
 # Fork-PR safe by construction:
-# - Never checks out pull request code (API queries only via `gh`).
-# - Minimal read-only permissions (`contents: read`, `pull-requests: read`).
+# - Never checks out pull request code (API queries only).
+# - Minimal read-only permissions (`pull-requests: read`).
 # - All GitHub expression values pass through step `env:` bindings.
 #
 # Note: GitHub Actions does not fire on thread-resolution clicks
@@ -20,6 +22,7 @@ on:
   pull_request:
     types:
       - opened
+      - edited
       - reopened
       - synchronize
       - ready_for_review
@@ -37,23 +40,45 @@ on:
         type: string
 
 permissions:
-  contents: read
   pull-requests: read
 
 jobs:
-  evaluate:
-    name: conversation-resolution
-    if: github.event.pull_request == null || github.event.pull_request.draft == false
+  policy:
+    name: pr-policy
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     concurrency:
-      group: conversation-resolution-${{ github.event.pull_request.number || inputs.pr || github.run_id }}
+      group: pr-policy-${{ github.event.pull_request.number || inputs.pr || github.run_id }}
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # Dispatch runs carry no pull request payload, which this action needs.
+      - name: Check PR title
+        if: github.event.pull_request != null
+        uses: amannn/action-semantic-pull-request@b0fd9c20aede61f407aa35cbbc880859a51ceac5 # v6.1.5
+        with:
+          types: |
+            feat
+            fix
+            docs
+            chore
+            refactor
+            test
+            ci
+            perf
+            build
+            style
+            revert
+          requireScope: false
+          subjectPattern: ^.+$
+          subjectPatternError: "PR title must have a description after the colon"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Resolve PR number
         id: pr
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
         env:
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -71,6 +96,7 @@ jobs:
           echo "number=${pr_num}" >> "${GITHUB_OUTPUT}"
 
       - name: Check review threads and active CHANGES_REQUESTED reviews
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           EVENT_NAME: ${{ github.event_name }}

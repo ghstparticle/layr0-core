@@ -27,17 +27,14 @@ trusted publisher **once**, before the first release.
    `release-pypi.yml`. A mismatch causes the OIDC token exchange to be rejected.
 
    The canonical public home is `ghstparticle/layr0-core`. The OIDC claim
-   carries the repository's *current* owner, so if a publish ever runs while
-   the repo still lives at `multimail-dev/layr0-core` (pre-transfer), the
-   trusted publisher must name Owner `multimail-dev` for that run. After the
-   transfer, update (or re-add) the publisher with Owner `ghstparticle`.
+   carries the repository's owner and name, so the trusted publisher must name
+   Owner `ghstparticle` and Repository `layr0-core`.
 
 3. (Recommended) In the GitHub repo, create a **`pypi`** environment
    (Settings → Environments) and optionally add a required reviewer or a tag
    deployment-branch rule. The workflow already gates the publish job on a
-   version-tag push to the canonical repo (`ghstparticle/layr0-core`, or its
-   pre-transfer name `multimail-dev/layr0-core`); the environment adds a second,
-   GitHub-side approval surface.
+   version-tag push to the canonical repo (`ghstparticle/layr0-core`); the
+   environment adds a second, GitHub-side approval surface.
 
 ## How a release happens (after the one-time setup)
 
@@ -52,8 +49,8 @@ The tag push triggers `release-pypi.yml`:
 - The `build` matrix produces abi3 wheels (Linux x86_64/aarch64, macOS
   x86_64/arm64, Windows x64) and the `sdist` job produces the source tarball.
 - The `publish` job runs **only** for a `py-v*` tag push on
-  the canonical repo (`ghstparticle/layr0-core` or its pre-transfer name
-  `multimail-dev/layr0-core`; never on a fork, never on `workflow_dispatch`),
+  the canonical repo (`ghstparticle/layr0-core`; never on a fork, never on
+  `workflow_dispatch`),
   after asserting that the tag suffix exactly matches the version in
   `python/pyproject.toml`, then
   requests an OIDC token (`id-token: write`, scoped to that job alone), and
@@ -78,7 +75,5 @@ any artifact build, and nothing from a dispatch reaches PyPI.
 - **Every third-party action is SHA-pinned** in `release-pypi.yml`.
 - `id-token: write` appears on the **publish job only**; the workflow default is
   `contents: read`.
-- The publish job's `if:` pins `github.repository` to `ghstparticle/layr0-core`
-  or its pre-transfer name `multimail-dev/layr0-core`, so a fork that runs this
-  workflow cannot publish. Drop the `multimail-dev` alternative once the
-  transfer has landed.
+- The publish job's `if:` pins `github.repository` to `ghstparticle/layr0-core`,
+  so a fork that runs this workflow cannot publish.

@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust_changed: ${{ steps.scope.outputs.rust_changed }}
-      fuzz_changed: ${{ steps.scope.outputs.fuzz_changed }}
+      run_fuzz: ${{ steps.scope.outputs.run_fuzz }}
       explore: ${{ steps.scope.outputs.explore }}
       workerd_changed: ${{ steps.scope.outputs.workerd_changed }}
       adapters_changed: ${{ steps.scope.outputs.adapters_changed }}
@@ -220,17 +220,19 @@ jobs:
             exit 1
           fi
 
-  # Replay corpus on SDK/agent changes. Core/parser, dependency, or harness
-  # changes keep pre-merge exploration. Runs on pull_request (when fuzz_changed)
-  # and workflow_dispatch — skipped on post-merge push to main because the PR
-  # already ran the gate and fuzz-weekly.yml runs all targets weekly.
+  # On pull requests and pushes to main, runs only when a file the fuzz targets
+  # can reach changed (`run_fuzz` in scripts/ci-change-scope.sh). On pull requests,
+  # SDK and relay changes replay the corpus; core/parser, dependency or harness
+  # changes keep pre-merge exploration. When it runs on main it always explores.
+  # Manual runs always run and explore, and fuzz-weekly.yml runs every target on a
+  # schedule.
   # Targets are dealt out to the shards in turn, so each one runs exactly once.
   fuzz-gate:
     needs: scope
     if: >-
       ${{ !cancelled() && (
-        github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' && (needs.scope.result != 'success' || needs.scope.outputs.fuzz_changed == 'true'))
+        needs.scope.result != 'success' ||
+        needs.scope.outputs.run_fuzz == 'true'
       ) }}
     name: Fuzz regression gate (${{ matrix.shard }}/4)
     timeout-minutes: 45
@@ -259,8 +261,9 @@ jobs:
         run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
       # Teeth proven where they ship: teeth.sh shows every gate target CATCHes a
       # representative injected bug at the full budget/corpus (GHST-657).
-      # Core/parser/dependency/harness PRs retain that budget; other agent PRs
-      # replay corpus seeds. Manual runs explore. Vacuous CBOR diffs are excluded
+      # Core/parser/dependency/harness PRs retain that budget; other PRs that
+      # reach this job replay corpus seeds. Main pushes that reach it and
+      # manual runs explore. Vacuous CBOR diffs are excluded
       # via gate-targets.txt (weekly canaries in fuzz-weekly.yml instead).
       - name: Fuzz gate — committed corpus replay + bounded fuzz per target
         env:

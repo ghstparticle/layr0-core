@@ -64,7 +64,7 @@ pub(crate) struct Daemon {
 }
 
 impl Daemon {
-    fn new(args: &DaemonArgs) -> CliResult<Self> {
+    pub(crate) fn new(args: &DaemonArgs) -> CliResult<Self> {
         let socket =
             AgentClient::resolve_socket_path(args.socket.as_deref(), args.state_dir.as_deref())?;
         let aliases_dir = resolve_aliases_dir(args.state_dir.as_deref(), &socket)?;
@@ -93,11 +93,11 @@ impl Daemon {
         }
     }
 
-    fn resolve_peer(&self, raw: &str) -> CliResult<ValidatedPeerDid> {
+    pub(crate) fn resolve_peer(&self, raw: &str) -> CliResult<ValidatedPeerDid> {
         Ok(resolve_peer_in_dir(raw, &self.aliases_dir)?)
     }
 
-    fn alias_for_did(&self, did: &str) -> Option<String> {
+    pub(crate) fn alias_for_did(&self, did: &str) -> Option<String> {
         alias_for_did_in_dir(did, &self.aliases_dir)
     }
 
@@ -112,7 +112,7 @@ impl Daemon {
         Ok(false)
     }
 
-    fn refuse_blocked(&self, did: &str) -> CliResult<()> {
+    pub(crate) fn refuse_blocked(&self, did: &str) -> CliResult<()> {
         if self.is_blocked(did)? {
             return Err(format!("{did} is on the local blocklist").into());
         }
@@ -171,7 +171,11 @@ impl Daemon {
     }
 
     /// Take at most `max` messages, optionally from one sender only.
-    async fn receive(&self, from: Option<&str>, max: usize) -> CliResult<Vec<DaemonInboxMessage>> {
+    pub(crate) async fn receive(
+        &self,
+        from: Option<&str>,
+        max: usize,
+    ) -> CliResult<Vec<DaemonInboxMessage>> {
         let max_messages = Some(max);
         let op = match from {
             Some(did) => AgentOp::RecvFrom {

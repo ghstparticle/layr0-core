@@ -147,8 +147,196 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, Box<dyn Error>> {
             }
         }
         println!("{}", if healthy { "healthy" } else { "not healthy" });
+        println!(
+            "Tip: file an opt-in, locally scrubbed, sealed-pq-v1 bug report with `layr0 report-bug --dry-run` (or `layr0 report-bug`)."
+        );
     }
     Ok(if healthy { 0 } else { 1 })
+}
+
+/// Collect a strictly sanitized `layr0 doctor` health subset for `layr0 report-bug --include-doctor`.
+///
+/// Emits ONLY enum statuses, booleans, and wire version integers — NEVER filesystem paths,
+/// sockets, tokens, keys, DIDs, or hostnames.
+///
+/// When `offline_dry_run` is `true`, performs ZERO daemon socket connections and ZERO HTTP /
+/// directory / relay network calls, inspecting only local static files and `PATH`.
+pub(crate) async fn collect_sanitized_doctor_diagnostics(
+    explicit_state_dir: Option<&Path>,
+    explicit_socket: Option<&Path>,
+    explicit_relay: Option<&str>,
+    allow_insecure_local_did: bool,
+    offline_dry_run: bool,
+) -> Result<Value, Box<dyn Error>> {
+    let state_dir = match explicit_state_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => CustodyIdentity::default_state_dir()?,
+    };
+
+    let on_disk_record = CustodyIdentity::read_public_record(&state_dir);
+    let on_disk = on_disk_record.as_ref().ok().map(|r| OwnKeys {
+        did: r.did.clone(),
+        x25519: r.x25519_pub_b64.clone(),
+        mldsa65: r.mldsa65_pub_b64.clone(),
+        mlkem768: r.mlkem768_pub_b64.clone(),
+    });
+
+    if offline_dry_run {
+        let identity_check = check_identity(
+            &state_dir,
+            on_disk
+                .as_ref()
+                .ok_or_else(|| "missing identity".to_string()),
+            false,
+        );
+        let mcp_binary = check_mcp_binary();
+        let healthy = [&identity_check, &mcp_binary]
+            .iter()
+            .all(|c| c.status != Status::Fail);
+        let custody = on_disk_record
+            .as_ref()
+            .ok()
+            .map(|r| r.custody_level.as_str().to_string());
+        let wire_versions = on_disk_record
+            .as_ref()
+            .ok()
+            .map(|r| r.wire_versions.clone())
+            .unwrap_or_default();
+
+        return Ok(json!({
+            "dry_run_offline": true,
+            "healthy": healthy,
+            "daemon_running": Value::Null,
+            "custody": custody,
+            "require_pq": Value::Null,
+            "wire_versions": wire_versions,
+            "relay_connected": Value::Null,
+            "checks": {
+                "identity": identity_check.status.as_str(),
+                "daemon": Status::Skip.as_str(),
+                "published_keys": Status::Skip.as_str(),
+                "relay": Status::Skip.as_str(),
+                "directory_card": Status::Skip.as_str(),
+                "mcp_binary": mcp_binary.status.as_str(),
+            }
+        }));
+    }
+
+    let socket = AgentClient::resolve_socket_path(explicit_socket, explicit_state_dir)?;
+    let client = AgentClient::new(&socket);
+    let answer = tokio::time::timeout(DAEMON_TIMEOUT, client.call(&AgentOp::Status)).await;
+
+    let (daemon_check, running, daemon_relay, daemon_running, custody, require_pq, wire_versions) =
+        match answer {
+            Ok(Ok(AgentResponse::Status {
+                did,
+                x25519_pub_b64,
+                mldsa65_pub_b64,
+                mlkem768_pub_b64,
+                custody_level,
+                require_pq,
+                wire_versions,
+                relay_url,
+                ..
+            })) => {
+                if on_disk.as_ref().is_some_and(|own| own.did != did) {
+                    (
+                        Check::new("daemon", Status::Fail, "identity mismatch", ""),
+                        None,
+                        None,
+                        true,
+                        Some(custody_level.as_str().to_string()),
+                        Some(require_pq),
+                        wire_versions,
+                    )
+                } else {
+                    let own = OwnKeys {
+                        did,
+                        x25519: x25519_pub_b64,
+                        mldsa65: mldsa65_pub_b64,
+                        mlkem768: Some(mlkem768_pub_b64).filter(|k| !k.is_empty()),
+                    };
+                    (
+                        Check::ok("daemon", "running"),
+                        Some(own),
+                        relay_url,
+                        true,
+                        Some(custody_level.as_str().to_string()),
+                        Some(require_pq),
+                        wire_versions,
+                    )
+                }
+            }
+            _ => (
+                Check::new("daemon", Status::Fail, "unavailable", ""),
+                None,
+                None,
+                false,
+                on_disk_record
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.custody_level.as_str().to_string()),
+                None,
+                on_disk_record
+                    .as_ref()
+                    .ok()
+                    .map(|r| r.wire_versions.clone())
+                    .unwrap_or_default(),
+            ),
+        };
+    let relay_connected = daemon_relay.is_some();
+
+    let identity_check = check_identity(
+        &state_dir,
+        on_disk
+            .as_ref()
+            .ok_or_else(|| "missing identity".to_string()),
+        running.is_some(),
+    );
+    let own = running.or(on_disk);
+
+    let probe_args = DoctorArgs {
+        relay: explicit_relay.map(str::to_string),
+        directory: None,
+        socket: explicit_socket.map(Path::to_path_buf),
+        state_dir: explicit_state_dir.map(Path::to_path_buf),
+        allow_insecure_local_relay: false,
+        allow_insecure_local_did,
+        json: true,
+    };
+    let (published, relay, (card, _wake_mode)) = tokio::join!(
+        check_published_keys(own.as_ref(), allow_insecure_local_did),
+        check_relay(&probe_args, daemon_relay.as_deref()),
+        check_card(own.as_ref(), &probe_args),
+    );
+    let mcp_binary = check_mcp_binary();
+    let healthy = [
+        &identity_check,
+        &daemon_check,
+        &published,
+        &relay,
+        &card,
+        &mcp_binary,
+    ]
+    .iter()
+    .all(|c| c.status != Status::Fail);
+
+    Ok(json!({
+        "healthy": healthy,
+        "daemon_running": daemon_running,
+        "custody": custody,
+        "require_pq": require_pq,
+        "wire_versions": wire_versions,
+        "relay_connected": relay_connected,
+        "checks": {
+            "identity": identity_check.status.as_str(),
+            "daemon": daemon_check.status.as_str(),
+            "published_keys": published.status.as_str(),
+            "relay": relay.status.as_str(),
+            "directory_card": card.status.as_str(),
+            "mcp_binary": mcp_binary.status.as_str(),
+        }
+    }))
 }
 
 fn check_identity(

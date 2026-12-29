@@ -267,6 +267,8 @@ Another layr0-mcp process is holding the port.
 
 ## Tools Reference
 
+Every tool in `tools/list` includes an explicit description of both what it does and what it does **not** do, plus MCP 2025-03-26 `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). For store, plugin, `.mcpb`, and Homebrew installation across agent clients, see [`../docs/INSTALL_STORES.md`](../docs/INSTALL_STORES.md).
+
 ### Identity
 
 | Tool | Purpose | Requires |

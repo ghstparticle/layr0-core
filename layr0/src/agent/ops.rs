@@ -141,6 +141,14 @@ pub enum AgentOp {
         signature_agent_url: Option<String>,
     },
 
+    /// Sign a strictly scoped `GET <status_url>/v1/reports/<report_id>/status` pull-fallback
+    /// request with pure ML-DSA-65 RFC 9421 `sig2` covering ONLY `@method`, `@target-uri`,
+    /// `content-digest`, `date`, and `layr0-did`. Never signs arbitrary paths or non-empty bodies.
+    SignBugStatusRequest {
+        report_id: String,
+        status_url: String,
+    },
+
     /// Issue a policy-checked v2 COSE delegation (`COSE_Sign1` or overlap `COSE_Sign`).
     IssueDelegation {
         aud: String,
@@ -343,6 +351,7 @@ impl AgentOp {
             Self::RecvFrom { .. } => "recv_from",
             Self::WaitInbox { .. } => "wait_inbox",
             Self::SignHttpRequest { .. } => "sign_http_request",
+            Self::SignBugStatusRequest { .. } => "sign_bug_status_request",
             Self::IssueDelegation { .. } => "issue_delegation",
             Self::IssueEmailDelegation { .. } => "issue_email_delegation",
             Self::SignCard { .. } => "sign_card",
@@ -452,6 +461,9 @@ pub enum AgentResponse {
         /// Connected HTTP v2 relay origin URL, if any.
         #[serde(default)]
         relay_url: Option<String>,
+        /// Active relay receive transport (`"websocket"` or `"http-poll"`), when a relay is connected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_transport: Option<String>,
         /// Operator-configured trusted owner root DIDs (empty = fail-closed).
         #[serde(default)]
         trusted_owner_roots: Vec<String>,

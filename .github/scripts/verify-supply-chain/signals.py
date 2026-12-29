@@ -101,9 +101,8 @@ WORKSPACE_MEMBER_DIRS: frozenset[str] = frozenset(
 
 GATE_SELF_FILES: frozenset[str] = frozenset(
     {
-        ".github/workflows/verify-supply-chain.yml",
-        ".github/workflows/pr-title.yml",
-        ".github/workflows/conversation-resolution-check.yml",
+        ".github/workflows/security.yml",
+        ".github/workflows/pr-policy.yml",
         ".github/scripts/verify-supply-chain/scan.py",
         ".github/scripts/verify-supply-chain/signals.py",
     }
@@ -433,26 +432,22 @@ def signal_parse_integrity(change: FileChange) -> list[Finding]:
 
 
 def _verify_supply_chain_workflow_intact(parsed: dict[str, Any] | None) -> str | None:
-    """Return a reason string if verify-supply-chain.yml appears neutered, else None."""
+    """Return a reason string if the scan in security.yml appears neutered, else None."""
     if parsed is None:
         return None  # S0a already blocks invalid YAML
     jobs = parsed.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         return "workflow defines no jobs"
+    # Only the `gitleaks` job is a required check, so the scan must run there.
+    job = jobs.get("gitleaks")
+    if not isinstance(job, dict) or job.get("name", "gitleaks") != "gitleaks":
+        return "missing the `gitleaks` job that hosts the supply-chain scan"
     run_texts: list[str] = []
-    has_named_job = False
-    for job_id, job in jobs.items():
-        if not isinstance(job, dict):
-            continue
-        if job_id == "scan" or job.get("name") == "verify-supply-chain":
-            has_named_job = True
-        steps = job.get("steps")
-        if isinstance(steps, list):
-            for step in steps:
-                if isinstance(step, dict) and isinstance(step.get("run"), str):
-                    run_texts.append(step["run"])
-    if not has_named_job:
-        return "missing `verify-supply-chain` scan job"
+    steps = job.get("steps")
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict) and isinstance(step.get("run"), str):
+                run_texts.append(step["run"])
     combined = "\n".join(run_texts)
     if ".github/scripts/verify-supply-chain/scan.py" not in combined:
         return "workflow no longer invokes `.github/scripts/verify-supply-chain/scan.py`"
@@ -464,7 +459,7 @@ def _verify_supply_chain_workflow_intact(parsed: dict[str, Any] | None) -> str |
 def signal_scanner_self_modification(change: FileChange) -> list[Finding]:
     """S0c. Detect attempts to neuter or silently modify PR gating files.
 
-    Blocks neutering of verify-supply-chain.yml, scan.py, or signals.py (even
+    Blocks neutering of security.yml, scan.py, or signals.py (even
     on initial bootstrap). Emits a loud advisory (block under --strict) on any
     modification to existing PR gate files so CODEOWNERS reviewers see it.
     """
@@ -472,7 +467,7 @@ def signal_scanner_self_modification(change: FileChange) -> list[Finding]:
         return []
 
     neuter_reason: str | None = None
-    if change.path == ".github/workflows/verify-supply-chain.yml":
+    if change.path == ".github/workflows/security.yml":
         neuter_reason = _verify_supply_chain_workflow_intact(_parse_yaml(change.head_content))
     elif change.path == ".github/scripts/verify-supply-chain/scan.py":
         if "signals.run_signals(" not in change.head_content or "changed_files(" not in change.head_content:

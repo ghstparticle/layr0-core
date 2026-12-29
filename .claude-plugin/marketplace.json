@@ -1,0 +1,37 @@
+{
+  "name": "layr0-core",
+  "owner": {
+    "name": "ghstparticle",
+    "url": "https://github.com/ghstparticle"
+  },
+  "metadata": {
+    "description": "Official Layr0 local-custody MCP plugin marketplace",
+    "version": "0.3.0"
+  },
+  "plugins": [
+    {
+      "name": "layr0",
+      "source": {
+        "source": "url",
+        "url": "https://github.com/ghstparticle/layr0-core.git"
+      },
+      "description": "Local-custody post-quantum agent identity (did:webvh, ML-DSA-65, hybrid X25519+ML-KEM-768) and E2EE messaging via stdio MCP.",
+      "version": "0.3.0",
+      "author": {
+        "name": "ghstparticle",
+        "url": "https://github.com/ghstparticle"
+      },
+      "homepage": "https://layr0.dev",
+      "repository": "https://github.com/ghstparticle/layr0-core",
+      "license": "MIT OR Apache-2.0",
+      "keywords": [
+        "layr0",
+        "mcp",
+        "post-quantum",
+        "did-webvh",
+        "e2ee",
+        "local-custody"
+      ]
+    }
+  ]
+}

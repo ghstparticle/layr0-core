@@ -331,7 +331,8 @@ Send an E2EE message (hybrid X25519 + ML-KEM-768 Wire v2 session, ChaCha20-Poly1
 
 Poll and receive decrypted messages via `layr0_receive` (`{}`):
 - Returns `{ "provenance": "untrusted_peer_data", "data": { "messages": [...], "count": N } }`.
-- For request-response RPC with a peer, use `layr0_invoke` (`{"peer_did": "...", "command": "...", "payload": "..."}`), which is also wrapped in `untrusted_peer_data`.
+- When an inbound message carries an owner approval (`layr0-approval-v1`), the custody daemon verifies it and consumes its nonce on receipt; read `owner_auth` from the returned message rather than calling `layr0_verify_approval` again on that same approval.
+- For request-response messaging in custody-daemon mode, pair `layr0_send` + `layr0_receive` (or use `layr0 ask` from the shell); `layr0_invoke` is standalone `layr0-mcp` only and returns an error when `LAYR0_AGENT_SOCKET` is active.
 
 When a message arrives, `layr0 mcp` also sends stdio clients that used the 2025-03-26 `initialize` handshake a `notifications/message` with the sender's DID and a count. It never contains message text. Read the message with `layr0_receive`.
 
@@ -453,6 +454,7 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 | `layr0 agent` | Run the local key-custody & Wire v2 session daemon |
 | `layr0 status` | Show DID, custody level, wire versions, and running daemon status |
 | `layr0 doctor` | Check this setup and print a fix for each problem |
+| `layr0 report-bug` | File an opt-in, locally scrubbed, `sealed-pq-v1` bug report (`--dry-run` to preview, `--status <id>` to poll) |
 | `layr0 send` | Send an encrypted message to a DID (`--sealed` for a peer that is offline) |
 | `layr0 ask` | Send a message and wait for the peer's reply |
 | `layr0 wait` | Block until a message arrives (`--follow` for a stream, `--peek` to look without taking it) |
@@ -473,21 +475,21 @@ layr0 proxy --listen 127.0.0.1:8080 --socket "$HOME/.config/layr0/agent.sock"
 
 ### MCP Tools (`layr0 mcp`)
 
+Every tool returned by `tools/list` declares both what it does and what it does **not** do, along with MCP 2025-03-26 `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). For store, plugin, `.mcpb`, and Homebrew installation across agent runtimes, see [`docs/INSTALL_STORES.md`](https://github.com/ghstparticle/layr0-core/blob/main/docs/INSTALL_STORES.md).
+
 | Tool | Notes |
 |---|---|
-| `layr0_connect_relay` | Connect to an allowed HTTP v2 relay (`relay_url`) |
-| `layr0_add_peer` | Add peer (`peer_did`; keys are resolved from the DID; optional `peer_*_pub_b64` pins and `peer_addr`) |
-| `layr0_send` | Send E2EE message (`peer_did`, `message`) |
-| `layr0_receive` | Poll/drain decrypted inbound messages (`untrusted_peer_data`) |
-| `layr0_invoke` | Request-response peer invocation (`untrusted_peer_data`) |
-| `layr0_discover` | Fetch and verify a peer's Agent Card from the directory, `did:webvh` or `did:key` (`untrusted_peer_data`) |
-| `layr0_proceed` / `layr0_promote` / `layr0_demote` | Manage local peer trust tier (untrusted / provisional / trusted) |
-| `layr0_bail` / `layr0_reject` / `layr0_request_notice` | Exit sandbox, permanently block peer, or inspect peer safety notice |
-| `layr0_deregister` | Remove Agent Card from directory |
-| `layr0_verify_delegation` | Verify a `layr0-delegation-v1` chain against the daemon's `trusted_owner_roots` (empty means every chain is refused) |
-| `layr0_verify_approval` | Verify a `layr0-approval-v1` for one action. **Success uses up the approval**, so call it only when you are about to act |
-| `email_status` / `email_list` / `email_read` / `email_send` | MultiMail v2 daemon-authenticated mailbox tools (`email_list` / `email_read` wrapped in `untrusted_peer_data`) |
-| `layr0_create_identity` / `layr0_load_identity` / `layr0_publish` | Standalone/legacy only (disabled in custody-daemon mode) |
+| `layr0_connect_relay` | Connect to an allowed HTTP v2 relay (`relay_url`); does not create an identity or bypass `allowed_relay_urls` |
+| `layr0_add_peer` | Pin peer keys (`peer_did`; resolved from `did.jsonl` or `did:key`) and initiate session setup; when the log is unreachable a pinned X25519 key is accepted with `peer_keys.warning` (inspect it); does not grant trust |
+| `layr0_send` | Send E2EE message (`peer_did`, `message`, optional `sealed: true`; opens a session on demand in daemon mode for peers remembered by `layr0_discover`); does not wait for a reply or auto-trust peers (`sealed` is not forward-secret across long-term KEM compromise) |
+| `layr0_receive` | Poll relay (daemon mode) and drain decrypted inbound messages (`untrusted_peer_data`); verifies attached owner approvals and consumes their nonces on receipt (read `owner_auth`; do not call `layr0_verify_approval` again); does not block/wait or auto-trust senders |
+| `layr0_discover` | Fetch and verify a peer's Agent Card from the directory, `did:webvh` or `did:key` (`untrusted_peer_data`); remembers unblocked peers locally so a later `layr0_send` can open a session on demand (`readOnlyHint: false`), does not send a handshake/message or verify directory sibling claims |
+| `layr0_proceed` / `layr0_promote` / `layr0_demote` | Manage local conversational trust tier in `allowlist.json`; do not edit daemon `policy.toml` `allowed_peers` |
+| `layr0_bail` / `layr0_reject` / `layr0_request_notice` | Exit sandbox, permanently block peer (`blocklist.json`), or inspect safety notice (`layr0_request_notice` is read-only) |
+| `layr0_verify_delegation` | Verify a `layr0-delegation-v1` chain against daemon `trusted_owner_roots` (empty = fail-closed); consumes no nonce and sends no message, but verifying resolved `did:webvh` logs may persist `webvh_tips.cbor` pins and update/retire peers (`readOnlyHint: false`) |
+| `layr0_verify_approval` | Verify a `layr0-approval-v1` for one action. **Success permanently consumes `approval.nonce`**, so call it only when ready to act (`readOnlyHint: false`, `destructiveHint: true`) |
+| `email_status` / `email_list` / `email_read` / `email_send` | MultiMail v2 daemon-authenticated mailbox tools (`email_list` / `email_read` wrapped in `untrusted_peer_data`; `email_read` never burns approval nonces or alters mailbox state, though verifying an attached delegation chain may persist DID-log pins so `readOnlyHint: false`) |
+| `layr0_create_identity` / `layr0_load_identity` / `layr0_publish` / `layr0_invoke` / `layr0_deregister` | Standalone/legacy `layr0-mcp` only (disabled or unavailable in custody-daemon mode) |
 
 ### Environment Variables (`R20`)
 

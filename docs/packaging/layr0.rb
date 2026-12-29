@@ -1,9 +1,8 @@
-# Draft Homebrew formula for `ghstparticle/homebrew-tap` (U17 / R26).
-# Publish in the separate `ghstparticle/homebrew-tap` repository once the
-# first `layr0-v*` GitHub Release is tagged and checksums are finalized.
+# Canonical Homebrew formula template lives at `packaging/homebrew/layr0.rb`
+# (kept in sync here for existing doc references; see `packaging/homebrew/README.md`).
 
 class Layr0 < Formula
-  desc "Post-quantum agent identity, custody daemon, stdio MCP server, and RFC 9421 proxy"
+  desc "Post-quantum agent identity, local custody daemon, stdio MCP server, and RFC 9421 proxy"
   homepage "https://layr0.dev"
   license any_of: ["MIT", "Apache-2.0"]
   version "0.3.0"
@@ -25,6 +24,17 @@ class Layr0 < Formula
 
   def install
     bin.install "layr0"
+  end
+
+  def caveats
+    <<~EOS
+      Layr0 keeps all private keys strictly in local custody (`layr0 agent`).
+      Quick start:
+        1. Initialize identity:  layr0 init --scid-path
+        2. Publish did:webvh:    layr0 publish
+        3. Start custody daemon: layr0 agent &
+        4. Wire stdio MCP:       layr0 mcp
+    EOS
   end
 
   test do

@@ -11,8 +11,7 @@ name: Release to PyPI
 #   * Default token permissions are `contents: read`; `id-token: write` is granted
 #     ONLY to the publish job.
 #   * The publish job runs ONLY for a tag push on the canonical repo
-#     (ghstparticle/layr0-core, or its pre-transfer name multimail-dev/layr0-core)
-#     — never on a fork and never on workflow_dispatch.
+#     (ghstparticle/layr0-core) — never on a fork and never on workflow_dispatch.
 
 on:
   push:
@@ -223,7 +222,7 @@ jobs:
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/py-v') &&
       needs.validate-release.outputs.should_publish == 'true' &&
-      (github.repository == 'ghstparticle/layr0-core' || github.repository == 'multimail-dev/layr0-core')
+      github.repository == 'ghstparticle/layr0-core'
     environment:
       name: pypi
       url: https://pypi.org/project/layr0/

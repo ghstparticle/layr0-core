@@ -6538,14 +6538,17 @@ async fn unknown_msg_type_is_not_redownloaded_while_wire_v2_and_sealed_still_del
         .unwrap();
     let bob_client = AgentClient::new(bob_handle.socket_path());
 
-    // 1. Let Bob run many background polls (~1.2s, >= 8 HTTP GETs) and verify the unknown
+    // 1. Wait until Bob completes >= 8 background HTTP GETs and verify the unknown
     //    `sealed_pq_v2` envelope is served ONCE (not re-downloaded on every poll tick!).
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(
-        proxy_state.bob_get_polls.load(Ordering::SeqCst) >= 8,
-        "expected >= 8 background polls, got {}",
-        proxy_state.bob_get_polls.load(Ordering::SeqCst)
-    );
+    let poll_deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while proxy_state.bob_get_polls.load(Ordering::SeqCst) < 8 {
+        assert!(
+            std::time::Instant::now() < poll_deadline,
+            "expected >= 8 background polls, got {}",
+            proxy_state.bob_get_polls.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(
         proxy_state.unknown_served.load(Ordering::SeqCst),
         1,

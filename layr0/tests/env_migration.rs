@@ -455,3 +455,79 @@ fn layr0_mcp_fails_closed_when_v2_identity_exists_without_running_daemon() {
         "stderr should instruct operator to start layr0 agent; stderr:\n{err}"
     );
 }
+
+#[test]
+fn layr0_mcp_fails_closed_on_unexpanded_template_state_dir() {
+    // Regression for PR #130 P1: when an MCP host or manifest leaves a template
+    // placeholder like `${user_config.state_dir}` unexpanded, `layr0 mcp` MUST
+    // fail closed instead of treating `./${user_config.state_dir}` as a literal
+    // relative directory, missing `~/.config/layr0/identity.cbor`, and minting
+    // a legacy in-process `identity.key`.
+    let home = TempDir::new().unwrap();
+    let workdir = TempDir::new().unwrap();
+    let real_state = home.path().join(".config").join("layr0");
+    std::fs::create_dir_all(&real_state).unwrap();
+    std::fs::write(real_state.join("identity.cbor"), b"v2-identity-marker").unwrap();
+
+    // Case 1: unexpanded LAYR0_STATE_DIR env var
+    let mut cmd_env = Command::new(LAYR0_BIN);
+    cmd_env
+        .arg("mcp")
+        .current_dir(workdir.path())
+        .env("HOME", home.path())
+        .env("LAYR0_STATE_DIR", "${user_config.state_dir}")
+        .env_remove("LAYR0_CONFIG_DIR")
+        .env_remove("LAYR0_AGENT_SOCKET")
+        .env_remove("LAYR0_SIGNING_KEY")
+        .env_remove("PROOFNET_SIGNING_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_env = cmd_env.output().expect("run layr0 mcp with template env");
+    let stderr_env = String::from_utf8_lossy(&out_env.stderr);
+    assert!(
+        !out_env.status.success(),
+        "unexpanded LAYR0_STATE_DIR must fail closed; stderr:\n{stderr_env}"
+    );
+    assert!(
+        out_env.stdout.is_empty(),
+        "fail-closed startup must not emit MCP responses"
+    );
+    assert!(
+        stderr_env.contains("unexpanded template placeholder"),
+        "stderr must explain template rejection; stderr:\n{stderr_env}"
+    );
+    assert!(
+        !workdir.path().join("${user_config.state_dir}").exists(),
+        "must never create a literal template directory"
+    );
+
+    // Case 2: unexpanded --state-dir CLI flag
+    let mut cmd_flag = Command::new(LAYR0_BIN);
+    cmd_flag
+        .args(["mcp", "--state-dir", "${user_config.state_dir}"])
+        .current_dir(workdir.path())
+        .env("HOME", home.path())
+        .env_remove("LAYR0_STATE_DIR")
+        .env_remove("LAYR0_CONFIG_DIR")
+        .env_remove("LAYR0_AGENT_SOCKET")
+        .env_remove("LAYR0_SIGNING_KEY")
+        .env_remove("PROOFNET_SIGNING_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out_flag = cmd_flag.output().expect("run layr0 mcp with template flag");
+    let stderr_flag = String::from_utf8_lossy(&out_flag.stderr);
+    assert!(
+        !out_flag.status.success(),
+        "unexpanded --state-dir must fail closed; stderr:\n{stderr_flag}"
+    );
+    assert!(
+        stderr_flag.contains("unexpanded template placeholder"),
+        "stderr must explain template rejection; stderr:\n{stderr_flag}"
+    );
+    assert!(
+        !workdir.path().join("${user_config.state_dir}").exists(),
+        "must never create a literal template directory"
+    );
+}

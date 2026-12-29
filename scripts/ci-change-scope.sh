@@ -2,13 +2,13 @@
 # Narrow CI jobs by changed paths. Fail closed on invalid refs or non-PR/push events.
 set -euo pipefail
 : "${GITHUB_OUTPUT:?GitHub output file required}"
-rust_changed=false dependencies=false fuzz_changed=false explore=false
+rust_changed=false dependencies=false run_fuzz=false explore=false
 workerd_changed=false adapters_changed=false policy_changed=false
 if [[ "${CI_EVENT:-}" != pull_request && "${CI_EVENT:-}" != push ]]; then
-  rust_changed=true dependencies=true fuzz_changed=true explore=true
+  rust_changed=true dependencies=true run_fuzz=true explore=true
   workerd_changed=true adapters_changed=true policy_changed=true
 elif [[ "${CI_BASE_SHA:-}" == 0000000000000000000000000000000000000000 && "${CI_EVENT}" == push ]]; then
-  rust_changed=true dependencies=true fuzz_changed=true explore=true
+  rust_changed=true dependencies=true run_fuzz=true explore=true
   workerd_changed=true adapters_changed=true policy_changed=true
 else
   [[ "${CI_BASE_SHA:-}" =~ ^[[:xdigit:]]{40}$ && "${CI_HEAD_SHA:-}" =~ ^[[:xdigit:]]{40}$ ]] || {
@@ -42,14 +42,23 @@ else
         adapters_changed=true ;;
     esac
     case "$path" in
-      Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|.cargo/*|deny.toml)
-        dependencies=true; rust_changed=true; fuzz_changed=true; explore=true; policy_changed=true ;;
+      Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|.cargo/*)
+        dependencies=true; rust_changed=true; explore=true; policy_changed=true ;;
+      deny.toml)
+        dependencies=true; rust_changed=true; policy_changed=true ;;
       rust-toolchain|rust-toolchain.toml)
-        rust_changed=true; fuzz_changed=true; explore=true ;;
+        rust_changed=true; explore=true ;;
     esac
     case "$path" in
-      src/*|sdk/src/*|mcp/src/*|layr0/src/*|relay/src/*|reference-agent/src/*|python/src/*|stress/*)
-        fuzz_changed=true ;;
+      # Everything a fuzz target can reach, plus build inputs and the gate itself.
+      # Only part of the layr0 crate is fuzzed, so its files are listed one by one;
+      # test_ci_change_scope.py fails when a fuzz target reaches a file missing here.
+      src/*|sdk/src/*|relay/src/*|stress/*) run_fuzz=true ;;
+      layr0/src/lib.rs|layr0/src/verify.rs|layr0/src/verify_delegation_v1.rs) run_fuzz=true ;;
+      layr0/src/agent/owner_auth.rs) run_fuzz=true ;;
+      Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|.cargo/*) run_fuzz=true ;;
+      build.rs|*/build.rs|rust-toolchain|rust-toolchain.toml) run_fuzz=true ;;
+      .github/workflows/ci.yml|scripts/ci-change-scope.sh) run_fuzz=true ;;
     esac
     case "$path" in
       src/*|stress/*) explore=true ;;
@@ -67,5 +76,5 @@ else
     esac
   done < "$scope_file"
 fi
-printf 'rust_changed=%s\ndependencies=%s\nfuzz_changed=%s\nexplore=%s\nworkerd_changed=%s\nadapters_changed=%s\npolicy_changed=%s\n' \
-  "$rust_changed" "$dependencies" "$fuzz_changed" "$explore" "$workerd_changed" "$adapters_changed" "$policy_changed" >> "$GITHUB_OUTPUT"
+printf 'rust_changed=%s\ndependencies=%s\nrun_fuzz=%s\nexplore=%s\nworkerd_changed=%s\nadapters_changed=%s\npolicy_changed=%s\n' \
+  "$rust_changed" "$dependencies" "$run_fuzz" "$explore" "$workerd_changed" "$adapters_changed" "$policy_changed" >> "$GITHUB_OUTPUT"

@@ -1,8 +1,10 @@
 # Targets used by the conditional security-change CI gate (GHST-662). Single
 # source of truth — the CI job reads this file; do not hardcode the list.
 # Core/parser, dependency, harness and CI PRs retain the 60s exploration budget.
-# Other SDK/agent PRs replay committed corpus seeds; replay alone does not claim
-# the 60s bug-detection rate. Relevant main/manual runs retain exploration.
+# Other SDK and relay PRs replay committed corpus seeds; replay alone does not
+# claim the 60s bug-detection rate. PRs and pushes to main that touch no file these
+# targets reach skip the gate (scripts/ci-change-scope.sh). Pushes to main that
+# run it, and all manual runs, explore.
 #
 # Membership rule: a target belongs here ONLY if stress/harness/teeth.sh proves
 # it CATCHes a representative injected bug at the CI budget (60s, committed-corpus

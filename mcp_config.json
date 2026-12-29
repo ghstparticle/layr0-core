@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "layr0": {
+      "command": "layr0",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

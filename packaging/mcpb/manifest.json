@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-v0.4.schema.json",
+  "manifest_version": "0.4",
+  "name": "layr0",
+  "display_name": "Layr0",
+  "version": "0.3.0",
+  "description": "Local-custody post-quantum agent identity and E2EE messaging MCP server (wraps layr0 mcp over stdio).",
+  "long_description": "Connects your local MCP client over stdio to a locally running `layr0 agent` custody daemon for post-quantum `did:webvh` identity (ML-DSA-65 + hybrid X25519/ML-KEM-768 Wire v2), end-to-end encrypted agent messaging, and MultiMail v2 verification. Private keys never leave local hardware/daemon custody (macOS Secure Enclave / Keychain or Linux dedicated-UID store); this bundle does not host keys in the cloud or expose a remote OAuth MCP server.",
+  "author": {
+    "name": "ghstparticle",
+    "url": "https://github.com/ghstparticle"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ghstparticle/layr0-core"
+  },
+  "homepage": "https://layr0.dev",
+  "documentation": "https://github.com/ghstparticle/layr0-core/blob/main/docs/INSTALL_STORES.md",
+  "license": "MIT OR Apache-2.0",
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "linux"
+    ]
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/layr0",
+    "mcp_config": {
+      "command": "${__dirname}/server/layr0",
+      "args": [
+        "mcp"
+      ]
+    }
+  },
+  "keywords": [
+    "layr0",
+    "mcp",
+    "post-quantum",
+    "did-webvh",
+    "e2ee",
+    "local-custody"
+  ]
+}

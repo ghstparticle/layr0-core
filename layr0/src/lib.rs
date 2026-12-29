@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod messaging;
 pub mod proxy;
 pub mod publish;
+pub mod report_bug;
 pub mod shutdown;
 pub mod upgrade;
 pub mod verify;

@@ -1,4 +1,5 @@
 /target
+/dist/
 # Cargo.lock is COMMITTED (GHST-702): the workspace ships an installable binary
 # (layr0-mcp), so the lockfile is pinned for reproducible builds / clean-clone.
 *.swp

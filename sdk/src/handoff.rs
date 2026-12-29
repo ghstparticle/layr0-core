@@ -360,10 +360,38 @@ fn items(values: &[String]) -> Result<()> {
     Ok(())
 }
 fn now() -> Result<u64> {
-    SystemTime::now()
+    let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|x| x.as_secs())
-        .map_err(|_| HandoffError::Invalid("clock before epoch"))
+        .map_err(|_| HandoffError::Invalid("clock before epoch"))?;
+    #[cfg(test)]
+    let wall = wall + test_clock::offset();
+    Ok(wall)
+}
+
+/// Moves `now()` forward for the calling test thread, so a test can pass a
+/// deadline without sleeping or racing the scheduler.
+#[cfg(test)]
+mod test_clock {
+    use std::cell::Cell;
+    thread_local!(static OFFSET: Cell<u64> = const { Cell::new(0) });
+
+    pub(super) fn offset() -> u64 {
+        OFFSET.get()
+    }
+
+    /// Restores the real clock on drop: with one test thread, tests share it.
+    #[must_use]
+    pub(super) struct Advanced(());
+    impl Drop for Advanced {
+        fn drop(&mut self) {
+            OFFSET.set(0);
+        }
+    }
+    pub(super) fn advance(seconds: u64) -> Advanced {
+        OFFSET.set(seconds);
+        Advanced(())
+    }
 }
 
 pub mod controller;

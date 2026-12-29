@@ -440,6 +440,8 @@ fn all_journal_write_boundaries_fail_closed_and_reopen_only_committed_state() {
 fn expired_admission_cannot_resume_but_an_already_retained_result_can_be_delivered() {
     let f = Fixture::new();
     let (mut p, mut c, mut r, _task, _bytes) = f.journals();
+    // Far enough out that a stalled runner cannot expire the admissions below.
+    const DEADLINE: u64 = 200;
     let short = || {
         PreparedHandoff::new(
             &f.caller,
@@ -451,7 +453,7 @@ fn expired_admission_cannot_resume_but_an_already_retained_result_can_be_deliver
                 progress: vec![],
                 next_steps: vec![],
             },
-            now().unwrap() + 2,
+            now().unwrap() + DEADLINE,
         )
         .unwrap()
     };
@@ -463,7 +465,7 @@ fn expired_admission_cannot_resume_but_an_already_retained_result_can_be_deliver
     let queued = c.prepare(&short()).unwrap();
     let bytes = c.take_first_send(&queued).unwrap();
     admitted(&mut p, &mut r, &queued.caller, &bytes);
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _clock = test_clock::advance(DEADLINE);
     assert!(matches!(
         r.start_execution(&p, &queued),
         Err(DurableError::Handoff(HandoffError::Expired))

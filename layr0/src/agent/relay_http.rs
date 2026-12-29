@@ -387,14 +387,32 @@ fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     unbracketed.parse::<IpAddr>().ok()
 }
 
-struct ResolvedRelayTarget {
-    origin: String,
-    host: String,
-    is_https: bool,
-    pinned_hostname_addrs: Option<Vec<SocketAddr>>,
+pub(super) struct ResolvedRelayTarget {
+    pub(super) origin: String,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) is_https: bool,
+    pub(super) pinned_hostname_addrs: Option<Vec<SocketAddr>>,
 }
 
-async fn validate_and_resolve_relay_target(
+impl ResolvedRelayTarget {
+    /// Return the SSRF-validated socket addresses to dial directly (pinned DNS answers for
+    /// hostnames, or the explicit parsed IP literal + port).
+    pub(super) fn connect_addrs(&self) -> Result<Vec<SocketAddr>, RelayClientError> {
+        if let Some(ref addrs) = self.pinned_hostname_addrs {
+            return Ok(addrs.clone());
+        }
+        let ip = parse_ip_literal(&self.host).ok_or_else(|| {
+            RelayClientError::InvalidUrl(format!(
+                "resolved relay target '{}' missing pinned addresses",
+                self.origin
+            ))
+        })?;
+        Ok(vec![SocketAddr::new(ip, self.port)])
+    }
+}
+
+pub(super) async fn validate_and_resolve_relay_target(
     raw_url: &str,
     allow_insecure_local_relay: bool,
 ) -> Result<ResolvedRelayTarget, RelayClientError> {
@@ -427,6 +445,7 @@ async fn validate_and_resolve_relay_target(
             Ok(ResolvedRelayTarget {
                 origin,
                 host,
+                port,
                 is_https: false,
                 pinned_hostname_addrs: None,
             })
@@ -437,6 +456,7 @@ async fn validate_and_resolve_relay_target(
                     return Ok(ResolvedRelayTarget {
                         origin,
                         host,
+                        port,
                         is_https: true,
                         pinned_hostname_addrs: None,
                     });
@@ -449,6 +469,7 @@ async fn validate_and_resolve_relay_target(
                 return Ok(ResolvedRelayTarget {
                     origin,
                     host,
+                    port,
                     is_https: true,
                     pinned_hostname_addrs: None,
                 });
@@ -492,6 +513,7 @@ async fn validate_and_resolve_relay_target(
             Ok(ResolvedRelayTarget {
                 origin,
                 host,
+                port,
                 is_https: true,
                 pinned_hostname_addrs: Some(addrs),
             })

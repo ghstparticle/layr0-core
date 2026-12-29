@@ -1,50 +1,155 @@
 name: Security
 
+# Supply-chain scan threat model:
+# Because `on: pull_request` reads the workflow definition from the PR merge
+# ref, the scan is a defense-in-depth tripwire backed by GitHub branch Rulesets
+# and CODEOWNERS review on `.github/workflows/` and `.github/scripts/`, NOT a
+# standalone tamper-proof security boundary.
 on:
+  # No branch filter, and `edited` included: the supply-chain scan also covers
+  # stacked PRs and PRs retargeted to another base branch.
   pull_request:
-    branches: [main]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   schedule:
     - cron: '0 8 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # One VM for the three fast scans: supply-chain diff, gitleaks, TruffleHog.
+  # The supply-chain scan must stay first. It runs the scanner from the BASE
+  # branch, before the PR tree is checked out and before any PR script runs.
+  # Later steps use `!cancelled()` so one failing scan does not hide the others.
   gitleaks:
     timeout-minutes: 10
     outputs:
       dependencies: ${{ steps.scope.outputs.dependencies }}
     runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v5
+      # Checkout the BASE branch from the base repo — never the PR head.
+      - name: Check out the trusted base branch
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.base_ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure PyYAML is available
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          if ! python3 -P -c "import yaml" >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+
+      - name: Run supply-chain scan
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # Fetch full PR head ancestry from origin (no --depth truncation so
+          # merge-base is never shifted onto a pre-scanner ancestor and deep PRs
+          # do not fail merge-base lookup) without persisting credentials.
+          # shellcheck disable=SC2016 # ${GH_TOKEN} is expanded inside git's credential helper subshell.
+          if ! git -c 'credential.helper=!f() { echo "username=x-access-token"; echo "password=${GH_TOKEN}"; }; f' \
+            fetch --no-tags origin "${HEAD_SHA}"; then
+            # shellcheck disable=SC2016 # ${GH_TOKEN} is expanded inside git's credential helper subshell.
+            git -c 'credential.helper=!f() { echo "username=x-access-token"; echo "password=${GH_TOKEN}"; }; f' \
+              fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/origin/pr-${PR_NUMBER}"
+          fi
+          git cat-file -e "${HEAD_SHA}^{commit}"
+
+          # Compute exact merge-base so PRs cut before the scanner landed are
+          # not falsely rejected, while any deletion or rename relative to
+          # merge-base fails closed (no `|| true`).
+          merge_base="$(git merge-base HEAD "${HEAD_SHA}")"
+          deleted_scanner="$(git diff --no-renames --name-status --diff-filter=D "HEAD...${HEAD_SHA}" -- \
+            .github/scripts/verify-supply-chain/ \
+            .github/workflows/security.yml)"
+          if [ -n "${deleted_scanner}" ]; then
+            echo "::error::PR deletes or renames supply-chain scanner files. Removing or relocating the scanner requires explicit out-of-band review — automated gate refuses to proceed. Files: ${deleted_scanner}"
+            exit 1
+          fi
+
+          # Explicitly assert expected scanner files still exist at PR head
+          # whenever they existed at the merge base.
+          for required_file in \
+            .github/scripts/verify-supply-chain/scan.py \
+            .github/scripts/verify-supply-chain/signals.py \
+            .github/workflows/security.yml; do
+            if git cat-file -e "${merge_base}:${required_file}" 2>/dev/null; then
+              if ! git cat-file -e "${HEAD_SHA}:${required_file}" 2>/dev/null; then
+                echo "::error::Required scanner file ${required_file} existed at merge-base ${merge_base} but is missing from PR head ${HEAD_SHA}."
+                exit 1
+              fi
+            fi
+          done
+
+          # Base branch must already contain the trusted scanner — never
+          # restore any PR-head file into the base worktree.
+          for base_file in \
+            .github/scripts/verify-supply-chain/scan.py \
+            .github/scripts/verify-supply-chain/signals.py; do
+            if [ ! -f "${base_file}" ]; then
+              echo "::error::Trusted base branch is missing ${base_file}; refusing to execute scanner from PR head."
+              exit 1
+            fi
+          done
+
+          # Verify the trusted scanner's own unit tests before scanning the diff.
+          # Use -P so CWD or a sibling file cannot shadow system PyYAML.
+          python3 -P -m unittest discover -s .github/scripts/verify-supply-chain -p '*_test.py'
+          python3 -P .github/scripts/verify-supply-chain/scan.py --base-ref HEAD --head-ref "${HEAD_SHA}"
+
+      - name: Run supply-chain scan (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          python3 -P -m unittest discover -s .github/scripts/verify-supply-chain -p '*_test.py'
+          python3 -P .github/scripts/verify-supply-chain/scan.py --base-ref origin/main --head-ref HEAD
+
+      # From here on the workspace holds the PR merge ref.
+      - name: Check out the tree to scan for secrets
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Classify changed paths
         id: scope
+        if: ${{ !cancelled() }}
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash scripts/ci-change-scope.sh
       - name: Install gitleaks
+        if: ${{ !cancelled() }}
         run: |
           wget -q https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz
           tar -xzf gitleaks_8.21.2_linux_x64.tar.gz
           sudo mv gitleaks /usr/local/bin/
       - name: Run gitleaks
+        if: ${{ !cancelled() }}
         run: gitleaks detect --source . --verbose --redact --no-banner --exit-code 1
-
-  trufflehog:
-    timeout-minutes: 10
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ (github.event.repository.private == true || vars.CI_USE_R440 == 'true') && fromJSON('["self-hosted","linux","x64","r440","ephemeral","private-only"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - uses: trufflesecurity/trufflehog@1aa1871f9ae24a8c8a3a48a9345514acf42beb39 # v3.82.13
+      - name: Run TruffleHog
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        uses: trufflesecurity/trufflehog@1aa1871f9ae24a8c8a3a48a9345514acf42beb39 # v3.82.13
         with:
           path: ./
           base: ${{ github.event.repository.default_branch }}

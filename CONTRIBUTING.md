@@ -7,9 +7,9 @@
 
 ## Pull Requests
 
-- **PR titles:** Must follow Conventional Commits (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `perf`, `build`, `style`, `revert`; optional scope such as `fix(sdk): ...`), enforced by [`.github/workflows/pr-title.yml`](.github/workflows/pr-title.yml).
+- **PR titles:** Must follow Conventional Commits (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `perf`, `build`, `style`, `revert`; optional scope such as `fix(sdk): ...`), enforced by the `pr-policy` check ([`.github/workflows/pr-policy.yml`](.github/workflows/pr-policy.yml)).
 - **PR template:** Community PRs must keep and complete [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) (intent, approach, scope, risk across crypto/wire/DID/custody/release surfaces, verification commands, AI/automation disclosure, and license confirmation). Maintainer-owned PRs (opened by, or explicitly on behalf of, a trusted maintainer with write/admin access) may use a shorter body; repeat external contributors still keep the template unless a maintainer says otherwise.
-- **Conversation & review resolution:** All review threads must be resolved and zero active `CHANGES_REQUESTED` reviews may remain before merge, checked by [`.github/workflows/conversation-resolution-check.yml`](.github/workflows/conversation-resolution-check.yml).
+- **Conversation & review resolution:** All review threads must be resolved and zero active `CHANGES_REQUESTED` reviews may remain before merge, checked by the same `pr-policy` check.
 
 ## AI / Automation Disclosure
 
@@ -29,7 +29,7 @@ Security-sensitive paths are protected in [`.github/CODEOWNERS`](.github/CODEOWN
 - `.cargo/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`, and `build.rs` across the workspace
 - `layr0/install.sh`, `package.json`, and `pyproject.toml`
 
-In addition, [`.github/workflows/verify-supply-chain.yml`](.github/workflows/verify-supply-chain.yml) acts as a **defense-in-depth tripwire** (backed by GitHub branch Rulesets and `CODEOWNERS` review, not a standalone tamper-proof boundary). It checks out the **base** branch (never the PR head) and scans PR diffs for unpinned third-party GitHub Actions or Docker images, unsafe `pull_request_target` head checkouts, `write-all` / unauthorized `id-token: write` permissions, `curl`/`wget` piped to shell or base64-decoded execution, new git symlinks, `.cargo/**` changes, suspicious Cargo `git`/`path`/`[patch]`/`[replace]`/`registry-index` overrides or new `build.rs`/`proc-macro` introductions, and install-time `preinstall`/`postinstall` hooks, in-tree Python `backend-path`, or unpinned `package.json` dependencies.
+In addition, the supply-chain scan in the `gitleaks` job of [`.github/workflows/security.yml`](.github/workflows/security.yml) acts as a **defense-in-depth tripwire** (backed by GitHub branch Rulesets and `CODEOWNERS` review, not a standalone tamper-proof boundary). It runs first in that job, from a checkout of the **base** branch (never the PR head), and scans PR diffs for unpinned third-party GitHub Actions or Docker images, unsafe `pull_request_target` head checkouts, `write-all` / unauthorized `id-token: write` permissions, `curl`/`wget` piped to shell or base64-decoded execution, new git symlinks, `.cargo/**` changes, suspicious Cargo `git`/`path`/`[patch]`/`[replace]`/`registry-index` overrides or new `build.rs`/`proc-macro` introductions, and install-time `preinstall`/`postinstall` hooks, in-tree Python `backend-path`, or unpinned `package.json` dependencies.
 
 ## Local Verification
 

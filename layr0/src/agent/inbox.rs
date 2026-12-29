@@ -28,6 +28,7 @@ use super::{
 };
 use crate::agent::ops::{AgentResponse, PendingSender, WebvhLogBundle};
 use crate::agent::policy::PolicyDecision;
+use crate::agent::relay_http::DaemonRelayClient;
 use crate::agent::relay_http::{RelayInboxEnvelope, RelayMessagesPage, MAX_RELAY_POLL_BATCH};
 use crate::agent::socket::PeerCredentials;
 use crate::custody::AtomicWriteError;
@@ -363,6 +364,33 @@ impl InboxTracker {
         self.sealed.last_complete_combined_poll = None;
     }
 
+    fn clear_peeked_at(&mut self) {
+        self.sealed.peeked_at = None;
+    }
+
+    /// Record that the relay WebSocket `connected` ack confirmed `pending_count == 0`.
+    /// When no unread sealed/unknown envelopes are tracked locally, this refreshes the
+    /// combined-poll/peek freshness timestamps so `WaitInbox` stays quiet while WS is live.
+    fn record_ws_connected_empty(&mut self, relay_url: &str) -> bool {
+        if self.sealed.relay_url != relay_url {
+            self.sealed = SealedListing {
+                relay_url: relay_url.to_string(),
+                ..SealedListing::default()
+            };
+        }
+        if !self.sealed.has_unread_sealed
+            && !self.sealed.has_unread_unknown
+            && self.sealed.envelopes.values().all(|e| !e.waiting)
+        {
+            let now = Instant::now();
+            self.sealed.complete = true;
+            self.sealed.peeked_at = Some(now);
+            self.sealed.last_complete_combined_poll = Some(now);
+            return true;
+        }
+        false
+    }
+
     /// `true` while unread `sealed_pq_v1` or unread unknown-`msg_type` envelopes are known
     /// to be sitting on `relay_url` and the periodic `SEALED_RELIST_INTERVAL` untyped refresh
     /// has not yet elapsed since `last_untyped_poll_at`.
@@ -450,6 +478,24 @@ impl AgentDaemon {
         self.inbox_tracker.lock().clear_complete_combined_poll();
     }
 
+    pub(super) fn mark_ws_push_unpeeked(&self) {
+        self.ws_push_seq.fetch_add(1, Ordering::AcqRel);
+        let mut tracker = self.inbox_tracker.lock();
+        tracker.clear_complete_combined_poll();
+        tracker.clear_peeked_at();
+    }
+
+    pub(super) fn record_ws_connected_empty(&self, relay_url: &str) {
+        let seen_push_seq = self.ws_push_seq.load(Ordering::Acquire);
+        if self
+            .inbox_tracker
+            .lock()
+            .record_ws_connected_empty(relay_url)
+        {
+            self.mark_ws_push_seq_peeked(seen_push_seq);
+        }
+    }
+
     /// Returns `true` when unread `sealed_pq_v1` or unknown-`msg_type` envelopes are already
     /// known on `relay_url`, signalling background polls to use type-filtered `session_setup` /
     /// `message` reads so unconsumed payloads are not re-downloaded on every tick.
@@ -476,17 +522,25 @@ impl AgentDaemon {
     /// mail switched background polling to type-filtered mode, no peers triggered a combined poll,
     /// or the poller errored, `SEALED_PEEK_TTL` (3s) applies so new sealed mail is discovered promptly.
     fn sealed_peek_ttl(&self, tracker: &InboxTracker) -> Duration {
+        if self.has_unpeeked_ws_push() {
+            return SEALED_PEEK_TTL;
+        }
         let extended = self
-            .effective_relay_idle_poll_interval()
+            .effective_relay_background_poll_interval()
             .saturating_mul(2)
             .max(SEALED_PEEK_TTL);
         let combined_fresh = tracker
             .sealed
             .last_complete_combined_poll
             .is_some_and(|t| t.elapsed() < extended);
+        let ws_peek_fresh = self.is_relay_ws_connected()
+            && tracker
+                .sealed
+                .peeked_at
+                .is_some_and(|t| t.elapsed() < extended);
         if self.background_relay_poller_running.load(Ordering::Acquire)
             && tracker.sealed.complete
-            && combined_fresh
+            && (combined_fresh || ws_peek_fresh)
         {
             extended
         } else {
@@ -969,11 +1023,12 @@ impl AgentDaemon {
         if !timeout.is_zero()
             && self.background_relay_poller_running.load(Ordering::Acquire)
             && self.current_relay_client().is_some()
+            && !self.is_relay_ws_connected()
         {
             let needs_wake = {
                 let tracker = self.inbox_tracker.lock();
                 let extended = self
-                    .effective_relay_idle_poll_interval()
+                    .effective_relay_background_poll_interval()
                     .saturating_mul(2)
                     .max(SEALED_PEEK_TTL);
                 !tracker
@@ -982,7 +1037,7 @@ impl AgentDaemon {
                     .is_some_and(|t| t.elapsed() < extended)
             };
             if needs_wake {
-                self.relay_poll_notify.notify_one();
+                self.wake_relay_poller_urgent();
             }
         }
         let deadline = TokioInstant::now() + timeout.min(MAX_WAIT_INBOX);
@@ -1050,6 +1105,9 @@ impl AgentDaemon {
     /// `SEALED_PEEK_MAX_PAGES` pages.
     async fn peek_sealed_inbox(&self) {
         let is_fresh = |tracker: &InboxTracker| {
+            if self.has_unpeeked_ws_push() {
+                return false;
+            }
             let ttl = self.sealed_peek_ttl(tracker);
             tracker.sealed.peeked_at.is_some_and(|t| t.elapsed() < ttl)
         };
@@ -1064,6 +1122,14 @@ impl AgentDaemon {
         let Some(relay) = self.current_relay_client() else {
             return;
         };
+        let _ = self.peek_sealed_inbox_locked(&relay).await;
+    }
+
+    /// Incremental `type=sealed_pq_v1` peek from the stored `after_id` cursor.
+    /// Caller MUST hold `relay_poll_lock`. Returns `true` when any new allowed sealed
+    /// envelope was discovered (and wakes `inbox_notify` waiters).
+    pub(super) async fn peek_sealed_inbox_locked(&self, relay: &DaemonRelayClient) -> bool {
+        let seen_push_seq = self.ws_push_seq.load(Ordering::Acquire);
         // The clients drop senders whose name is not a DID, so such names need no tracking.
         let is_allowed = |did: &str| {
             matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed)
@@ -1071,6 +1137,7 @@ impl AgentDaemon {
         };
         let started = Instant::now();
         let mut any_new = false;
+        let mut reached_end = false;
         for _ in 0..SEALED_PEEK_MAX_PAGES {
             let after_id = self.inbox_tracker.lock().next_sealed_page(relay.base_url());
             let page = relay
@@ -1086,6 +1153,7 @@ impl AgentDaemon {
                     let mut tracker = self.inbox_tracker.lock();
                     any_new |= tracker.record_sealed_page(page, is_allowed);
                     if tracker.sealed.complete {
+                        reached_end = true;
                         break;
                     }
                 }
@@ -1099,9 +1167,13 @@ impl AgentDaemon {
             }
         }
         self.inbox_tracker.lock().sealed.peeked_at = Some(Instant::now());
+        if reached_end {
+            self.mark_ws_push_seq_peeked(seen_push_seq);
+        }
         if any_new {
             self.inbox_notify.notify_waiters();
         }
+        any_new
     }
 }
 

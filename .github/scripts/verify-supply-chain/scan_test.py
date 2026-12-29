@@ -113,13 +113,31 @@ class ParseIntegrityAndSelfModTest(unittest.TestCase):
         self.assertTrue(findings[0].is_block())
 
     def test_neutered_verify_workflow_blocks(self) -> None:
-        neutered = "on: pull_request\njobs:\n  scan:\n    name: verify-supply-chain\n    steps:\n      - run: 'true'\n"
-        findings = signals.signal_scanner_self_modification(
-            _fc(".github/workflows/verify-supply-chain.yml", base="old", head=neutered)
-        )
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0].signal_id, "scanner_gate_neutered")
-        self.assertTrue(findings[0].is_block())
+        path = ".github/workflows/security.yml"
+        intact = (Path(__file__).resolve().parents[3] / path).read_text(encoding="utf-8")
+        neutered = {
+            "scan removed": "on: pull_request\njobs:\n  gitleaks:\n    steps:\n      - run: 'true'\n",
+            # The scan still exists, but in a job that is not a required check.
+            "job renamed": intact.replace("\n  gitleaks:\n", "\n  other:\n"),
+            "deletion guard removed": intact.replace("--diff-filter=D", ""),
+        }
+        for label, head in neutered.items():
+            with self.subTest(case=label):
+                findings = signals.signal_scanner_self_modification(_fc(path, base="old", head=head))
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].signal_id, "scanner_gate_neutered")
+                self.assertTrue(findings[0].is_block())
+
+    def test_scan_runs_before_the_pr_tree_is_checked_out(self) -> None:
+        wf_path = Path(__file__).resolve().parents[3] / ".github/workflows/security.yml"
+        steps = signals._parse_yaml(wf_path.read_text(encoding="utf-8"))["jobs"]["gitleaks"]["steps"]
+        checkouts = [i for i, step in enumerate(steps) if "actions/checkout@" in step.get("uses", "")]
+        scans = [i for i, step in enumerate(steps) if "scan.py" in step.get("run", "")]
+        self.assertEqual(len(checkouts), 2)
+        self.assertEqual(checkouts[0], 0)
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.base_ref || github.ref }}")
+        self.assertTrue(scans)
+        self.assertLess(max(scans), checkouts[1])
 
     def test_neutered_scanner_python_files_block(self) -> None:
         f_scan = signals.signal_scanner_self_modification(
@@ -140,7 +158,7 @@ class ParseIntegrityAndSelfModTest(unittest.TestCase):
 
     def test_non_neutering_gate_edit_emits_loud_advisory(self) -> None:
         f_pr = signals.signal_scanner_self_modification(
-            _fc(".github/workflows/pr-title.yml", base="on: pull_request\n", head="on: pull_request\n# edit\n")
+            _fc(".github/workflows/pr-policy.yml", base="on: pull_request\n", head="on: pull_request\n# edit\n")
         )
         self.assertEqual(len(f_pr), 1)
         self.assertEqual(f_pr[0].signal_id, "scanner_self_modified")
@@ -906,7 +924,7 @@ class ScanIntegrationTest(unittest.TestCase):
         self.assertEqual(self._run_scan(), 1)
 
     def test_workflow_deletion_and_rename_guard_behavior(self) -> None:
-        """Verify the 3-dot --no-renames deletion/rename guard in verify-supply-chain.yml:
+        """Verify the 3-dot --no-renames deletion/rename guard in security.yml:
         - Pre-scanner open PRs are NOT rejected.
         - Post-scanner PRs that rename scan.py -> scan_old.py ARE rejected."""
         self._write("src/lib.rs", "pub fn a() {}\n")
@@ -921,7 +939,7 @@ class ScanIntegrationTest(unittest.TestCase):
         self._git("checkout", "-q", "main")
         self._write(".github/scripts/verify-supply-chain/scan.py", "# scanner\n")
         self._write(".github/scripts/verify-supply-chain/signals.py", "# signals\n")
-        self._write(".github/workflows/verify-supply-chain.yml", "name: Verify\n")
+        self._write(".github/workflows/security.yml", "name: Verify\n")
         self._commit("add scanner on main")
 
         # Check 1: old open PR has empty 3-dot --no-renames deletion diff
@@ -930,7 +948,7 @@ class ScanIntegrationTest(unittest.TestCase):
             "diff", "--no-renames", "--name-status", "--diff-filter=D",
             f"HEAD...{old_head}", "--",
             ".github/scripts/verify-supply-chain/",
-            ".github/workflows/verify-supply-chain.yml",
+            ".github/workflows/security.yml",
         ).stdout.strip()
         self.assertEqual(deleted_old, "")
 
@@ -948,27 +966,27 @@ class ScanIntegrationTest(unittest.TestCase):
             "diff", "--no-renames", "--name-status", "--diff-filter=D",
             f"HEAD...{rename_head}", "--",
             ".github/scripts/verify-supply-chain/",
-            ".github/workflows/verify-supply-chain.yml",
+            ".github/workflows/security.yml",
         ).stdout.strip()
         self.assertIn("D\t.github/scripts/verify-supply-chain/scan.py", deleted_rename)
 
     def test_deep_206_commit_pr_and_no_shallow_fetch_in_workflow(self) -> None:
-        """Verify verify-supply-chain.yml never truncates PR fetch with --depth=,
+        """Verify security.yml never truncates PR fetch with --depth=,
         uses python3 -P, and that full fetch handles both a 206-commit harmless PR
         and a 205-filler-commit scanner deletion merge attack."""
-        wf_path = Path(__file__).resolve().parents[3] / ".github/workflows/verify-supply-chain.yml"
+        wf_path = Path(__file__).resolve().parents[3] / ".github/workflows/security.yml"
         self.assertTrue(wf_path.is_file(), f"Missing trusted workflow at {wf_path}")
         wf_text = wf_path.read_text(encoding="utf-8")
         self.assertNotIn("--depth=", wf_text, "PR fetch must not truncate history with --depth=")
         self.assertNotIn(
             "git restore",
             wf_text,
-            "verify-supply-chain.yml must never restore PR-head files into the base worktree",
+            "security.yml must never restore PR-head files into the base worktree",
         )
         self.assertNotIn(
             "git checkout",
             wf_text,
-            "verify-supply-chain.yml must never check out PR-head files into the base worktree",
+            "security.yml must never check out PR-head files into the base worktree",
         )
         self.assertIn("python3 -P .github/scripts/verify-supply-chain/scan.py", wf_text)
         self.assertIn("python3 -P -m unittest discover", wf_text)
@@ -1016,7 +1034,7 @@ class ScanIntegrationTest(unittest.TestCase):
         (work / ".github/workflows").mkdir(parents=True)
         (work / ".github/scripts/verify-supply-chain/scan.py").write_text("# scanner\n", encoding="utf-8")
         (work / ".github/scripts/verify-supply-chain/signals.py").write_text("# signals\n", encoding="utf-8")
-        (work / ".github/workflows/verify-supply-chain.yml").write_text("name: V\n", encoding="utf-8")
+        (work / ".github/workflows/security.yml").write_text("name: V\n", encoding="utf-8")
         wgit("add", "-A")
         wgit("commit", "-q", "-m", "add scanner")
         post_scanner = wgit("rev-parse", "HEAD")
@@ -1076,7 +1094,7 @@ class ScanIntegrationTest(unittest.TestCase):
             "diff", "--no-renames", "--name-status", "--diff-filter=D",
             f"HEAD...{attack_sha}", "--",
             ".github/scripts/verify-supply-chain/",
-            ".github/workflows/verify-supply-chain.yml",
+            ".github/workflows/security.yml",
         )
         self.assertIn("D\t.github/scripts/verify-supply-chain/scan.py", deleted)
 
@@ -1126,7 +1144,7 @@ class ScanIntegrationTest(unittest.TestCase):
         self._git("checkout", "-q", "-b", "feat/clean")
         self._write("src/lib.rs", "pub fn ok() -> bool { true }\npub fn two() -> u8 { 2 }\n")
         self._write(
-            ".github/workflows/pr-title.yml",
+            ".github/workflows/pr-policy.yml",
             textwrap.dedent(
                 f"""
                 on: pull_request

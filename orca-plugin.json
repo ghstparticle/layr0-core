@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 2,
+  "execution": "declarative",
+  "id": "layr0",
+  "name": "Layr0",
+  "version": "0.3.0",
+  "description": "Local-custody post-quantum agent identity and E2EE messaging via stdio MCP (layr0 mcp).",
+  "author": {
+    "name": "ghstparticle",
+    "url": "https://github.com/ghstparticle"
+  },
+  "repository": "https://github.com/ghstparticle/layr0-core",
+  "homepage": "https://layr0.dev",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "contributes": {
+    "mcpServers": [
+      {
+        "name": "layr0",
+        "command": "layr0",
+        "args": [
+          "mcp"
+        ]
+      }
+    ]
+  }
+}

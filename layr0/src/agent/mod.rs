@@ -21,6 +21,7 @@ pub mod ops;
 pub mod owner_auth;
 pub mod policy;
 pub mod relay_http;
+mod relay_ws;
 pub mod sealed_replay;
 pub mod socket;
 pub mod webvh_tips;
@@ -29,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,12 @@ use crate::agent::relay_http::{
     BatchAckResult, DaemonRelayClient, RelayClientError, WebhookRequest, MAX_RELAY_ACK_BATCH,
     MAX_RELAY_POLL_BATCH,
 };
+use crate::agent::relay_ws::{
+    run_ws_session, WsReconnectBackoff, WsSessionHooks, WsSessionOutcome,
+    DEFAULT_RELAY_WS_PING_INTERVAL, DEFAULT_RELAY_WS_RECONNECT_INITIAL,
+    DEFAULT_RELAY_WS_RECONNECT_MAX,
+};
+pub use crate::agent::relay_ws::{DEFAULT_RELAY_WS_RECONCILE_SECS, MAX_RELAY_WS_RECONCILE_SECS};
 use crate::agent::sealed_replay::{SealedReplayCache, SealedReplayError};
 use crate::agent::socket::{
     extract_peer_credentials, read_cbor_frame, write_cbor_frame, PeerCredentials,
@@ -124,6 +131,10 @@ pub const MAX_RELAY_IDLE_POLL_SECS: u64 = 300;
 const MAX_RELAY_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(MAX_RELAY_IDLE_POLL_SECS);
 /// Minimum upper bound for exponential backoff while the relay is returning HTTP 429 or errors.
 const RELAY_ERROR_BACKOFF_CAP: Duration = Duration::from_secs(30);
+/// Minimum gap between WebSocket push-triggered background HTTP drain polls (trailing-edge
+/// throttle: single pushes after idle execute with 0ms delay, while a flood of push frames
+/// coalesces into at most ~13 drains/sec without dropping the trailing push).
+const WS_PUSH_MIN_POLL_GAP: Duration = Duration::from_millis(75);
 /// Default active conversation window after send/receive/connect activity during which
 /// background relay polling stays responsive before exponentially backing off.
 pub const DEFAULT_RELAY_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
@@ -402,6 +413,17 @@ pub struct AgentDaemonConfig {
     pub relay_idle_poll_interval: Duration,
     /// Active conversation window after send/receive/connect activity before idle backoff begins.
     pub relay_active_window: Duration,
+    /// Enable WebSocket `/v2/inbox` push notifications with automatic HTTP polling fallback
+    /// (`LAYR0_RELAY_WS=0` disables WS cleanly).
+    pub relay_ws_enabled: bool,
+    /// Safety-net background HTTP reconciliation interval while WebSocket push is healthy.
+    pub relay_ws_reconcile_interval: Duration,
+    /// Initial reconnect backoff when WebSocket upgrade fails or disconnects.
+    pub relay_ws_reconnect_initial: Duration,
+    /// Maximum reconnect backoff ceiling when WebSocket is unavailable.
+    pub relay_ws_reconnect_max: Duration,
+    /// RFC 6455 Ping keepalive interval on live relay WebSocket connections.
+    pub relay_ws_ping_interval: Duration,
     /// Additional trusted human-owner root `did:webvh` DIDs merged into `policy.trusted_owner_roots`
     /// on startup (default empty = fail-closed when verifying delegations/approvals).
     pub trusted_owner_roots: Vec<String>,
@@ -427,6 +449,11 @@ impl AgentDaemonConfig {
             relay_poll_interval: Duration::from_millis(500),
             relay_idle_poll_interval: Duration::from_secs(DEFAULT_RELAY_IDLE_POLL_SECS),
             relay_active_window: DEFAULT_RELAY_ACTIVE_WINDOW,
+            relay_ws_enabled: true,
+            relay_ws_reconcile_interval: Duration::from_secs(DEFAULT_RELAY_WS_RECONCILE_SECS),
+            relay_ws_reconnect_initial: DEFAULT_RELAY_WS_RECONNECT_INITIAL,
+            relay_ws_reconnect_max: DEFAULT_RELAY_WS_RECONNECT_MAX,
+            relay_ws_ping_interval: DEFAULT_RELAY_WS_PING_INTERVAL,
             trusted_owner_roots: Vec::new(),
         }
     }
@@ -582,6 +609,7 @@ struct PollRelayOutcome {
     handled: usize,
     discovered_sealed: bool,
     rate_limited: bool,
+    has_more_work: bool,
 }
 
 /// Adaptive exponential backoff state machine for the background HTTP v2 relay poller.
@@ -593,6 +621,7 @@ struct RelayPollBackoff {
     consecutive_idle_polls: u32,
     consecutive_error_polls: u32,
     last_handled_work: bool,
+    last_poll_has_more_work: bool,
     last_poll_errored: bool,
     last_poll_rate_limited: bool,
 }
@@ -610,6 +639,7 @@ impl RelayPollBackoff {
             consecutive_idle_polls: 0,
             consecutive_error_polls: 0,
             last_handled_work: false,
+            last_poll_has_more_work: false,
             last_poll_errored: false,
             last_poll_rate_limited: false,
         }
@@ -652,6 +682,40 @@ impl RelayPollBackoff {
         active.saturating_mul(1u32 << shift).min(self.idle_ceiling)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn next_sleep_with_ws(
+        &self,
+        now: Instant,
+        has_pending_handshake: bool,
+        has_deferred_acks: bool,
+        last_activity: Option<Instant>,
+        ws_connected: bool,
+        ws_reconcile_interval: Duration,
+        ws_reconcile_anchor: Instant,
+    ) -> Duration {
+        if !ws_connected {
+            return self.next_sleep(now, has_pending_handshake, has_deferred_acks, last_activity);
+        }
+        if self.last_poll_errored {
+            let active = self.active_interval();
+            let error_ceiling = self.idle_ceiling.max(RELAY_ERROR_BACKOFF_CAP);
+            let base = if self.last_poll_rate_limited {
+                active
+            } else {
+                self.fast_interval
+            };
+            let shift = self.consecutive_error_polls.saturating_sub(1).min(16);
+            return base.saturating_mul(1u32 << shift).min(error_ceiling);
+        }
+        if has_deferred_acks || self.last_poll_has_more_work {
+            return self.fast_interval;
+        }
+        if has_pending_handshake {
+            return self.active_interval();
+        }
+        ws_reconcile_interval.saturating_sub(now.saturating_duration_since(ws_reconcile_anchor))
+    }
+
     fn on_woken_by_notify(&mut self) {
         self.consecutive_idle_polls = 0;
         self.consecutive_error_polls = 0;
@@ -659,17 +723,39 @@ impl RelayPollBackoff {
         self.last_poll_rate_limited = false;
     }
 
+    /// Wake from a WS push hint without clearing active HTTP 429 / error backoff state.
+    fn on_ws_push_wake(&mut self) {
+        self.consecutive_idle_polls = 0;
+    }
+
+    #[cfg(test)]
     fn on_poll_success(
         &mut self,
         handled_or_new: bool,
         in_active_window: bool,
         has_pending_handshake: bool,
     ) {
+        self.on_poll_success_with_more(
+            handled_or_new,
+            in_active_window,
+            has_pending_handshake,
+            false,
+        );
+    }
+
+    fn on_poll_success_with_more(
+        &mut self,
+        handled_or_new: bool,
+        in_active_window: bool,
+        has_pending_handshake: bool,
+        has_more_work: bool,
+    ) {
         self.last_poll_errored = false;
         self.last_poll_rate_limited = false;
         self.consecutive_error_polls = 0;
         self.last_handled_work = handled_or_new;
-        if handled_or_new || in_active_window || has_pending_handshake {
+        self.last_poll_has_more_work = has_more_work;
+        if handled_or_new || has_more_work || in_active_window || has_pending_handshake {
             self.consecutive_idle_polls = 0;
         } else {
             self.consecutive_idle_polls = self.consecutive_idle_polls.saturating_add(1).min(16);
@@ -678,6 +764,7 @@ impl RelayPollBackoff {
 
     fn on_poll_skipped_idle(&mut self) {
         self.last_handled_work = false;
+        self.last_poll_has_more_work = false;
         self.last_poll_errored = false;
         self.last_poll_rate_limited = false;
         self.consecutive_error_polls = 0;
@@ -686,6 +773,7 @@ impl RelayPollBackoff {
 
     fn on_poll_error(&mut self, is_rate_limited: bool) {
         self.last_handled_work = false;
+        self.last_poll_has_more_work = false;
         self.last_poll_errored = true;
         self.last_poll_rate_limited = is_rate_limited;
         self.consecutive_error_polls = self.consecutive_error_polls.saturating_add(1).min(16);
@@ -941,6 +1029,21 @@ pub struct AgentDaemon {
     relay_poll_interval: Duration,
     relay_idle_poll_interval: Duration,
     relay_active_window: Duration,
+    relay_ws_enabled: bool,
+    relay_ws_reconcile_interval: Duration,
+    relay_ws_reconnect_initial: Duration,
+    relay_ws_reconnect_max: Duration,
+    relay_ws_ping_interval: Duration,
+    relay_ws_connected: AtomicBool,
+    relay_ws_reconcile_anchor: Mutex<Instant>,
+    relay_ws_gen_tx: tokio::sync::watch::Sender<u64>,
+    /// Monotonic counter incremented on every inbound WS push frame so `WaitInbox` and
+    /// `peek_sealed_inbox` never skip peeking after a push arrives while idle or unread.
+    ws_push_seq: AtomicU64,
+    /// Highest `ws_push_seq` already observed by a complete sealed listing / combined poll.
+    ws_peeked_push_seq: AtomicU64,
+    /// Distinguishes urgent local/disconnect wakes from throttled WS push hint wakes.
+    relay_urgent_wake: AtomicBool,
     last_relay_activity: Mutex<Option<Instant>>,
     wait_inbox_waiters: AtomicU32,
     background_relay_poller_running: AtomicBool,
@@ -1238,6 +1341,12 @@ impl AgentDaemon {
             None => (None, None),
         };
 
+        let (relay_ws_gen_tx, _) = tokio::sync::watch::channel(0u64);
+        let relay_ws_reconcile_interval = config.relay_ws_reconcile_interval.clamp(
+            Duration::from_secs(1),
+            Duration::from_secs(MAX_RELAY_WS_RECONCILE_SECS),
+        );
+
         Ok(Arc::new(Self {
             lock,
             identity: RwLock::new(identity),
@@ -1259,6 +1368,17 @@ impl AgentDaemon {
             relay_poll_interval: config.relay_poll_interval,
             relay_idle_poll_interval: config.relay_idle_poll_interval,
             relay_active_window: config.relay_active_window,
+            relay_ws_enabled: config.relay_ws_enabled,
+            relay_ws_reconcile_interval,
+            relay_ws_reconnect_initial: config.relay_ws_reconnect_initial,
+            relay_ws_reconnect_max: config.relay_ws_reconnect_max,
+            relay_ws_ping_interval: config.relay_ws_ping_interval,
+            relay_ws_connected: AtomicBool::new(false),
+            relay_ws_reconcile_anchor: Mutex::new(Instant::now()),
+            relay_ws_gen_tx,
+            ws_push_seq: AtomicU64::new(0),
+            ws_peeked_push_seq: AtomicU64::new(0),
+            relay_urgent_wake: AtomicBool::new(false),
             last_relay_activity: Mutex::new(None),
             wait_inbox_waiters: AtomicU32::new(0),
             background_relay_poller_running: AtomicBool::new(false),
@@ -1555,7 +1675,11 @@ impl AgentDaemon {
         //    eagerly decrypts `type: "message"` envelopes into `inbound_queue` while ephemeral
         //    Wire v2 receiver indices are active (respecting `MAX_INBOUND_QUEUE` backpressure
         //    without ACKing when full, matching direct UDP semantics), and refreshes sealed
-        //    envelope metadata in one combined `GET /v2/messages` pass with adaptive idle backoff.
+        //    envelope metadata in one combined `GET /v2/messages` pass.
+        //    While WebSocket `/v2/inbox` push is connected and healthy, push wake hints drive
+        //    immediate drains via `relay_poll_notify` and timer-driven polls back off to
+        //    `relay_ws_reconcile_interval` (default 120s). On WS disconnect/failure, polling
+        //    immediately falls back to adaptive HTTP polling (`relay_idle_poll_interval`).
         self.background_relay_poller_running
             .store(true, Ordering::Release);
         let relay_daemon = Arc::clone(self);
@@ -1566,23 +1690,86 @@ impl AgentDaemon {
                 relay_daemon.relay_idle_poll_interval,
                 relay_daemon.relay_active_window,
             );
+            let mut rate_limit_until: Option<Instant> = None;
+            let mut last_ws_push_poll_at: Option<Instant> = None;
             loop {
                 let now = Instant::now();
                 let has_pending_hs = relay_daemon.has_pending_relay_handshakes();
                 let has_deferred = !relay_daemon.deferred_acks.lock().is_empty();
                 let last_activity = *relay_daemon.last_relay_activity.lock();
-                let sleep_dur =
-                    backoff.next_sleep(now, has_pending_hs, has_deferred, last_activity);
+                let ws_connected = relay_daemon.is_relay_ws_connected();
+                let ws_anchor = *relay_daemon.relay_ws_reconcile_anchor.lock();
+                let mut sleep_dur = backoff.next_sleep_with_ws(
+                    now,
+                    has_pending_hs,
+                    has_deferred,
+                    last_activity,
+                    ws_connected,
+                    relay_daemon.relay_ws_reconcile_interval,
+                    ws_anchor,
+                );
+                if let Some(until) = rate_limit_until {
+                    let rl_rem = until.saturating_duration_since(now);
+                    if rl_rem > sleep_dur {
+                        sleep_dur = rl_rem;
+                    }
+                }
+                let mut woken_by_notify = false;
+                let mut woken_by_ws_push = false;
                 tokio::select! {
                     _ = relay_shutdown.changed() => break,
                     _ = relay_daemon.relay_poll_notify.notified() => {
-                        backoff.on_woken_by_notify();
+                        woken_by_notify = true;
+                        let urgent = relay_daemon.relay_urgent_wake.swap(false, Ordering::AcqRel);
+                        if urgent {
+                            rate_limit_until = None;
+                            backoff.on_woken_by_notify();
+                        } else {
+                            // WS push hint wake: preserve active HTTP 429 backoff instead of
+                            // cancelling it on a push burst.
+                            if rate_limit_until.is_some_and(|until| Instant::now() < until) {
+                                continue;
+                            }
+                            woken_by_ws_push = true;
+                            backoff.on_ws_push_wake();
+                        }
                     }
                     _ = tokio::time::sleep(sleep_dur) => {}
+                }
+                // Trailing-edge throttle on WS push wakes: zero delay on a normal single push
+                // after idle, while a flood of push frames coalesces into bounded drains
+                // without dropping the trailing push.
+                if woken_by_ws_push {
+                    if let Some(prev) = last_ws_push_poll_at {
+                        let elapsed = prev.elapsed();
+                        if elapsed < WS_PUSH_MIN_POLL_GAP {
+                            tokio::select! {
+                                _ = relay_shutdown.changed() => break,
+                                _ = tokio::time::sleep(WS_PUSH_MIN_POLL_GAP - elapsed) => {}
+                            }
+                        }
+                    }
+                }
+                // If WS connected cleanly while we were sleeping on a pre-WS short timer
+                // and no urgent work or reconcile deadline is due, loop around and enter the
+                // calm WS reconciliation sleep without issuing a redundant HTTP poll.
+                if !woken_by_notify
+                    && relay_daemon.is_relay_ws_connected()
+                    && !relay_daemon.has_pending_relay_handshakes()
+                    && relay_daemon.deferred_acks.lock().is_empty()
+                    && !backoff.last_poll_errored
+                    && !backoff.last_poll_has_more_work
+                    && relay_daemon.relay_ws_reconcile_anchor.lock().elapsed()
+                        < relay_daemon.relay_ws_reconcile_interval
+                {
+                    continue;
                 }
                 let has_work_interest = !relay_daemon.peers_by_did.lock().is_empty()
                     || relay_daemon.wait_inbox_waiters.load(Ordering::Acquire) > 0;
                 if relay_daemon.current_relay_client().is_some() && has_work_interest {
+                    if woken_by_ws_push {
+                        last_ws_push_poll_at = Some(Instant::now());
+                    }
                     // P1-3: Eagerly decrypt ephemeral Wire v2 `type=message` envelopes in the
                     // background, and observe `type=sealed_pq_v1` metadata for `WaitInbox`, but
                     // NEVER decrypt/record-replay/ACK `type=sealed_pq_v1` here — sealed envelopes
@@ -1592,26 +1779,41 @@ impl AgentDaemon {
                         Ok(outcome) if outcome.rate_limited => {
                             relay_daemon.clear_complete_combined_poll();
                             backoff.on_poll_error(true);
+                            let now_rl = Instant::now();
+                            let rl_dur = backoff.next_sleep(now_rl, false, false, None);
+                            rate_limit_until = Some(now_rl + rl_dur);
                         }
                         Ok(outcome) => {
+                            rate_limit_until = None;
                             let after = Instant::now();
+                            *relay_daemon.relay_ws_reconcile_anchor.lock() = after;
                             let in_active = backoff.is_in_active_window(
                                 after,
                                 *relay_daemon.last_relay_activity.lock(),
                             );
-                            backoff.on_poll_success(
+                            backoff.on_poll_success_with_more(
                                 outcome.handled > 0 || outcome.discovered_sealed,
                                 in_active,
                                 relay_daemon.has_pending_relay_handshakes(),
+                                outcome.has_more_work,
                             );
                         }
                         Err(e) => {
                             relay_daemon.clear_complete_combined_poll();
-                            backoff.on_poll_error(e.is_rate_limited());
+                            let is_rl = e.is_rate_limited();
+                            backoff.on_poll_error(is_rl);
+                            if is_rl {
+                                let now_rl = Instant::now();
+                                let rl_dur = backoff.next_sleep(now_rl, false, false, None);
+                                rate_limit_until = Some(now_rl + rl_dur);
+                            }
                             tracing::debug!(error = %e, "background relay poll failed");
                         }
                     }
                 } else {
+                    if relay_daemon.is_relay_ws_connected() {
+                        *relay_daemon.relay_ws_reconcile_anchor.lock() = Instant::now();
+                    }
                     backoff.on_poll_skipped_idle();
                 }
             }
@@ -1620,10 +1822,148 @@ impl AgentDaemon {
                 .store(false, Ordering::Release);
         });
 
+        let mut tasks = vec![udp_task, tick_task, agent_task, op_task, relay_task];
+
+        // 6. Background WebSocket `/v2/inbox` push supervisor (enabled by default; opt out via
+        //    `LAYR0_RELAY_WS=0`). Treats push frames strictly as wake hints for task #5's
+        //    verified HTTP drain pipeline and fails over seamlessly to HTTP polling on error.
+        if self.relay_ws_enabled {
+            let ws_daemon = Arc::clone(self);
+            let mut ws_shutdown = shutdown_tx.subscribe();
+            let mut ws_relay_gen = self.relay_ws_gen_tx.subscribe();
+            let ws_task = tokio::spawn(async move {
+                struct DaemonWsHooks {
+                    daemon: Arc<AgentDaemon>,
+                    expected_gen: u64,
+                }
+                impl WsSessionHooks for DaemonWsHooks {
+                    fn on_connected(&self, _relay_url: &str) {
+                        if *self.daemon.relay_ws_gen_tx.borrow() != self.expected_gen {
+                            return;
+                        }
+                        *self.daemon.relay_ws_reconcile_anchor.lock() = Instant::now();
+                        self.daemon
+                            .relay_ws_connected
+                            .store(true, Ordering::Release);
+                    }
+                    fn on_connected_empty(&self, relay_url: &str) {
+                        if *self.daemon.relay_ws_gen_tx.borrow() != self.expected_gen {
+                            return;
+                        }
+                        *self.daemon.relay_ws_reconcile_anchor.lock() = Instant::now();
+                        self.daemon.record_ws_connected_empty(relay_url);
+                    }
+                    fn on_push_wake(&self) {
+                        if *self.daemon.relay_ws_gen_tx.borrow() != self.expected_gen {
+                            return;
+                        }
+                        // Always mark push unpeeked + clear `peeked_at` so later `WaitInbox`
+                        // (including `timeout_ms: 0` or incremental second-sealed-message waits)
+                        // never skips peeking due to a stale `ws_peek_fresh` timestamp.
+                        self.daemon.mark_ws_push_unpeeked();
+                        self.daemon.relay_poll_notify.notify_one();
+                    }
+                }
+
+                let mut backoff = WsReconnectBackoff::new(
+                    ws_daemon.relay_ws_reconnect_initial,
+                    ws_daemon.relay_ws_reconnect_max,
+                );
+                loop {
+                    let expected_gen = *ws_relay_gen.borrow_and_update();
+                    let Some(relay_url) = ws_daemon.current_relay_url() else {
+                        ws_daemon.relay_ws_connected.store(false, Ordering::Release);
+                        tokio::select! {
+                            _ = ws_shutdown.changed() => break,
+                            res = ws_relay_gen.changed() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                backoff.reset();
+                                continue;
+                            }
+                        }
+                    };
+
+                    let hooks = DaemonWsHooks {
+                        daemon: Arc::clone(&ws_daemon),
+                        expected_gen,
+                    };
+                    let outcome = run_ws_session(
+                        &relay_url,
+                        ws_daemon.allow_insecure_local_relay,
+                        ws_daemon.relay_ws_ping_interval,
+                        &ws_daemon.identity,
+                        &hooks,
+                        &mut ws_shutdown,
+                        &mut ws_relay_gen,
+                    )
+                    .await;
+
+                    let was_connected = if *ws_daemon.relay_ws_gen_tx.borrow() == expected_gen {
+                        ws_daemon.relay_ws_connected.swap(false, Ordering::AcqRel)
+                    } else {
+                        false
+                    };
+
+                    match outcome {
+                        WsSessionOutcome::Shutdown => break,
+                        WsSessionOutcome::RelayChanged => {
+                            ws_daemon.relay_ws_connected.store(false, Ordering::Release);
+                            backoff.reset();
+                            continue;
+                        }
+                        WsSessionOutcome::CleanClose { elapsed } => {
+                            if was_connected {
+                                // Immediately resume HTTP polling without waiting for reconcile sleep.
+                                ws_daemon.wake_relay_poller_urgent();
+                            }
+                            if elapsed >= backoff.min_healthy_reset_duration() {
+                                backoff.reset();
+                            }
+                        }
+                        WsSessionOutcome::Error { reason, elapsed } => {
+                            if was_connected {
+                                tracing::warn!(
+                                    relay = %relay_url,
+                                    error = %reason,
+                                    "relay WebSocket disconnected; falling back to HTTP polling"
+                                );
+                                ws_daemon.wake_relay_poller_urgent();
+                            } else {
+                                tracing::debug!(
+                                    relay = %relay_url,
+                                    error = %reason,
+                                    "relay WebSocket unavailable; using HTTP polling"
+                                );
+                            }
+                            if elapsed.is_some_and(|e| e >= backoff.min_healthy_reset_duration()) {
+                                backoff.reset();
+                            }
+                        }
+                    }
+
+                    let delay = backoff.next_delay();
+                    tokio::select! {
+                        _ = ws_shutdown.changed() => break,
+                        res = ws_relay_gen.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            backoff.reset();
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                ws_daemon.relay_ws_connected.store(false, Ordering::Release);
+            });
+            tasks.push(ws_task);
+        }
+
         Ok(DaemonHandle {
             daemon: Arc::clone(self),
             shutdown_tx,
-            tasks: vec![udp_task, tick_task, agent_task, op_task, relay_task],
+            tasks,
         })
     }
 
@@ -1638,11 +1978,47 @@ impl AgentDaemon {
             .map(|c| c.base_url().to_string())
     }
 
+    pub fn is_relay_ws_connected(&self) -> bool {
+        self.relay_ws_connected.load(Ordering::Acquire)
+    }
+
+    pub(super) fn has_unpeeked_ws_push(&self) -> bool {
+        self.ws_push_seq.load(Ordering::Acquire) != self.ws_peeked_push_seq.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_ws_push_seq_peeked(&self, seen_seq: u64) {
+        let _ = self
+            .ws_peeked_push_seq
+            .fetch_max(seen_seq, Ordering::AcqRel);
+    }
+
+    pub(super) fn wake_relay_poller_urgent(&self) {
+        self.relay_urgent_wake.store(true, Ordering::Release);
+        self.relay_poll_notify.notify_one();
+    }
+
+    pub fn current_relay_transport(&self) -> Option<String> {
+        self.current_relay_client()?;
+        if self.is_relay_ws_connected() {
+            Some("websocket".to_string())
+        } else {
+            Some("http-poll".to_string())
+        }
+    }
+
     pub(super) fn effective_relay_idle_poll_interval(&self) -> Duration {
         let bounded_fast = self.relay_poll_interval.min(MAX_RELAY_IDLE_POLL_INTERVAL);
         self.relay_idle_poll_interval
             .min(MAX_RELAY_IDLE_POLL_INTERVAL)
             .max(bounded_fast)
+    }
+
+    pub(super) fn effective_relay_background_poll_interval(&self) -> Duration {
+        if self.is_relay_ws_connected() {
+            self.relay_ws_reconcile_interval
+        } else {
+            self.effective_relay_idle_poll_interval()
+        }
     }
 
     fn note_relay_activity(&self) {
@@ -1799,7 +2175,7 @@ impl AgentDaemon {
                                 )
                                 .await;
                             self.note_relay_activity();
-                            self.relay_poll_notify.notify_one();
+                            self.wake_relay_poller_urgent();
                         }
                         let _ = self.persist_peers();
                     }
@@ -1825,7 +2201,7 @@ impl AgentDaemon {
                                 )
                                 .await;
                             self.note_relay_activity();
-                            self.relay_poll_notify.notify_one();
+                            self.wake_relay_poller_urgent();
                         }
                     }
                 }
@@ -2147,6 +2523,7 @@ impl AgentDaemon {
                     allowed_mailboxes: self.policy.allowed_mailboxes.clone(),
                     multimail_service_did: self.policy.multimail_service_did.clone(),
                     relay_url: self.current_relay_url(),
+                    relay_transport: self.current_relay_transport(),
                     trusted_owner_roots: self.policy.trusted_owner_roots.clone(),
                     has_owner_delegation: has_local_owner_delegation(self.state_dir()),
                     daemon_boot_id: Some(self.boot_id.clone()),
@@ -2304,6 +2681,137 @@ impl AgentDaemon {
                             signature_input: headers.signature_input,
                             signature: headers.signature,
                             signature_agent: headers.signature_agent,
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "error",
+                            Some(&e.to_string()),
+                        );
+                        AgentResponse::Error {
+                            code: "sign_failed".to_string(),
+                            message: e.to_string(),
+                        }
+                    }
+                }
+            }
+
+            AgentOp::SignBugStatusRequest {
+                report_id,
+                status_url,
+            } => {
+                if !crate::report_bug::is_valid_report_id(&report_id) {
+                    let msg = format!("invalid report_id '{report_id}'");
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        op_name,
+                        "denied_invalid",
+                        Some(&msg),
+                    );
+                    return AgentResponse::Error {
+                        code: "invalid_report_id".to_string(),
+                        message: msg,
+                    };
+                }
+
+                let origin = match crate::agent::relay_http::normalize_relay_origin(&status_url) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "denied_invalid",
+                            Some(&e),
+                        );
+                        return AgentResponse::Error {
+                            code: "invalid_status_url".to_string(),
+                            message: e,
+                        };
+                    }
+                };
+
+                let parsed = match reqwest::Url::parse(&origin) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return AgentResponse::Error {
+                            code: "invalid_status_url".to_string(),
+                            message: format!("invalid normalized status URL: {e}"),
+                        };
+                    }
+                };
+                let target_uri = format!("{origin}/v1/reports/{report_id}/status");
+                let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                let is_loopback_ip = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+
+                let allowed = match parsed.scheme() {
+                    "http" => self.allow_insecure_local_relay && is_loopback_ip,
+                    "https" => {
+                        origin == crate::report_bug::DEFAULT_BUGS_STATUS_URL
+                            || (self.allow_insecure_local_relay && is_loopback_ip)
+                            || matches!(
+                                self.policy.evaluate_http_sign(&target_uri),
+                                PolicyDecision::Allowed
+                            )
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    let msg = if parsed.scheme() == "http" {
+                        format!(
+                            "host_not_allowed: refusing plaintext http:// status URL '{origin}' \
+                             without daemon --allow-insecure-local-relay on loopback"
+                        )
+                    } else {
+                        format!(
+                            "host_not_allowed: status host '{host}' is not '{}' and not in \
+                             policy.toml allowed_http_hosts",
+                            crate::report_bug::DEFAULT_BUGS_STATUS_URL
+                        )
+                    };
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        op_name,
+                        "denied_policy",
+                        Some(&msg),
+                    );
+                    return AgentResponse::Error {
+                        code: "host_not_allowed".to_string(),
+                        message: msg,
+                    };
+                }
+
+                let created = Utc::now().timestamp().max(0) as u64;
+                let ttl = DEFAULT_HTTP_SIG_TTL_SECS.clamp(1, HTTPSIG_MAX_REQUEST_TTL_SECS);
+                let nonce = uuid::Uuid::new_v4().to_string();
+                let id = self.identity.read().await;
+                let did = id.did().to_string();
+                match id.sign_relay_http_request("GET", &target_uri, b"", created, ttl, &nonce) {
+                    Ok(headers) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "allowed",
+                            Some(&format!("GET {target_uri}")),
+                        );
+                        AgentResponse::SignedHttpRequest {
+                            did,
+                            session_id: String::new(),
+                            content_digest: headers.content_digest,
+                            date: headers.date,
+                            signature_input: headers.signature_input,
+                            signature: headers.signature,
+                            signature_agent: None,
                         }
                     }
                     Err(e) => {
@@ -2645,9 +3153,11 @@ impl AgentDaemon {
             Ok((client, status)) => {
                 let normalized = client.base_url().to_string();
                 *self.relay_client.write() = Some(client);
+                self.relay_ws_connected.store(false, Ordering::Release);
+                self.relay_ws_gen_tx.send_modify(|g| *g = g.wrapping_add(1));
                 self.invalidate_sealed_peek();
                 self.note_relay_activity();
-                self.relay_poll_notify.notify_one();
+                self.wake_relay_poller_urgent();
                 let _ = self.audit.record(
                     creds.pid,
                     creds.uid,
@@ -3405,7 +3915,7 @@ impl AgentDaemon {
                             }
                             drop(poll_guard);
                             self.note_relay_activity();
-                            self.relay_poll_notify.notify_one();
+                            self.wake_relay_poller_urgent();
                             session_ready = self
                                 .wait_for_relay_handshake(peer_id, Duration::from_secs(3))
                                 .await;
@@ -3423,7 +3933,7 @@ impl AgentDaemon {
                         // check above. `Send` waits for that session to be confirmed.
                         Err(_) if self.session_manager.session_wire_version(peer_id).is_some() => {
                             self.note_relay_activity();
-                            self.relay_poll_notify.notify_one();
+                            self.wake_relay_poller_urgent();
                             let _ = self.persist_peers();
                         }
                         Err(e) => {
@@ -3442,7 +3952,7 @@ impl AgentDaemon {
                     }
                 } else {
                     self.note_relay_activity();
-                    self.relay_poll_notify.notify_one();
+                    self.wake_relay_poller_urgent();
                     session_ready = self.session_manager.is_session_upgraded(peer_id);
                     if session_ready {
                         if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
@@ -3487,6 +3997,13 @@ impl AgentDaemon {
     async fn wait_for_relay_handshake(&self, peer_id: PeerId, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            // Register before polling/checking so a concurrent WS-pushed `0x08` processed
+            // by the background poller cannot fire `handshake_notify` into empty air and
+            // force a spurious 150ms timeout sleep.
+            let hs_notified = self.handshake_notify.notified();
+            tokio::pin!(hs_notified);
+            hs_notified.as_mut().enable();
+
             // The packet that confirms a session we accepted is a `message` envelope.
             let awaiting = self.awaits_confirmation(peer_id);
             let _ = self.poll_relay_inbox(awaiting, None, None).await;
@@ -3505,7 +4022,7 @@ impl AgentDaemon {
                 return false;
             }
             let wait = remaining.min(Duration::from_millis(150));
-            let _ = tokio::time::timeout(wait, self.handshake_notify.notified()).await;
+            let _ = tokio::time::timeout(wait, hs_notified).await;
         }
     }
 
@@ -3779,7 +4296,7 @@ impl AgentDaemon {
                                 };
                             }
                             self.note_relay_activity();
-                            self.relay_poll_notify.notify_one();
+                            self.wake_relay_poller_urgent();
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -3885,7 +4402,7 @@ impl AgentDaemon {
         }
 
         self.note_relay_activity();
-        self.relay_poll_notify.notify_one();
+        self.wake_relay_poller_urgent();
 
         let _ = self.audit.record(
             creds.pid,
@@ -3958,7 +4475,7 @@ impl AgentDaemon {
         }
 
         self.note_relay_activity();
-        self.relay_poll_notify.notify_one();
+        self.wake_relay_poller_urgent();
 
         let _ = self.audit.record(
             creds.pid,
@@ -4019,6 +4536,7 @@ impl AgentDaemon {
         let mut rate_limited = false;
         let mut handled = 0usize;
         let mut discovered_sealed = false;
+        let mut has_more_work = false;
 
         // 1. Prune expired partial fragment entries and drain deferred ACKs within budget.
         let expired_orphans = self.pending_fragment_envelopes.lock().prune_expired();
@@ -4036,6 +4554,7 @@ impl AgentDaemon {
                 handled,
                 discovered_sealed: false,
                 rate_limited: true,
+                has_more_work: false,
             });
         }
 
@@ -4044,6 +4563,7 @@ impl AgentDaemon {
         // Handshake-only poll (`op_connect`, `op_send`, non-awaiting `wait_for_relay_handshake`)
         // or backpressured queue: query only `type=session_setup` in a single targeted pass.
         if (!process_wire_messages && sealed_recv_limit.is_none()) || !queue_has_capacity {
+            non_sealed_did_fetches.scanned_to_end = false;
             handled += self
                 .poll_relay_pages(
                     &relay,
@@ -4057,6 +4577,7 @@ impl AgentDaemon {
                     &mut rate_limited,
                 )
                 .await?;
+            has_more_work |= !queue_has_capacity || !non_sealed_did_fetches.scanned_to_end;
             if handled > 0 {
                 self.note_relay_activity();
             }
@@ -4064,6 +4585,7 @@ impl AgentDaemon {
                 handled,
                 discovered_sealed: false,
                 rate_limited,
+                has_more_work,
             });
         }
 
@@ -4083,6 +4605,7 @@ impl AgentDaemon {
             if sealed_recv_limit.is_none() {
                 self.clear_complete_combined_poll();
             }
+            non_sealed_did_fetches.scanned_to_end = false;
             handled += self
                 .poll_relay_pages(
                     &relay,
@@ -4096,11 +4619,13 @@ impl AgentDaemon {
                     &mut rate_limited,
                 )
                 .await?;
+            has_more_work |= !non_sealed_did_fetches.scanned_to_end;
             if process_wire_messages
                 && !rate_limited
                 && acks_used < MAX_ACKS_PER_POLL
                 && self.inbound_queue.lock().len() < MAX_INBOUND_QUEUE
             {
+                non_sealed_did_fetches.scanned_to_end = false;
                 handled += self
                     .poll_relay_pages(
                         &relay,
@@ -4114,6 +4639,20 @@ impl AgentDaemon {
                         &mut rate_limited,
                     )
                     .await?;
+                has_more_work |= !non_sealed_did_fetches.scanned_to_end;
+            } else if process_wire_messages && !rate_limited {
+                has_more_work = true;
+            }
+            // P1 #2: When a WS push arrived while one or more sealed/unknown envelopes are
+            // already unread and a `WaitInbox` waiter is actively listening, perform an
+            // incremental `type=sealed_pq_v1` peek from `after_id` so newly arrived sealed
+            // envelopes wake `WaitInbox` immediately without re-downloading earlier ones.
+            if sealed_recv_limit.is_none()
+                && !rate_limited
+                && self.wait_inbox_waiters.load(Ordering::Acquire) > 0
+                && self.has_unpeeked_ws_push()
+            {
+                discovered_sealed |= self.peek_sealed_inbox_locked(&relay).await;
             }
             if let Some(recv_limit) = sealed_recv_limit {
                 let (q_len, q_wanted) = {
@@ -4145,25 +4684,29 @@ impl AgentDaemon {
                     let completed_full_scan = poll_res.is_ok() && sealed_fetch_state.scanned_to_end;
                     self.finish_sealed_did_fetch_poll(&sealed_fetch_state, completed_full_scan);
                     handled += poll_res?;
+                    has_more_work |= !completed_full_scan;
                 }
             }
-            if handled > 0 {
+            if handled > 0 || discovered_sealed {
                 self.note_relay_activity();
             }
             return Ok(PollRelayOutcome {
                 handled,
-                discovered_sealed: false,
+                discovered_sealed,
                 rate_limited,
+                has_more_work,
             });
         }
 
         // Combined single-GET page 1 (omits `type=`): covers `session_setup`, `message`, and
         // `sealed_pq_v1` in 1 request for empty/light inboxes.
+        let seen_push_seq = self.ws_push_seq.load(Ordering::Acquire);
         let Some(page) = self.poll_page_with_429_retry(&relay, None, None).await? else {
             return Ok(PollRelayOutcome {
                 handled,
                 discovered_sealed: false,
                 rate_limited: true,
+                has_more_work: false,
             });
         };
 
@@ -4171,6 +4714,7 @@ impl AgentDaemon {
             if sealed_recv_limit.is_none() {
                 discovered_sealed |=
                     self.record_combined_poll_sealed(relay.base_url(), &[], true, false);
+                self.mark_ws_push_seq_peeked(seen_push_seq);
             } else {
                 self.record_untyped_unknown_observation(relay.base_url(), true, false);
             }
@@ -4178,6 +4722,7 @@ impl AgentDaemon {
                 handled,
                 discovered_sealed,
                 rate_limited: false,
+                has_more_work: false,
             });
         }
 
@@ -4239,6 +4784,7 @@ impl AgentDaemon {
                     .await;
             }
             if !rate_limited {
+                non_sealed_did_fetches.scanned_to_end = false;
                 handled += self
                     .poll_relay_pages(
                         &relay,
@@ -4252,6 +4798,7 @@ impl AgentDaemon {
                         &mut rate_limited,
                     )
                     .await?;
+                has_more_work |= !non_sealed_did_fetches.scanned_to_end;
             }
         }
 
@@ -4304,6 +4851,7 @@ impl AgentDaemon {
                     .await;
             }
             if !rate_limited && acks_used < MAX_ACKS_PER_POLL {
+                non_sealed_did_fetches.scanned_to_end = false;
                 handled += self
                     .poll_relay_pages(
                         &relay,
@@ -4317,8 +4865,10 @@ impl AgentDaemon {
                         &mut rate_limited,
                     )
                     .await?;
+                has_more_work |= !non_sealed_did_fetches.scanned_to_end;
             }
         }
+        has_more_work |= stop_wire_paging;
 
         // Phase 3: Sealed envelopes.
         // - Background polls (`sealed_recv_limit == None`): update metadata for `WaitInbox`
@@ -4333,6 +4883,9 @@ impl AgentDaemon {
                     !has_more,
                     saw_unknown_type,
                 );
+                if !has_more {
+                    self.mark_ws_push_seq_peeked(seen_push_seq);
+                }
             }
             Some(recv_limit) => {
                 self.record_untyped_unknown_observation(
@@ -4482,6 +5035,7 @@ impl AgentDaemon {
             handled,
             discovered_sealed,
             rate_limited,
+            has_more_work,
         })
     }
 
@@ -16031,5 +16585,116 @@ mod tests {
 
         assert!(Cli::try_parse_from(["layr0", "agent", "--relay-idle-poll-secs", "0"]).is_err());
         assert!(Cli::try_parse_from(["layr0", "agent", "--relay-idle-poll-secs", "301"]).is_err());
+    }
+
+    #[test]
+    fn relay_poll_backoff_ws_mode_defers_idle_polls_to_reconcile_interval() {
+        let t0 = Instant::now();
+        let mut backoff = RelayPollBackoff::new(
+            Duration::from_millis(500),
+            Duration::from_secs(DEFAULT_RELAY_IDLE_POLL_SECS),
+            Duration::from_secs(30),
+        );
+        let reconcile = Duration::from_secs(DEFAULT_RELAY_WS_RECONCILE_SECS);
+
+        // Even during the 30s active window, healthy WS backs off straight to reconcile interval.
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, false, Some(t0), true, reconcile, t0),
+            reconcile
+        );
+        // After 30s elapsed since anchor, sleeps only the remaining 90s.
+        let t30 = t0 + Duration::from_secs(30);
+        assert_eq!(
+            backoff.next_sleep_with_ws(t30, false, false, Some(t0), true, reconcile, t0),
+            Duration::from_secs(90)
+        );
+        // Deferred ACKs still retry promptly at fast_interval even while WS is connected.
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, true, None, true, reconcile, t0),
+            Duration::from_millis(500)
+        );
+        // Active in-flight handshake keeps 1s safety net while WS is connected.
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, true, false, None, true, reconcile, t0),
+            Duration::from_secs(1)
+        );
+        // HTTP drain error uses error backoff instead of waiting 120s.
+        backoff.on_poll_error(false);
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, false, None, true, reconcile, t0),
+            Duration::from_millis(500)
+        );
+        // WS push wake MUST NOT clear HTTP 429 rate-limit backoff state.
+        backoff.on_poll_error(true);
+        let rl_before = backoff.next_sleep_with_ws(t0, false, false, None, true, reconcile, t0);
+        backoff.on_ws_push_wake();
+        assert!(backoff.last_poll_rate_limited);
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, false, None, true, reconcile, t0),
+            rl_before
+        );
+        // Leftover truncated/full-queue drain work retries at fast_interval instead of 120s.
+        backoff.on_poll_success_with_more(true, false, false, true);
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, false, None, true, reconcile, t0),
+            Duration::from_millis(500)
+        );
+        // Normal drained poll returns to reconcile interval.
+        backoff.on_poll_success_with_more(true, false, false, false);
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, false, Some(t0), true, reconcile, t0),
+            reconcile
+        );
+        // When WS disconnects after an idle poll, falls back immediately to standard HTTP polling schedule.
+        backoff.on_poll_success_with_more(false, true, false, false);
+        backoff.on_woken_by_notify();
+        assert_eq!(
+            backoff.next_sleep_with_ws(t0, false, false, Some(t0), false, reconcile, t0),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn cli_parses_relay_ws_flags_and_bounds() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+
+        let default_cli = Cli::try_parse_from(["layr0", "agent"]).unwrap();
+        match default_cli.command {
+            Command::Agent {
+                relay_ws,
+                relay_ws_reconcile_secs,
+                ..
+            } => {
+                assert!(relay_ws);
+                assert_eq!(relay_ws_reconcile_secs, DEFAULT_RELAY_WS_RECONCILE_SECS);
+            }
+            other => panic!("expected Agent, got {other:?}"),
+        }
+
+        let disabled_cli = Cli::try_parse_from([
+            "layr0",
+            "agent",
+            "--relay-ws=false",
+            "--relay-ws-reconcile-secs",
+            "60",
+        ])
+        .unwrap();
+        match disabled_cli.command {
+            Command::Agent {
+                relay_ws,
+                relay_ws_reconcile_secs,
+                ..
+            } => {
+                assert!(!relay_ws);
+                assert_eq!(relay_ws_reconcile_secs, 60);
+            }
+            other => panic!("expected Agent, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["layr0", "agent", "--relay-ws-reconcile-secs", "0"]).is_err());
+        assert!(
+            Cli::try_parse_from(["layr0", "agent", "--relay-ws-reconcile-secs", "3601"]).is_err()
+        );
     }
 }

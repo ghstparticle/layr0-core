@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use layr0_sdk::WakeMode;
 
@@ -10,7 +10,8 @@ use layr0_sdk::WakeMode;
 #[command(
     name = "layr0",
     version,
-    about = "Layr0 PQC v2 single static binary: custody daemon, stdio MCP server, RFC 9421 proxy, and DID/delegation CLI"
+    about = "Layr0 PQC v2 single static binary: custody daemon, stdio MCP server, RFC 9421 proxy, and DID/delegation CLI",
+    after_help = "Bug reports (opt-in, locally scrubbed, sealed-pq-v1 encrypted): inspect with `layr0 report-bug --dry-run` or submit with `layr0 report-bug`."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -56,6 +57,23 @@ pub enum Command {
             value_parser = clap::value_parser!(u64).range(1..=crate::agent::MAX_RELAY_IDLE_POLL_SECS)
         )]
         relay_idle_poll_secs: u64,
+        /// Enable WebSocket `/v2/inbox` push notifications with automatic HTTP polling fallback (`LAYR0_RELAY_WS=0` disables WS)
+        #[arg(
+            long = "relay-ws",
+            env = "LAYR0_RELAY_WS",
+            default_value_t = true,
+            value_parser = clap::builder::BoolishValueParser::new(),
+            action = clap::ArgAction::Set
+        )]
+        relay_ws: bool,
+        /// Safety-net background HTTP reconciliation interval in seconds while relay WebSocket push is healthy (1..=3600)
+        #[arg(
+            long = "relay-ws-reconcile-secs",
+            env = "LAYR0_RELAY_WS_RECONCILE_SECS",
+            default_value_t = crate::agent::DEFAULT_RELAY_WS_RECONCILE_SECS,
+            value_parser = clap::value_parser!(u64).range(1..=crate::agent::MAX_RELAY_WS_RECONCILE_SECS)
+        )]
+        relay_ws_reconcile_secs: u64,
         /// Allow plaintext http:// relay URLs strictly on loopback (127.0.0.1 / [::1]) for local dev/tests ONLY
         #[arg(
             long,
@@ -188,6 +206,10 @@ pub enum Command {
 
     /// Check identity files, daemon, published keys, relay, directory card, and MCP binary
     Doctor(DoctorArgs),
+
+    /// File an opt-in, locally scrubbed, sealed-pq-v1 encrypted bug report or check a report's status
+    #[command(name = "report-bug")]
+    ReportBug(Box<ReportBugArgs>),
 
     /// Have the relay call a URL when a message arrives, to wake an agent that is not running
     Webhook {
@@ -402,6 +424,127 @@ pub struct DoctorArgs {
     /// Print machine-readable JSON output
     #[arg(long, default_value_t = false)]
     pub json: bool,
+}
+
+/// Public target repository enum for `layr0 report-bug`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BugReportRepo {
+    #[value(name = "layr0-core")]
+    Layr0Core,
+    #[value(name = "layr9")]
+    Layr9,
+    #[value(name = "other")]
+    Other,
+}
+
+impl BugReportRepo {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Layr0Core => "layr0-core",
+            Self::Layr9 => "layr9",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct ReportBugArgs {
+    /// Check the status of a previously submitted report by ID (RFC 9421 sig2 signed GET)
+    #[arg(
+        long,
+        value_name = "REPORT_ID",
+        conflicts_with_all = [
+            "title",
+            "summary",
+            "summary_file",
+            "repro",
+            "repro_file",
+            "diagnostics",
+            "include_doctor",
+            "dry_run",
+            "allow_redacted"
+        ]
+    )]
+    pub status: Option<String>,
+
+    /// Status pull origin URL for `--status` (default: https://bugs.ghstparticle.com)
+    #[arg(
+        long,
+        env = "LAYR0_BUGS_STATUS_URL",
+        default_value = crate::report_bug::DEFAULT_BUGS_STATUS_URL
+    )]
+    pub status_url: String,
+
+    /// Target repository for this bug report
+    #[arg(long, value_enum, default_value_t = BugReportRepo::Layr0Core)]
+    pub repo: BugReportRepo,
+
+    /// Single-line bug report title (1..=200 chars, no control characters)
+    #[arg(long)]
+    pub title: Option<String>,
+
+    /// Problem description (1..=4000 chars)
+    #[arg(long, conflicts_with = "summary_file")]
+    pub summary: Option<String>,
+
+    /// Read problem description from a UTF-8 file (1..=4000 chars)
+    #[arg(long, conflicts_with = "summary")]
+    pub summary_file: Option<PathBuf>,
+
+    /// Minimal reproduction steps (1..=8000 chars; defaults to "Not provided." if omitted)
+    #[arg(long, conflicts_with = "repro_file")]
+    pub repro: Option<String>,
+
+    /// Read minimal reproduction steps from a UTF-8 file (1..=8000 chars)
+    #[arg(long, conflicts_with = "repro")]
+    pub repro_file: Option<PathBuf>,
+
+    /// Optional JSON object of diagnostic fields (depth <= 3, <= 32 keys, <= 8 KiB)
+    #[arg(long, value_name = "JSON")]
+    pub diagnostics: Option<String>,
+
+    /// Attach a strictly sanitized `layr0 doctor` health subset (never includes paths, tokens, keys, peer DIDs, or hostnames)
+    #[arg(long, default_value_t = false)]
+    pub include_doctor: bool,
+
+    /// Recipient bug-intake DID or local alias (required when sending; configurable via LAYR0_BUGS_DID)
+    #[arg(long, env = "LAYR0_BUGS_DID")]
+    pub to: Option<String>,
+
+    /// Print the exact locally scrubbed JSON payload without sending anything or contacting the daemon
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Allow sending after high-severity secrets (keys, tokens) were redacted locally
+    #[arg(long, default_value_t = false)]
+    pub allow_redacted: bool,
+
+    /// Seconds to wait for the immediate sealed-pq-v1 receipt after sending (0 = do not wait)
+    #[arg(long, default_value_t = 15)]
+    pub receipt_timeout: u64,
+
+    /// Allow plaintext http:// --status-url strictly on loopback (127.0.0.1 / [::1]) for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_status: bool,
+
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+
+    /// Pin the recipient's base64 X25519 public key instead of taking it from its DID
+    #[arg(long)]
+    pub pin_x25519: Option<String>,
+
+    /// Pin the recipient's base64 ML-KEM-768 public key
+    #[arg(long)]
+    pub pin_mlkem768: Option<String>,
+
+    /// Pin the recipient's base64 ML-DSA-65 public key
+    #[arg(long)]
+    pub pin_mldsa65: Option<String>,
+
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
 }
 
 #[derive(Subcommand, Debug)]

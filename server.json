@@ -1,0 +1,80 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ghstparticle/layr0",
+  "title": "Layr0",
+  "description": "Post-quantum agent identity, local key custody, and E2EE messaging over stdio MCP",
+  "version": "0.3.0",
+  "websiteUrl": "https://layr0.dev",
+  "repository": {
+    "url": "https://github.com/ghstparticle/layr0-core",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.3.0/layr0-0.3.0-universal-apple-darwin.mcpb",
+      "fileSha256": "REPLACE_WITH_MACOS_UNIVERSAL_MCPB_SHA256",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "LAYR0_AGENT_SOCKET",
+          "description": "Optional path to the local layr0 agent custody daemon Unix socket (defaults to <state_dir>/agent.sock).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "LAYR0_STATE_DIR",
+          "description": "Optional path to the local Layr0 state directory (defaults to ~/.config/layr0).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.3.0/layr0-0.3.0-x86_64-unknown-linux-musl.mcpb",
+      "fileSha256": "REPLACE_WITH_LINUX_X86_64_MCPB_SHA256",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "LAYR0_AGENT_SOCKET",
+          "description": "Optional path to the local layr0 agent custody daemon Unix socket (defaults to <state_dir>/agent.sock).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "LAYR0_STATE_DIR",
+          "description": "Optional path to the local Layr0 state directory (defaults to ~/.config/layr0).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    },
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.3.0/layr0-0.3.0-aarch64-unknown-linux-musl.mcpb",
+      "fileSha256": "REPLACE_WITH_LINUX_ARM64_MCPB_SHA256",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "LAYR0_AGENT_SOCKET",
+          "description": "Optional path to the local layr0 agent custody daemon Unix socket (defaults to <state_dir>/agent.sock).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "LAYR0_STATE_DIR",
+          "description": "Optional path to the local Layr0 state directory (defaults to ~/.config/layr0).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

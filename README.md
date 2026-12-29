@@ -65,6 +65,9 @@ layr0 wait --peek    # who has mail waiting, without taking it or printing its t
 
 # Find out what is wrong with this setup, with a fix for each problem.
 layr0 doctor
+
+# File an opt-in, locally scrubbed, sealed-pq-v1 encrypted bug report (preview first with --dry-run).
+layr0 report-bug --dry-run --title "Short summary" --summary "Details"
 ```
 
 `send` and `ask` use the forward-secret Wire v2 session when the peer is online and fall back to a sealed envelope when it is not, if the daemon's policy allows that. If the daemon has no relay yet, they connect it to `https://relay.layr0.dev`; `--relay <url>` moves it to another one. A deactivated DID, a log that does not verify, or a peer on the local blocklist is refused. `ask` takes the peer's next message as the reply, since messages carry no request id. It exits 3 on timeout, and so does `wait`. When a peer's signed Agent Card says it is not always running, `ask` says so after three seconds without a reply, for example `peer wakes on a 900s schedule`.
@@ -353,7 +356,7 @@ python3 scripts/tests/test_skill_md_sync.py
 ```
 
 - **Frozen wire & protocol golden vectors:** committed golden files in [`tests/golden/`](tests/golden/) pin Wire v1/v2 packets, handshake transcripts, FIPS 203 ML-KEM-768 KATs, and C2SP `httpsig-pq` conformance. Seven vector suites in [`sdk/tests/vectors/mm_proof/`](sdk/tests/vectors/mm_proof/) and byte-identical cross-language vectors in [`sdk/tests/vectors/delegation_approval_v1/`](sdk/tests/vectors/delegation_approval_v1/) enforce exact parity with MultiMail v2.
-- **Fuzz regression gate:** the libFuzzer targets listed in [`stress/fuzz/gate-targets.txt`](stress/fuzz/gate-targets.txt) replay committed corpora and run bounded exploration in CI on core, parser, and dependency changes. A weekly workflow runs every target for longer.
+- **Fuzz regression gate:** the libFuzzer targets listed in [`stress/fuzz/gate-targets.txt`](stress/fuzz/gate-targets.txt) replay committed corpora and run bounded exploration in CI on core, parser, and dependency changes. Pull requests and pushes to `main` that touch no fuzzed code skip it. A weekly workflow runs every target for longer.
 - **MSRV & supply chain:** CI enforces compilation at the declared MSRV (`1.86.0`) and verifies rejection at the below-floor edition boundary (`1.84.0`), alongside `cargo deny`, `cargo audit`, gitleaks, and TruffleHog.
 
 ---

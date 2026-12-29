@@ -22,6 +22,7 @@ use layr0::mcp::{run_mcp, McpSubcommandArgs};
 use layr0::messaging::{run_ask, run_send, run_wait};
 use layr0::proxy::{spawn_proxy, ProxyConfig};
 use layr0::publish::{run_publish, PublishArgs};
+use layr0::report_bug::run_report_bug;
 use layr0::shutdown::ShutdownWaiter;
 use layr0::upgrade::run_upgrade;
 use layr0::verify::{
@@ -101,6 +102,8 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             allow_gid,
             relay_url,
             relay_idle_poll_secs,
+            relay_ws,
+            relay_ws_reconcile_secs,
             allow_insecure_local_relay,
             trusted_owner_roots,
             non_interactive,
@@ -129,6 +132,9 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             cfg.allowed_gids = allow_gid;
             cfg.relay_url = relay_url;
             cfg.relay_idle_poll_interval = std::time::Duration::from_secs(relay_idle_poll_secs);
+            cfg.relay_ws_enabled = relay_ws;
+            cfg.relay_ws_reconcile_interval =
+                std::time::Duration::from_secs(relay_ws_reconcile_secs);
             cfg.allow_insecure_local_relay = allow_insecure_local_relay;
             cfg.trusted_owner_roots = trusted_owner_roots
                 .into_iter()
@@ -191,6 +197,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                     pending_approvals,
                     protocol_version,
                     relay_url,
+                    relay_transport,
                     daemon_boot_id,
                     ..
                 }) = client.call(&AgentOp::Status).await
@@ -216,6 +223,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                                 "pending_approvals": pending_approvals,
                                 "protocol_version": protocol_version,
                                 "relay_url": relay_url,
+                                "relay_transport": relay_transport,
                                 "daemon_boot_id": daemon_boot_id,
                             }))?
                         );
@@ -233,6 +241,9 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                         println!("listen_addr={listen_addr}");
                         if let Some(ref url) = relay_url {
                             println!("relay_url={url}");
+                        }
+                        if let Some(ref transport) = relay_transport {
+                            println!("relay_transport={transport}");
                         }
                         println!("peers={peer_count} pinned_v2={pinned_v2_peers}");
                         if !pending_approvals.is_empty() {
@@ -518,6 +529,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         Command::Wait(args) => run_wait(args).await,
         Command::Alias { action } => run_alias(action),
         Command::Doctor(args) => run_doctor(args).await,
+        Command::ReportBug(args) => run_report_bug(*args).await,
         Command::Webhook { action } => run_webhook(action).await,
         Command::Upgrade(args) => run_upgrade(args).await,
 

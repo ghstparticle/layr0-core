@@ -333,21 +333,43 @@ impl fmt::Debug for CustodyIdentity {
 }
 
 impl CustodyIdentity {
+    /// Reject paths containing unexpanded template placeholders such as
+    /// `${user_config.state_dir}` or `${HOME}` so an unconfigured manifest/client
+    /// can never divert `layr0` away from `~/.config/layr0` and bypass fail-closed
+    /// custody checks.
+    pub fn reject_unexpanded_template_path(source: &str, path: &Path) -> Result<(), CustodyError> {
+        let rendered = path.to_string_lossy();
+        if rendered.contains("${") {
+            return Err(CustodyError::Io(format!(
+                "{source} contains an unexpanded template placeholder ({rendered}); \
+                 refusing to treat it as a literal path — unset {source} to use ~/.config/layr0 \
+                 or pass a real directory path"
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve the default state directory (`$LAYR0_STATE_DIR` > `$LAYR0_CONFIG_DIR` > `$HOME/.config/layr0`).
     pub fn default_state_dir() -> Result<PathBuf, CustodyError> {
         if let Ok(dir) = std::env::var("LAYR0_STATE_DIR") {
             if !dir.trim().is_empty() {
-                return Ok(PathBuf::from(dir));
+                let path = PathBuf::from(dir);
+                Self::reject_unexpanded_template_path("LAYR0_STATE_DIR", &path)?;
+                return Ok(path);
             }
         }
         if let Ok(dir) = std::env::var("LAYR0_CONFIG_DIR") {
             if !dir.trim().is_empty() {
-                return Ok(PathBuf::from(dir));
+                let path = PathBuf::from(dir);
+                Self::reject_unexpanded_template_path("LAYR0_CONFIG_DIR", &path)?;
+                return Ok(path);
             }
         }
         let home = std::env::var("HOME")
             .map_err(|_| CustodyError::Io("HOME environment variable not set".into()))?;
-        Ok(PathBuf::from(home).join(".config").join("layr0"))
+        let home_path = PathBuf::from(home);
+        Self::reject_unexpanded_template_path("HOME", &home_path)?;
+        Ok(home_path.join(".config").join("layr0"))
     }
 
     /// Read public identity metadata from `<state_dir>/identity.cbor` without
@@ -761,6 +783,42 @@ impl CustodyIdentity {
             &[(layr0_sdk::httpsig::HEADER_LAYR0_DID, self.did())],
         )
         .map_err(|e| CustodyError::Crypto(format!("sign_relay_http_request: {e}")))
+    }
+
+    /// Typed op: sign a relay WebSocket re-authentication challenge (`layr0-ws-reauth-v2`)
+    /// using pure FIPS 204 ML-DSA-65 (empty context).
+    ///
+    /// Strictly validates `challenge_nonce` (1..=128 visible ASCII bytes, no whitespace or
+    /// control characters) and `timestamp_ms` (1..=20 ASCII digits) so a hostile relay cannot
+    /// turn re-auth into an arbitrary signing oracle.
+    pub fn sign_relay_ws_reauth(
+        &self,
+        challenge_nonce: &str,
+        timestamp_ms: &str,
+    ) -> Result<String, CustodyError> {
+        if challenge_nonce.is_empty()
+            || challenge_nonce.len() > 128
+            || !challenge_nonce.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(CustodyError::Crypto(
+                "invalid relay WS reauth challenge nonce".into(),
+            ));
+        }
+        if timestamp_ms.is_empty()
+            || timestamp_ms.len() > 20
+            || !timestamp_ms.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(CustodyError::Crypto(
+                "invalid relay WS reauth timestamp".into(),
+            ));
+        }
+        let message = format!(
+            "layr0-ws-reauth-v2\ndid={}\nnonce={challenge_nonce}\ntimestamp={timestamp_ms}",
+            self.did()
+        );
+        let sig = MlDsa65Signer::sign(&self.mldsa65, message.as_bytes())
+            .map_err(|e| CustodyError::Crypto(format!("sign_relay_ws_reauth: {e}")))?;
+        Ok(BASE64_STANDARD.encode(sig.as_bytes()))
     }
 
     /// Typed op: issue a COSE delegation (`COSE_Sign1` or overlap dual `COSE_Sign`).
@@ -1736,5 +1794,60 @@ mod tests {
             store.get(base_acct).unwrap().is_none(),
             "superseded account should be deleted only AFTER disk commit succeeds"
         );
+    }
+
+    #[test]
+    fn sign_relay_ws_reauth_verifies_under_mldsa65_and_rejects_malformed_inputs() {
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        let lock = StateDirLock::acquire(dir.path()).unwrap();
+        let id = CustodyIdentity::create_and_persist(
+            &lock,
+            &InitIdentityOptions {
+                host: "example.test".to_string(),
+                path_segments: vec!["agents".to_string(), "ws-reauth".to_string()],
+                with_legacy_ed25519: true,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let nonce = "AbCdEf0123456789+/==";
+        let ts_ms = "1767000000123";
+        let sig_b64 = id.sign_relay_ws_reauth(nonce, ts_ms).unwrap();
+        let sig_bytes = BASE64_STANDARD.decode(&sig_b64).unwrap();
+        let sig = MlDsa65Signature::from_bytes(&sig_bytes).unwrap();
+        let expected_msg = format!(
+            "layr0-ws-reauth-v2\ndid={}\nnonce={nonce}\ntimestamp={ts_ms}",
+            id.did()
+        );
+        assert!(
+            id.mldsa65_public_key()
+                .verify(expected_msg.as_bytes(), &sig),
+            "ML-DSA-65 signature over layr0-ws-reauth-v2 must verify"
+        );
+
+        // Must NOT verify under legacy v1 label.
+        let wrong_label = format!(
+            "layr0-ws-reauth-v1\ndid={}\nnonce={nonce}\ntimestamp={ts_ms}",
+            id.did()
+        );
+        assert!(!id.mldsa65_public_key().verify(wrong_label.as_bytes(), &sig));
+
+        // Reject hostile / malformed nonces and timestamps (anti-signing-oracle guard).
+        for bad_nonce in ["", "has space", "line1\nline2", "cr\r", &"a".repeat(129)] {
+            assert!(
+                id.sign_relay_ws_reauth(bad_nonce, ts_ms).is_err(),
+                "expected rejection for nonce {bad_nonce:?}"
+            );
+        }
+        for bad_ts in ["", "123abc", "123\n456", &"9".repeat(21)] {
+            assert!(
+                id.sign_relay_ws_reauth(nonce, bad_ts).is_err(),
+                "expected rejection for timestamp {bad_ts:?}"
+            );
+        }
     }
 }
