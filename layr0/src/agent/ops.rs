@@ -201,7 +201,7 @@ pub enum AgentOp {
     /// Have the connected relay call `url` whenever a message for this agent arrives, signed with
     /// HMAC-SHA256 under `secret`. Replaces an earlier registration. Requires `operator.sock`:
     /// the relay tells that URL who writes to this agent and when.
-    SetWebhook { url: String, secret: WebhookSecret },
+    SetWebhook { url: String, secret: SecretString },
 
     /// Remove this agent's webhook from the connected relay. Requires `operator.sock`.
     ClearWebhook,
@@ -246,6 +246,15 @@ pub enum AgentOp {
 
     /// Cancel an open invite. Requires `operator.sock`.
     RevokeInvite { id: String },
+
+    /// Answer the invite of `peer_did`: resolve its keys, and send it the token in a sealed
+    /// message. Requires `operator.sock`, so an operator who may not use `agent.sock` can pair.
+    AnswerInvite {
+        peer_did: String,
+        /// Without a token, only check that the invite could be answered, and send nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<SecretString>,
+    },
 
     /// Perform a pre-rotated `did:webvh` log update (key rotation or legacy alias bind).
     /// Requires `operator.sock` + either isolated operator UID or out-of-band `operator_secret`.
@@ -386,6 +395,7 @@ impl AgentOp {
                 | Self::CreateInvite { .. }
                 | Self::ListInvites
                 | Self::RevokeInvite { .. }
+                | Self::AnswerInvite { .. }
         )
     }
 
@@ -415,6 +425,7 @@ impl AgentOp {
             Self::CreateInvite { .. } => "create_invite",
             Self::ListInvites => "list_invites",
             Self::RevokeInvite { .. } => "revoke_invite",
+            Self::AnswerInvite { .. } => "answer_invite",
             Self::WebvhUpdate { .. } => "webvh_update",
             Self::Approve { .. } => "approve",
             Self::SendAuthorized { .. } => "send_authorized",
@@ -425,12 +436,13 @@ impl AgentOp {
     }
 }
 
-/// Secret shared with the relay for signing webhooks. Zeroized on drop and never printed.
+/// A secret in a request, such as a webhook key or an invite token. Zeroized on drop and never
+/// printed.
 #[derive(Clone, Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 #[serde(transparent)]
-pub struct WebhookSecret(String);
+pub struct SecretString(String);
 
-impl WebhookSecret {
+impl SecretString {
     pub fn new(secret: String) -> Self {
         Self(secret)
     }
@@ -440,9 +452,9 @@ impl WebhookSecret {
     }
 }
 
-impl std::fmt::Debug for WebhookSecret {
+impl std::fmt::Debug for SecretString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WebhookSecret(..)")
+        f.write_str("SecretString(..)")
     }
 }
 
@@ -578,7 +590,14 @@ pub enum AgentResponse {
         owner_notices: Vec<String>,
     },
 
-    /// Answer to the invite operations: the invites that were created, listed, or revoked.
+    /// Answer to [`AgentOp::AnswerInvite`].
+    InviteAnswer {
+        peer_did: String,
+        /// `false` if this was only a check.
+        sent: bool,
+    },
+
+    /// Answer to the other invite operations: the invites that were created, listed, or revoked.
     Invites {
         invites: Vec<InviteInfo>,
     },

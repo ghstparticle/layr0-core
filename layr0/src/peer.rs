@@ -21,18 +21,18 @@ use layr0_mcp::tools::{forget_trust_in, stored_trust_level_in};
 use layr0_sdk::peer_did::ValidatedPeerDid;
 use layr0_sdk::webvh::fetch_verified_did_log;
 
-use crate::agent::invites::{did_host, token_hash, PAIR_ACCEPT_TYPE};
-use crate::agent::ops::{AgentOp, AgentResponse, InviteInfo, LivePeer};
+use crate::agent::invites::{did_host, token_hash};
+use crate::agent::ops::{AgentOp, AgentResponse, InviteInfo, LivePeer, SecretString};
 use crate::agent::policy::{PeerMode, PolicyConfig, PolicyDecision};
 use crate::agent::policy_edit::{PeerEdit, PolicyFile};
 use crate::agent::relay_http::DEFAULT_MANAGED_RELAY_URL;
 use crate::agent::socket::{AgentCallError, AgentClient};
 use crate::cli::{
-    DaemonArgs, LeaseArgs, PeerAddArgs, PeerCommonArgs, PeerInviteArgs, PeerSubcommand, SendArgs,
+    DaemonArgs, LeaseArgs, PeerAddArgs, PeerCommonArgs, PeerInviteArgs, PeerSubcommand,
 };
 use crate::custody::CustodyIdentity;
 use crate::init::DEFAULT_DIRECTORY_HOST;
-use crate::messaging::{deliver, open_peer, print_line, unexpected, Daemon};
+use crate::messaging::{print_line, unexpected, Daemon};
 use crate::verify::sanitize_terminal_str;
 
 type CliResult<T> = Result<T, Box<dyn Error>>;
@@ -333,13 +333,13 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
         }
         .into());
     }
-    let daemon = Daemon::new(&DaemonArgs {
-        relay: args.relay.clone(),
-        socket: args.socket.clone(),
+    Daemon::new(&DaemonArgs {
+        relay: None,
+        socket: None,
         state_dir: Some(target.state_dir.clone()),
         json: args.common.json,
-    })?;
-    daemon.refuse_blocked(&did)?;
+    })?
+    .refuse_blocked(&did)?;
     let aliases = PeerAliases::load(&target.state_dir)?;
     if let Some(alias) = &args.alias {
         layr0_mcp::aliases::validate_alias_name(alias)?;
@@ -385,6 +385,21 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
         return Ok(1);
     }
 
+    // Find out that the agent cannot answer before the peer is admitted, not after.
+    let operator = Daemon::operator(target.client.socket_path().to_path_buf());
+    if link.is_some() {
+        if operator
+            .select_relay(args.relay.as_deref())
+            .await?
+            .is_none()
+        {
+            operator.connect_relay(DEFAULT_MANAGED_RELAY_URL).await?;
+        }
+        answer_invite(&operator, &did, None)
+            .await
+            .map_err(|e| format!("the invite cannot be answered: {e}. The peer was not added"))?;
+    }
+
     let mut changed = policy.apply(&PeerEdit::Add {
         did: &did,
         pin: args.pin,
@@ -404,7 +419,14 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
     let live = target.reload(None).await?;
 
     if let Some(link) = &link {
-        answer_invite(&daemon, &did, link, &args).await?;
+        answer_invite(&operator, &did, Some(link))
+            .await
+            .map_err(|e| {
+                format!(
+                    "the peer is admitted here, but the invite could not be answered: {e}. The \
+                     link still works; run the same command again"
+                )
+            })?;
     }
     let status = match (&link, changed) {
         (Some(_), _) => "answered",
@@ -816,39 +838,17 @@ fn expand_reference(reference: &str) -> Option<String> {
     })
 }
 
-/// Send the token back to the inviter in an ordinary sealed message.
-async fn answer_invite(
-    daemon: &Daemon,
-    did: &str,
-    link: &InviteLink,
-    args: &PeerAddArgs,
-) -> CliResult<()> {
-    let send = SendArgs {
+/// Have the daemon answer the invite, or with `link: None` only check that it can.
+///
+/// The daemon resolves the keys and sends, because an operator may not be allowed on `agent.sock`.
+async fn answer_invite(daemon: &Daemon, did: &str, link: Option<&InviteLink>) -> CliResult<()> {
+    let op = AgentOp::AnswerInvite {
         peer_did: did.to_string(),
-        message: json!({ "type": PAIR_ACCEPT_TYPE, "token": link.token.as_str() }).to_string(),
-        sealed: true,
-        pin_x25519: None,
-        pin_mlkem768: None,
-        pin_mldsa65: None,
-        allow_insecure_local_did: args.allow_insecure_local_did,
-        daemon: DaemonArgs {
-            relay: args.relay.clone(),
-            socket: args.socket.clone(),
-            state_dir: None,
-            json: args.common.json,
-        },
+        token: link.map(|link| SecretString::new(link.token.to_string())),
     };
-    let sent = async {
-        let peer = open_peer(daemon, &send).await?;
-        deliver(daemon, &peer, &send).await
-    };
-    match sent.await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!(
-            "the peer is admitted here, but the invite could not be answered: {e}. The link still \
-             works; run the same command again"
-        )
-        .into()),
+    match daemon.call(&op).await? {
+        AgentResponse::InviteAnswer { sent, .. } if sent == link.is_some() => Ok(()),
+        other => Err(unexpected(&other)),
     }
 }
 

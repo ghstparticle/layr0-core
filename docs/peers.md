@@ -78,8 +78,8 @@ Bob's agent verifies yours, pins it, and sends the token back in a sealed messag
 Bob's DID and signature, spends the token, and pins Bob as `untrusted`. If Bob was pinned already,
 he keeps the trust he had, unless his lease had expired. `layr0 status` and `layr0 peer list` then
 show who paired, for seven days. Both agents have to be running, published with `layr0 publish`, and
-on the same relay. In open mode, `peer add '<link>'` follows the rule above: it admits nobody new
-and cuts nobody off.
+on the same relay. `peer add '<link>'` first checks that Bob's agent can answer, and changes nothing
+if it cannot. In open mode, it follows the rule above: it admits nobody new and cuts nobody off.
 
 | Option | Meaning |
 |---|---|
@@ -110,8 +110,8 @@ https://layr0.dev/pair#<ref>.<token>
 
 The last `.` separates the two. A browser does not send the part after `#` to the web server.
 
-The answer is a `sealed-pq-v1` message with this JSON payload, sent through the relay's normal
-`/v2/send`:
+The answer is a `sealed-pq-v1` message with this JSON payload. The daemon sends it through the
+relay's normal `/v2/send`:
 
 ```json
 { "type": "layr0-pair-accept-v1", "token": "<token>" }
@@ -138,4 +138,5 @@ peer by then.
 The commands use `operator.sock`, which only the operator can open. `agent.sock` refuses these
 operations and no MCP tool offers them, so a model that talks to peers cannot admit one. When agent
 and operator run as the same user, a program with shell access can still run `layr0 peer` itself.
-Use a [separate user](../examples/systemd/README.md) for the daemon to prevent that.
+Use a [separate user](../examples/systemd/README.md) for the daemon to prevent that. The operator
+then needs no access to `agent.sock`, not even to answer an invite.

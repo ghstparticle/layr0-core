@@ -61,6 +61,7 @@ use layr0_core::crypto::session::SessionAction;
 use layr0_core::error::ProofNetError;
 use layr0_core::identity::fingerprint::Fingerprint;
 use layr0_core::identity::MlDsa65PublicKey;
+use layr0_core::message::fragment::{FRAGMENT_IDLE_TIMEOUT, MAX_ASSEMBLY_LIFETIME};
 use layr0_core::protocol::wire::{
     CookieChallengePacket, HandshakeInitPQ, TypeSixHeader, WireDecode, WireEncode,
     WIRE_VERSIONS_V1_V2, WIRE_VERSION_2,
@@ -158,8 +159,6 @@ const MAX_DEFERRED_ACKS: usize = 2048;
 const MAX_PENDING_FRAGMENT_ASSEMBLIES: usize = 256;
 /// Maximum constituent fragment envelope IDs tracked for a single fragmented message.
 const MAX_FRAGMENT_IDS_PER_MSG: usize = 1024;
-/// Retention TTL for uncompleted fragment envelope tracking (safely > 5s FragmentAssembler timeout).
-const PENDING_FRAGMENT_TTL: Duration = Duration::from_secs(30);
 /// Short backoff before a single retry on HTTP 429 Too Many Requests.
 const RATE_LIMIT_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Maximum cached resolved sender `did:webvh` ML-DSA-65 public keys in daemon RAM.
@@ -960,7 +959,10 @@ impl PollDidFetchState {
 
 struct PendingFragmentEntry {
     envelope_ids: Vec<String>,
+    /// Indices of the fragments received. A duplicate does not make the assembler wait longer.
+    fragments: HashSet<u16>,
     first_seen: Instant,
+    last_seen: Instant,
 }
 
 #[derive(Default)]
@@ -976,11 +978,18 @@ impl PendingFragmentTracker {
 
     /// Record a buffered fragment envelope ID for `(peer_did, msg_id)` without ACKing it yet.
     /// Returns any evicted orphan envelope IDs if the bounded map was at capacity.
-    fn record(&mut self, peer_did: String, msg_id: u64, env_id: String) -> Vec<String> {
+    fn record(
+        &mut self,
+        peer_did: String,
+        msg_id: u64,
+        fragment: u16,
+        env_id: String,
+    ) -> Vec<String> {
         if self.tracked_ids.contains(&env_id) {
             return Vec::new();
         }
         let mut evicted = Vec::new();
+        let now = Instant::now();
         let key = (peer_did, msg_id);
         if !self.by_msg.contains_key(&key) && self.by_msg.len() >= MAX_PENDING_FRAGMENT_ASSEMBLIES {
             if let Some(oldest_key) = self
@@ -1002,8 +1011,13 @@ impl PendingFragmentTracker {
             .entry(key)
             .or_insert_with(|| PendingFragmentEntry {
                 envelope_ids: Vec::new(),
-                first_seen: Instant::now(),
+                fragments: HashSet::new(),
+                first_seen: now,
+                last_seen: now,
             });
+        if entry.fragments.insert(fragment) {
+            entry.last_seen = now;
+        }
         if entry.envelope_ids.len() < MAX_FRAGMENT_IDS_PER_MSG {
             self.tracked_ids.insert(env_id.clone());
             entry.envelope_ids.push(env_id);
@@ -1023,14 +1037,17 @@ impl PendingFragmentTracker {
         removed.envelope_ids
     }
 
-    /// Expire uncompleted fragment entries older than [`PENDING_FRAGMENT_TTL`], returning
-    /// their orphan envelope IDs so they can be ACKed and cleared from the relay.
-    fn prune_expired(&mut self) -> Vec<String> {
-        let now = Instant::now();
+    /// Expire messages the `FragmentAssembler` has given up on, returning their orphan envelope
+    /// IDs so they can be ACKed and cleared from the relay. It uses the assembler's own limits. A
+    /// fragment is recorded here only after the assembler has it, so this never expires first.
+    fn prune_expired(&mut self, now: Instant) -> Vec<String> {
         let expired_keys: Vec<(String, u64)> = self
             .by_msg
             .iter()
-            .filter(|(_, v)| now.saturating_duration_since(v.first_seen) >= PENDING_FRAGMENT_TTL)
+            .filter(|(_, v)| {
+                now.saturating_duration_since(v.last_seen) >= FRAGMENT_IDLE_TIMEOUT
+                    || now.saturating_duration_since(v.first_seen) >= MAX_ASSEMBLY_LIFETIME
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let mut orphan_ids = Vec::new();
@@ -2665,7 +2682,7 @@ impl AgentDaemon {
                 peer_did,
                 payload,
                 sealed,
-            } => self.op_send(creds, peer_did, payload, sealed).await,
+            } => self.op_send(creds, peer_did, &payload, sealed).await,
 
             AgentOp::Recv { max_messages } => self.op_recv(creds, None, max_messages).await,
 
@@ -3158,6 +3175,9 @@ impl AgentDaemon {
             }
             AgentOp::ListInvites => self.op_list_invites(creds),
             AgentOp::RevokeInvite { id } => self.op_revoke_invite(creds, &id),
+            AgentOp::AnswerInvite { peer_did, token } => {
+                self.op_answer_invite(creds, peer_did, token).await
+            }
 
             AgentOp::WebvhUpdate {
                 action,
@@ -4268,7 +4288,7 @@ impl AgentDaemon {
         &self,
         creds: PeerCredentials,
         peer_did: String,
-        payload: Vec<u8>,
+        payload: &[u8],
         sealed: Option<bool>,
     ) -> AgentResponse {
         match self.evaluate_peer(&peer_did) {
@@ -4332,7 +4352,7 @@ impl AgentDaemon {
                     peer_did,
                     peer_pub.to_bytes(),
                     mlkem768_pk,
-                    &payload,
+                    payload,
                     wire_version,
                 )
                 .await;
@@ -4341,7 +4361,7 @@ impl AgentDaemon {
         if let Some(addr) = addr {
             let packets = match self.session_manager.prepare_outbound_fragmented(
                 peer_id,
-                &payload,
+                payload,
                 UDP_FRAGMENT_BUDGET,
             ) {
                 Ok(pkts) => pkts,
@@ -4571,7 +4591,7 @@ impl AgentDaemon {
                             peer_did,
                             peer_pub.to_bytes(),
                             mlkem768_pk,
-                            &payload,
+                            payload,
                             wire_version,
                         )
                         .await;
@@ -4596,36 +4616,56 @@ impl AgentDaemon {
             }
         }
 
-        let packets = match self.session_manager.prepare_outbound_fragmented(
-            peer_id,
-            &payload,
-            relay.fragment_budget(),
-        ) {
-            Ok(pkts) => pkts,
-            Err(e) => {
-                let _ =
-                    self.audit
-                        .record(creds.pid, creds.uid, "send", "error", Some(&e.to_string()));
-                return AgentResponse::Error {
-                    code: "encrypt_failed".to_string(),
-                    message: format!("session not ready or encryption failed: {e}"),
-                };
+        let send_error = |code: &str, message: String| {
+            let _ = self
+                .audit
+                .record(creds.pid, creds.uid, "send", "error", Some(&message));
+            AgentResponse::Error {
+                code: code.to_string(),
+                message,
             }
         };
-
-        for pkt in &packets {
+        let encrypt_error = |e| {
+            send_error(
+                "encrypt_failed",
+                format!("session not ready or encryption failed: {e}"),
+            )
+        };
+        // Each packet is encrypted just before it is sent. A large message can take longer than
+        // the receiver keeps the old keys after a rekey.
+        let packets =
+            match self
+                .session_manager
+                .outbound_fragments(peer_id, payload, relay.fragment_budget())
+            {
+                Ok(packets) => packets,
+                Err(e) => return encrypt_error(e),
+            };
+        let started = Instant::now();
+        let mut packets_sent = 0;
+        for packet in packets {
+            if packets_sent > 0 && started.elapsed() >= MAX_ASSEMBLY_LIFETIME {
+                return send_error(
+                    "relay_send_failed",
+                    format!(
+                        "relay is too slow for a message of {} bytes: it was not sent within {} seconds, \
+                         the longest a receiver holds an unfinished message",
+                        payload.len(),
+                        MAX_ASSEMBLY_LIFETIME.as_secs()
+                    ),
+                );
+            }
+            let packet = match packet {
+                Ok(packet) => packet,
+                Err(e) => return encrypt_error(e),
+            };
             if let Err(e) = relay
-                .send_encrypted_message(&self.identity, &peer_did, pkt)
+                .send_encrypted_message(&self.identity, &peer_did, &packet)
                 .await
             {
-                let _ =
-                    self.audit
-                        .record(creds.pid, creds.uid, "send", "error", Some(&e.to_string()));
-                return AgentResponse::Error {
-                    code: "relay_send_failed".to_string(),
-                    message: format!("relay send failed: {e}"),
-                };
+                return send_error("relay_send_failed", format!("relay send failed: {e}"));
             }
+            packets_sent += 1;
         }
 
         self.note_relay_activity();
@@ -4639,13 +4679,13 @@ impl AgentDaemon {
             Some(&format!(
                 "peer={peer_did} transport=relay bytes={} pkts={}",
                 payload.len(),
-                packets.len()
+                packets_sent
             )),
         );
         AgentResponse::Sent {
             peer_did,
             bytes_sent: payload.len(),
-            packets_sent: packets.len(),
+            packets_sent,
             wire_version,
             sealed: false,
         }
@@ -4770,7 +4810,10 @@ impl AgentDaemon {
         let mut has_more_work = false;
 
         // 1. Prune expired partial fragment entries and drain deferred ACKs within budget.
-        let expired_orphans = self.pending_fragment_envelopes.lock().prune_expired();
+        let expired_orphans = self
+            .pending_fragment_envelopes
+            .lock()
+            .prune_expired(Instant::now());
         if !expired_orphans.is_empty() {
             let mut deferred = self.deferred_acks.lock();
             for id in expired_orphans {
@@ -6186,8 +6229,8 @@ impl AgentDaemon {
             }
         };
 
-        let type6_msg_id = if ptype == PacketType::ApplicationMessage {
-            TypeSixHeader::decode_from(&raw).ok().map(|h| h.msg_id)
+        let type6_header = if ptype == PacketType::ApplicationMessage {
+            TypeSixHeader::decode_from(&raw).ok()
         } else {
             None
         };
@@ -6221,10 +6264,10 @@ impl AgentDaemon {
 
                 // P2-2: ACK all deferred fragment envelopes for this message AND this final
                 // envelope ONLY AFTER the complete reassembled message is enqueued!
-                let mut ids_to_ack = if let Some(msg_id) = type6_msg_id {
+                let mut ids_to_ack = if let Some(header) = &type6_header {
                     self.pending_fragment_envelopes
                         .lock()
-                        .take_completed(&env.from, msg_id)
+                        .take_completed(&env.from, header.msg_id)
                 } else {
                     Vec::new()
                 };
@@ -6254,10 +6297,11 @@ impl AgentDaemon {
                 // enqueued in `inbound_queue` so transient poll errors or incomplete reassembly
                 // do not discard in-flight fragments prematurely (Wire v2 sessions themselves
                 // remain ephemeral in-memory).
-                if let Some(msg_id) = type6_msg_id {
+                if let Some(header) = &type6_header {
                     let evicted = self.pending_fragment_envelopes.lock().record(
                         env.from.clone(),
-                        msg_id,
+                        header.msg_id,
+                        header.fragment,
                         env.id.clone(),
                     );
                     for orphan_id in evicted {
@@ -6485,15 +6529,21 @@ impl AgentDaemon {
                         }
                         return SealedOutcome::Deferred;
                     }
+                    // Nothing was asked of the host this time, so it is no evidence that the host
+                    // is still down. Recording it would let one sender's queue fill the strike
+                    // table, and then a first failure drops other senders' mail.
+                    SenderKeyResolution::TransientCached => return SealedOutcome::Deferred,
                     SenderKeyResolution::TransientUnavailable
-                    | SenderKeyResolution::TransientCached
                     | SenderKeyResolution::TransientWitnessUnavailable => {
+                        // The sweep only looks for answers to invites. It must not use up the
+                        // tries of mail that a receive has yet to ask for.
+                        if admitted && purpose == SealedPurpose::InviteSweep {
+                            return SealedOutcome::Deferred;
+                        }
                         let is_witness = matches!(
                             resolution_kind,
                             SenderKeyResolution::TransientWitnessUnavailable
                         );
-                        let is_cached =
-                            matches!(resolution_kind, SenderKeyResolution::TransientCached);
                         let should_drop = {
                             let mut strikes = self.sealed_transient_strikes.lock();
                             let now = Instant::now();
@@ -6513,19 +6563,13 @@ impl AgentDaemon {
                                 if is_witness {
                                     entry.witness_cooldown = true;
                                 }
-                                if entry.witness_cooldown {
-                                    // P2 #3 & P2 #6: Once this envelope hits a required-witness
-                                    // outage, keep the time-based cooldown across ALL error classes
-                                    // (e.g. witness 500 -> log 503 -> cached hit) and NEVER count
-                                    // negative-cache hits as fresh strikes!
-                                    if !is_cached
-                                        && entry.last_strike_at.elapsed()
-                                            >= SEALED_WITNESS_STRIKE_COOLDOWN
-                                    {
-                                        entry.strikes = entry.strikes.saturating_add(1);
-                                        entry.last_strike_at = now;
-                                    }
-                                } else {
+                                // P2 #3 & P2 #6: Once this envelope hits a required-witness
+                                // outage, keep the time-based cooldown across ALL error classes
+                                // (e.g. witness 500 -> log 503).
+                                let cooling_down = entry.witness_cooldown
+                                    && entry.last_strike_at.elapsed()
+                                        < SEALED_WITNESS_STRIKE_COOLDOWN;
+                                if !cooling_down {
                                     entry.strikes = entry.strikes.saturating_add(1);
                                     entry.last_strike_at = now;
                                 }
@@ -7947,7 +7991,7 @@ impl AgentDaemon {
             }
         };
 
-        self.op_send(creds, peer_did, wrapped, sealed).await
+        self.op_send(creds, peer_did, &wrapped, sealed).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9927,6 +9971,154 @@ mod tests {
             setup_mac: None,
             created_at: None,
         }
+    }
+
+    /// The tracker ACKs what it expires, so it must not give up on a message that the assembler
+    /// can still complete.
+    #[test]
+    fn fragment_envelopes_expire_with_the_assembly() {
+        let mut tracker = PendingFragmentTracker::default();
+        for i in 0..2 {
+            let evicted = tracker.record(BOB.to_string(), 7, i, format!("env-{i}"));
+            assert!(evicted.is_empty());
+        }
+        let key = (BOB.to_string(), 7);
+        let start = tracker.by_msg[&key].first_seen;
+        let last = start + MAX_ASSEMBLY_LIFETIME - FRAGMENT_IDLE_TIMEOUT / 2;
+        tracker.by_msg.get_mut(&key).unwrap().last_seen = last;
+        let just_before = start + MAX_ASSEMBLY_LIFETIME - Duration::from_millis(1);
+        assert!(tracker.prune_expired(just_before).is_empty());
+        assert_eq!(
+            tracker.prune_expired(start + MAX_ASSEMBLY_LIFETIME),
+            ["env-0", "env-1"]
+        );
+
+        // The assembler does not wait longer for a duplicate, so neither does the tracker.
+        tracker.record(BOB.to_string(), 8, 0, "env-2".to_string());
+        let last = tracker.by_msg[&(BOB.to_string(), 8)].last_seen;
+        std::thread::sleep(Duration::from_millis(5));
+        tracker.record(BOB.to_string(), 8, 0, "env-3".to_string());
+        let just_before = last + FRAGMENT_IDLE_TIMEOUT - Duration::from_millis(1);
+        assert!(tracker.prune_expired(just_before).is_empty());
+        assert_eq!(
+            tracker.prune_expired(last + FRAGMENT_IDLE_TIMEOUT),
+            ["env-2", "env-3"]
+        );
+
+        tracker.record(BOB.to_string(), 9, 0, "env-4".to_string());
+        let key = (BOB.to_string(), 9);
+        let first = tracker.by_msg[&key].last_seen;
+        std::thread::sleep(Duration::from_millis(5));
+        tracker.record(BOB.to_string(), 9, 1, "env-5".to_string());
+        assert!(tracker.by_msg[&key].last_seen > first);
+    }
+
+    /// Only a receive that asked the sender's DID host and got no answer counts towards dropping
+    /// an envelope.
+    #[tokio::test]
+    async fn cached_failures_and_invite_sweeps_never_drop_an_envelope() {
+        const SCID: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+        let (_dir, mut daemon) = test_daemon().await;
+        Arc::get_mut(&mut daemon)
+            .expect("nothing else holds the daemon")
+            .allow_insecure_local_relay = true;
+        // Nothing listens on this port.
+        let sender = format!("did:webvh:{SCID}:127.0.0.1%3A9:agents:s");
+        daemon.peer_policy.write().allowed_peers = vec![sender.clone()];
+        let env = unsigned_sealed_envelope(&daemon, &sender, 1).await;
+
+        let mut dropped = Vec::new();
+        for (purpose, ask_host) in [
+            (SealedPurpose::InviteSweep, true),
+            (SealedPurpose::InviteSweep, true),
+            (SealedPurpose::InviteSweep, true),
+            (SealedPurpose::InviteSweep, false),
+            (SealedPurpose::Deliver, false),
+            (SealedPurpose::Deliver, false),
+            (SealedPurpose::Deliver, false),
+            (SealedPurpose::Deliver, false),
+            (SealedPurpose::Deliver, true),
+            (SealedPurpose::Deliver, false),
+            (SealedPurpose::Deliver, true),
+            (SealedPurpose::InviteSweep, true),
+            (SealedPurpose::Deliver, true),
+        ] {
+            if ask_host {
+                daemon.sender_key_cache.lock().clear();
+            }
+            assert!(dropped.is_empty(), "dropped before {purpose:?} {ask_host}");
+            let outcome = daemon
+                .process_relay_sealed_envelope(
+                    &env,
+                    &mut dropped,
+                    &mut Vec::new(),
+                    &mut PollDidFetchState::default(),
+                    purpose,
+                )
+                .await;
+            assert_eq!(outcome, SealedOutcome::Deferred);
+        }
+        // The third receive that asked in vain gives up.
+        assert_eq!(dropped, [env.id]);
+    }
+
+    /// One sender with a long queue and a host that is down must not use up the strike table. With
+    /// a full table the first failure of any other sender drops its mail.
+    #[tokio::test]
+    async fn a_senders_queue_behind_a_cached_failure_takes_no_room_in_the_strike_table() {
+        const SCID: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+        let (_dir, mut daemon) = test_daemon().await;
+        Arc::get_mut(&mut daemon)
+            .expect("nothing else holds the daemon")
+            .allow_insecure_local_relay = true;
+        // Nothing listens on this port.
+        let did = |name| format!("did:webvh:{SCID}:127.0.0.1%3A9:agents:{name}");
+        let (flooder, peer) = (did("flooder"), did("peer"));
+        daemon.peer_policy.write().allowed_peers = vec![flooder.clone(), peer.clone()];
+        let mut env = unsigned_sealed_envelope(&daemon, &flooder, 1).await;
+        let peer_env = unsigned_sealed_envelope(&daemon, &peer, 2).await;
+
+        let mut dropped = Vec::new();
+        for i in 0..=MAX_SEALED_TRANSIENT_STRIKES {
+            env.id = format!("flood-{i}");
+            let outcome = daemon
+                .process_relay_sealed_envelope(
+                    &env,
+                    &mut dropped,
+                    &mut Vec::new(),
+                    &mut PollDidFetchState::default(),
+                    SealedPurpose::Deliver,
+                )
+                .await;
+            assert_eq!(outcome, SealedOutcome::Deferred);
+        }
+        let tracked = |daemon: &AgentDaemon| {
+            let strikes = daemon.sealed_transient_strikes.lock();
+            let mut tracked: Vec<_> = strikes
+                .iter()
+                .map(|(k, v)| (k.clone(), v.strikes))
+                .collect();
+            tracked.sort();
+            tracked
+        };
+        // Only the envelope for which the host was asked.
+        let first = ("flood-0".to_string(), 1);
+        assert_eq!(tracked(&daemon), std::slice::from_ref(&first));
+
+        let outcome = daemon
+            .process_relay_sealed_envelope(
+                &peer_env,
+                &mut dropped,
+                &mut Vec::new(),
+                &mut PollDidFetchState::default(),
+                SealedPurpose::Deliver,
+            )
+            .await;
+        assert_eq!(outcome, SealedOutcome::Deferred);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let mut expected = [first, (peer_env.id, 1)];
+        expected.sort();
+        assert_eq!(tracked(&daemon), expected);
     }
 
     #[tokio::test]

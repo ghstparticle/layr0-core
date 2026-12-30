@@ -9,16 +9,20 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use base64::prelude::*;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use layr0_mcp::aliases::{validate_alias_name, PeerAliases};
 use layr0_mcp::leases::{OnExpiry, PeerLease, Timestamp, MAX_LEASE_SECS};
-use layr0_mcp::tools::{forget_trust_in, load_blocklist_at, stored_trust_level_in};
+use layr0_mcp::tools::{
+    forget_trust_in, load_blocklist_at, resolve_peer_keys_with_evidence, stored_trust_level_in,
+};
 
-use super::ops::{AgentResponse, InviteInfo};
+use super::ops::{AgentResponse, InviteInfo, SecretString, WebvhLogBundle};
 use super::policy_edit::{PeerEdit, PolicyEditError};
 use super::relay_http::RelayClientError;
 use super::socket::PeerCredentials;
@@ -252,6 +256,25 @@ pub(super) enum Claim {
     SenderExhausted,
 }
 
+/// The message that answers an invite. It holds the token, so it is wiped after use.
+fn pair_accept_payload(token: &SecretString) -> Zeroizing<Vec<u8>> {
+    #[derive(Serialize)]
+    struct PairAccept<'a> {
+        r#type: &'a str,
+        token: &'a str,
+    }
+    let token = token.expose();
+    // Large enough that the buffer never moves and leaves a copy behind: an escaped byte takes
+    // up to 6.
+    let mut payload = Zeroizing::new(Vec::with_capacity(64 + 6 * token.len()));
+    let answer = PairAccept {
+        r#type: PAIR_ACCEPT_TYPE,
+        token,
+    };
+    serde_json::to_writer(&mut *payload, &answer).expect("two strings always serialize");
+    payload
+}
+
 pub(super) enum Redemption {
     Paired,
     Rejected,
@@ -297,6 +320,111 @@ impl AgentDaemon {
                 .ok_or_else(|| "there is no open invite with that id".to_string())
         });
         self.invite_response(creds, "revoke_invite", result)
+    }
+
+    /// Answer somebody else's invite. Without a token, only check that an answer could be sent.
+    pub(super) async fn op_answer_invite(
+        &self,
+        creds: PeerCredentials,
+        peer_did: String,
+        token: Option<SecretString>,
+    ) -> AgentResponse {
+        let audit = |decision: &str, detail: &str| {
+            let peer = sanitize_audit_token(&peer_did, 160);
+            let detail = format!("peer={peer} {}", sanitize_audit_token(detail, 200));
+            let _ = self.audit.record(
+                creds.pid,
+                creds.uid,
+                "answer_invite",
+                decision,
+                Some(&detail),
+            );
+        };
+        let refuse = |code: &str, message: String| {
+            audit("error", &message);
+            AgentResponse::Error {
+                code: code.to_string(),
+                message,
+            }
+        };
+        let peer = match ValidatedPeerDid::parse(&peer_did) {
+            Ok(peer) => peer,
+            Err(e) => return refuse("invalid_peer_did", e.to_string()),
+        };
+        if self.is_blocklisted(&peer_did) {
+            return refuse(
+                "peer_blocked",
+                format!("{peer_did} is on the local blocklist"),
+            );
+        }
+        if self.current_relay_client().is_none() {
+            return refuse(
+                "no_endpoint",
+                "answering an invite needs a connected relay".into(),
+            );
+        }
+        let no_pins = serde_json::json!({});
+        let insecure = self.allow_insecure_local_relay;
+        let keys = match resolve_peer_keys_with_evidence(&peer, &no_pins, insecure).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                // The DID was deactivated or has no keys left. A peer that is still registered
+                // under its old keys is retired, as when `layr0 send` finds this out.
+                if let Some(log) = e.disabling_webvh_log {
+                    let log = WebvhLogBundle {
+                        did_jsonl: log.did_jsonl,
+                        witness_json: log.witness_json,
+                    };
+                    self.op_observe_webvh_log(creds, peer_did.clone(), log)
+                        .await;
+                }
+                return refuse("peer_keys_unavailable", e.message);
+            }
+        };
+        if keys.mlkem768_b64.is_none() {
+            return refuse(
+                "missing_peer_mlkem768_key",
+                format!("{peer_did} publishes no ML-KEM-768 key, so it cannot read an answer"),
+            );
+        }
+        let Some(token) = token else {
+            audit("allowed", "check only");
+            return AgentResponse::InviteAnswer {
+                peer_did,
+                sent: false,
+            };
+        };
+
+        let registered = self
+            .op_ensure_peer(
+                creds,
+                peer_did.clone(),
+                BASE64_STANDARD.encode(keys.x25519),
+                keys.mlkem768_b64,
+                keys.mldsa65_b64,
+                keys.webvh_log.map(|log| WebvhLogBundle {
+                    did_jsonl: log.did_jsonl,
+                    witness_json: log.witness_json,
+                }),
+            )
+            .await;
+        if matches!(registered, AgentResponse::Error { .. }) {
+            return registered;
+        }
+        let payload = pair_accept_payload(&token);
+        match self
+            .op_send(creds, peer_did.clone(), &payload, Some(true))
+            .await
+        {
+            AgentResponse::Sent { .. } => {
+                audit("allowed", "sent");
+                AgentResponse::InviteAnswer {
+                    peer_did,
+                    sent: true,
+                }
+            }
+            other => other,
+        }
     }
 
     fn invite_response(
@@ -761,5 +889,18 @@ mod tests {
         let mut broken = InviteStore::load(dir.path());
         assert!(broken.open(0).next().is_none());
         assert!(broken.update(|_| ()).is_err());
+    }
+
+    #[test]
+    fn the_answer_is_json_and_fits_its_first_buffer() {
+        for token in ["abc", &"\u{1}".repeat(100)] {
+            let payload = pair_accept_payload(&SecretString::new(token.to_string()));
+            let answer: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(
+                answer,
+                serde_json::json!({ "type": PAIR_ACCEPT_TYPE, "token": token })
+            );
+            assert!(payload.len() <= 64 + 6 * token.len());
+        }
     }
 }

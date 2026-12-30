@@ -101,7 +101,18 @@ class ScopeTests(unittest.TestCase):
             (["sdk/src/ws_relay.rs"], (True, False, True, False, False, False, False)),
             (["layr0/src/cli.rs", "layr0/tests/report_bug_cli.rs"], (True, False, False, False, False, False, False)),
             (["mcp/src/tools.rs", "mcp/README.md"], (True, False, False, False, False, False, False)),
-            (["packaging/homebrew/layr0.rb"], (False, False, False, False, False, False, False)),
+            (["server.json"], (True, False, False, False, False, False, True)),
+            (["mcp_config.json"], (True, False, False, False, False, False, True)),
+            (["orca-plugin.json"], (True, False, False, False, False, False, True)),
+            ([".claude-plugin/plugin.json"], (True, False, False, False, False, False, True)),
+            ([".claude-plugin/marketplace.json"], (True, False, False, False, False, False, True)),
+            ([".antigravity-plugin/plugin.json"], (True, False, False, False, False, False, True)),
+            (["packaging/homebrew/layr0.rb"], (True, False, False, False, False, False, True)),
+            (["packaging/mcpb/manifest.json"], (True, False, False, False, False, False, True)),
+            (["skills/layr0/SKILL.md"], (True, False, False, False, False, False, True)),
+            (["scripts/build-mcpb.sh"], (True, False, False, False, False, False, True)),
+            (["docs/packaging/layr0.rb"], (False, False, False, False, False, False, True)),
+            (["docs/INSTALL_STORES.md"], (False, False, False, False, False, False, True)),
             # One fuzzed file is enough, whatever else the PR touches.
             (["layr0/src/cli.rs", "src/crypto/aead.rs"], (True, False, True, True, False, False, False)),
             (["layr0/build.rs"], (True, False, True, False, False, False, False)),
@@ -127,6 +138,18 @@ class ScopeTests(unittest.TestCase):
                     flags,
                     dict(zip(FLAG_NAMES, [str(value).lower() for value in values])),
                 )
+
+    def test_every_packaging_file_runs_the_packaging_tests(self):
+        source = (REPO / "scripts/tests/test_packaging_manifests.py").read_text()
+        # `REPO_ROOT / "a" / "b"`. Any Cargo.toml has its own cases above.
+        parts = re.findall(r'REPO_ROOT((?: / "[^"]+")+)', source)
+        paths = {"/".join(re.findall(r'"([^"]+)"', part)) for part in parts} - {"layr0/Cargo.toml"}
+        self.assertIn("packaging/mcpb/manifest.json", paths)
+        for path in sorted(paths):
+            with self.subTest(path=path):
+                code, flags = self.classify([path])
+                self.assertEqual(code, 0)
+                self.assertEqual(flags["policy_changed"], "true")
 
     def fuzzed_files(self):
         """Every file of a workspace crate that a fuzz target can reach."""

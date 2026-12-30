@@ -10,7 +10,7 @@ use std::io::{IsTerminal, Read};
 
 use serde_json::json;
 
-use crate::agent::ops::{AgentOp, AgentResponse, WebhookSecret};
+use crate::agent::ops::{AgentOp, AgentResponse, SecretString};
 use crate::agent::relay_http::DEFAULT_MANAGED_RELAY_URL;
 use crate::agent::socket::AgentClient;
 use crate::cli::{OperatorArgs, WebhookSecretArgs, WebhookSubcommand};
@@ -84,10 +84,10 @@ async fn call(op: &AgentOp, args: &OperatorArgs) -> Result<AgentResponse, Box<dy
 }
 
 /// Error messages never repeat the argument: it may be the secret, passed by mistake.
-fn read_secret(source: &WebhookSecretArgs) -> Result<WebhookSecret, Box<dyn Error>> {
+fn read_secret(source: &WebhookSecretArgs) -> Result<SecretString, Box<dyn Error>> {
     if let Some(name) = &source.secret_env {
         return match std::env::var(name) {
-            Ok(secret) => Ok(WebhookSecret::new(secret)),
+            Ok(secret) => Ok(SecretString::new(secret)),
             Err(_) => Err(
                 "--secret-env takes the name of an environment variable that is set \
                            and holds text, not the secret itself"
@@ -111,5 +111,5 @@ fn read_secret(source: &WebhookSecretArgs) -> Result<WebhookSecret, Box<dyn Erro
     // `echo` and most secret managers end the line.
     let end = secret.trim_end_matches(['\r', '\n']).len();
     secret.truncate(end);
-    Ok(WebhookSecret::new(secret))
+    Ok(SecretString::new(secret))
 }

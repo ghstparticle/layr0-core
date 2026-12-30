@@ -1,5 +1,5 @@
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -218,9 +218,9 @@ impl Default for SessionConfig {
     }
 }
 
-/// Keys + epoch + the send counter that belongs to them.
+/// Keys + epoch + the send counter and the peer's receiver index that belong to them.
 ///
-/// Counter allocation and key read must draw from the SAME instance so a
+/// Counter allocation, key read and index read must draw from the SAME instance so a
 /// rekey swap cannot straddle them. The three-separate-reads recipe
 /// (read epoch, alloc counter, read keys) is forbidden.
 pub struct EpochState {
@@ -228,16 +228,23 @@ pub struct EpochState {
     phase: KeyPhase,
     counter: AtomicU64,
     replay: Mutex<ReplayWindow>,
+    /// Where the peer looks up these keys, or `NONE` until it is learned.
+    their_receiver_index: AtomicU32,
 }
 
 impl EpochState {
-    fn new(keys: KeyPair, phase: KeyPhase) -> Arc<Self> {
+    fn new(keys: KeyPair, phase: KeyPhase, their_receiver_index: ReceiverIndex) -> Arc<Self> {
         Arc::new(Self {
             keys,
             phase,
             counter: AtomicU64::new(0),
             replay: Mutex::new(ReplayWindow::new(phase)),
+            their_receiver_index: AtomicU32::new(their_receiver_index.0),
         })
+    }
+
+    fn their_receiver_index(&self) -> ReceiverIndex {
+        ReceiverIndex(self.their_receiver_index.load(Ordering::Acquire))
     }
 
     fn next_counter(&self) -> Option<Counter> {
@@ -264,6 +271,8 @@ pub struct SendToken {
     pub keys: KeyPair,
     pub phase: KeyPhase,
     pub counter: Counter,
+    /// The peer's receiver index for `keys`, or [`ReceiverIndex::NONE`] until it is learned.
+    pub their_receiver_index: ReceiverIndex,
 }
 
 /// Guard that derefs to the current epoch's `KeyPair`.
@@ -313,7 +322,6 @@ struct PendingV2Handshake {
 struct PendingResponderEpoch {
     epoch: Arc<EpochState>,
     our_receiver_index: ReceiverIndex,
-    their_receiver_index: ReceiverIndex,
     their_ephemeral: PublicKey,
     created_at: Instant,
     warned_stale: bool,
@@ -388,7 +396,6 @@ pub struct Session {
     // Mutable state behind RwLock
     state: RwLock<SessionState>,
     our_receiver_index: RwLock<ReceiverIndex>,
-    their_receiver_index: RwLock<Option<ReceiverIndex>>,
 
     // Current key material: keys + phase + counter travel together
     current: RwLock<Arc<EpochState>>,
@@ -496,8 +503,11 @@ impl Session {
 
             state: RwLock::new(SessionState::Initial),
             our_receiver_index: RwLock::new(our_receiver_index),
-            their_receiver_index: RwLock::new(None),
-            current: RwLock::new(EpochState::new(initial_keys, KeyPhase(0))),
+            current: RwLock::new(EpochState::new(
+                initial_keys,
+                KeyPhase(0),
+                ReceiverIndex::NONE,
+            )),
             current_epoch_confirmed_by_peer: AtomicBool::new(true),
             our_ephemeral_secret: RwLock::new(Some(eph_secret)),
             our_ephemeral_public: RwLock::new(Some(eph_public)),
@@ -521,6 +531,15 @@ impl Session {
         })
     }
 
+    /// Install the next wire v1 epoch and return the previous one. The peer keeps its receiver
+    /// index, which [`Self::set_their_receiver_index`] may be setting at the same time.
+    fn replace_v1_epoch(&self, keys: KeyPair) -> Arc<EpochState> {
+        let mut current = self.current.write();
+        let phase = KeyPhase(current.phase.0 + 1);
+        let next = EpochState::new(keys, phase, current.their_receiver_index());
+        std::mem::replace(&mut *current, next)
+    }
+
     /// Transition Initial -> Upgraded after ephemeral key exchange completes.
     ///
     /// Installs upgraded keys derived from all four DH shared secrets,
@@ -534,8 +553,7 @@ impl Session {
             });
         }
 
-        let new_phase = KeyPhase(self.current.read().phase.0 + 1);
-        *self.current.write() = EpochState::new(upgraded_keys, new_phase);
+        self.replace_v1_epoch(upgraded_keys);
         *state = SessionState::Upgraded;
         *self.upgrade_deadline.write() = None;
 
@@ -591,12 +609,7 @@ impl Session {
 
         // Swap a new EpochState in as one object. The old Arc stays alive
         // for in-flight allocate_send tokens and for the 5-second overlap.
-        let old_epoch = {
-            let mut current = self.current.write();
-            let old_phase = current.phase;
-            let new_phase = KeyPhase(old_phase.0 + 1);
-            std::mem::replace(&mut *current, EpochState::new(new_keys, new_phase))
-        };
+        let old_epoch = self.replace_v1_epoch(new_keys);
         *self.old.write() = Some((old_epoch, now));
         *self.old_receiver_index.write() = Some(*self.our_receiver_index.read());
         *self.our_receiver_index.write() = new_receiver_index;
@@ -727,9 +740,9 @@ impl Session {
         ) {
             return None;
         }
-        // Snapshot the EpochState first. Counter allocation and key material
-        // then come from that same Arc — a concurrent rekey cannot change
-        // which keys this counter belongs to.
+        // Snapshot the EpochState first. Counter allocation, key material and
+        // the peer's receiver index then come from that same Arc — a concurrent
+        // rekey cannot change which keys this counter belongs to.
         let epoch = self.current.read().clone();
         let counter = epoch.next_counter()?;
         if let Some(hook) = self.alloc_yield.lock().take() {
@@ -739,6 +752,7 @@ impl Session {
             keys: epoch.keys.clone(),
             phase: epoch.phase,
             counter,
+            their_receiver_index: epoch.their_receiver_index(),
         })
     }
 
@@ -818,7 +832,10 @@ impl Session {
 
     /// Set the peer's receiver index (learned from their first packet).
     pub fn set_their_receiver_index(&self, index: ReceiverIndex) {
-        *self.their_receiver_index.write() = Some(index);
+        self.current
+            .read()
+            .their_receiver_index
+            .store(index.0, Ordering::Release);
     }
 
     /// Set the peer's ephemeral public key (received in a DataWithEphemeral packet).
@@ -966,8 +983,7 @@ impl Session {
         es.zeroize();
 
         // Install upgraded keys as one EpochState (keys+phase+counter).
-        let new_phase = KeyPhase(self.current.read().phase.0 + 1);
-        *self.current.write() = EpochState::new(upgraded_keys, new_phase);
+        self.replace_v1_epoch(upgraded_keys);
         *state = SessionState::Upgraded;
         *self.upgrade_deadline.write() = None;
         *self.their_ephemeral_public.write() = Some(their_eph);
@@ -1206,8 +1222,11 @@ impl Session {
 
             state: RwLock::new(SessionState::AwaitingConfirm),
             our_receiver_index: RwLock::new(our_receiver_index),
-            their_receiver_index: RwLock::new(None),
-            current: RwLock::new(EpochState::new(placeholder_keys, KeyPhase(0))),
+            current: RwLock::new(EpochState::new(
+                placeholder_keys,
+                KeyPhase(0),
+                ReceiverIndex::NONE,
+            )),
             current_epoch_confirmed_by_peer: AtomicBool::new(true),
             our_ephemeral_secret: RwLock::new(None),
             our_ephemeral_public: RwLock::new(Some(eph_public)),
@@ -1384,8 +1403,7 @@ impl Session {
 
             state: RwLock::new(SessionState::ResponderUnconfirmed),
             our_receiver_index: RwLock::new(our_receiver_index),
-            their_receiver_index: RwLock::new(Some(init.sender_index)),
-            current: RwLock::new(EpochState::new(session_keys, phase)),
+            current: RwLock::new(EpochState::new(session_keys, phase, init.sender_index)),
             current_epoch_confirmed_by_peer: AtomicBool::new(true),
             our_ephemeral_secret: RwLock::new(None),
             our_ephemeral_public: RwLock::new(Some(our_eph_pk)),
@@ -1560,7 +1578,10 @@ impl Session {
                 kdf::derive_v2_rekey(&secrets, &transcript_hash, true, current_phase);
             let old_epoch = {
                 let mut current = self.current.write();
-                std::mem::replace(&mut *current, EpochState::new(new_keys, new_phase))
+                std::mem::replace(
+                    &mut *current,
+                    EpochState::new(new_keys, new_phase, resp.sender_index),
+                )
             };
             // Retain `old` until peer sends traffic on the new `current` epoch
             // (P2-A) and return any overwritten old index so `index_table` never
@@ -1580,7 +1601,7 @@ impl Session {
             displaced
         } else {
             let (session_keys, phase) = kdf::derive_v2_handshake(&secrets, &transcript_hash, true);
-            *self.current.write() = EpochState::new(session_keys, phase);
+            *self.current.write() = EpochState::new(session_keys, phase, resp.sender_index);
             self.current_epoch_confirmed_by_peer
                 .store(true, Ordering::Release);
             *self.upgrade_deadline.write() = None;
@@ -1590,7 +1611,6 @@ impl Session {
 
         // Drop pending handshake (zeroizes ephemeral X25519 + frees ML-KEM dk).
         *self.pending_v2.write() = None;
-        *self.their_receiver_index.write() = Some(resp.sender_index);
         *self.last_received.write() = now;
         *state = SessionState::Upgraded;
         *self.rekey_at.write() = Some(now + self.config.rekey_interval);
@@ -1993,9 +2013,8 @@ impl Session {
             .next_unconfirmed
             .write()
             .replace(PendingResponderEpoch {
-                epoch: EpochState::new(new_keys, new_phase),
+                epoch: EpochState::new(new_keys, new_phase, init.sender_index),
                 our_receiver_index: new_our_receiver_index,
-                their_receiver_index: init.sender_index,
                 their_ephemeral: their_eph,
                 created_at: now,
                 warned_stale: false,
@@ -2083,6 +2102,7 @@ impl Session {
         now: Instant,
     ) -> Option<PromoteNextUnconfirmedResult> {
         let pending = self.next_unconfirmed.write().take()?;
+        let their_receiver_index = pending.epoch.their_receiver_index();
         let old_epoch = {
             let mut current = self.current.write();
             std::mem::replace(&mut *current, pending.epoch)
@@ -2093,7 +2113,6 @@ impl Session {
         self.current_epoch_confirmed_by_peer
             .store(true, Ordering::Release);
         *self.our_receiver_index.write() = pending.our_receiver_index;
-        *self.their_receiver_index.write() = Some(pending.their_receiver_index);
         if let Some(prev_eph) = self
             .their_ephemeral_public
             .write()
@@ -2109,7 +2128,7 @@ impl Session {
         *state = SessionState::Upgraded;
         *self.rekey_at.write() = Some(now + self.config.rekey_interval);
         Some(PromoteNextUnconfirmedResult {
-            their_receiver_index: pending.their_receiver_index,
+            their_receiver_index,
             displaced_old_index,
             aborted_pending_index,
         })
@@ -2185,8 +2204,10 @@ impl Session {
         *self.our_receiver_index.read()
     }
 
+    /// The peer's receiver index for the current epoch, if learned.
     pub fn their_receiver_index(&self) -> Option<ReceiverIndex> {
-        *self.their_receiver_index.read()
+        let index = self.current.read().their_receiver_index();
+        (index != ReceiverIndex::NONE).then_some(index)
     }
 
     pub fn peer_static_public(&self) -> &PublicKey {
@@ -3484,5 +3505,92 @@ mod tests {
         let promoted = resp_sess.promote_next_unconfirmed().unwrap();
         assert_eq!(promoted.aborted_pending_index, Some(ReceiverIndex(402)));
         assert_eq!(promoted.their_receiver_index, ReceiverIndex(301));
+    }
+
+    /// A send that a rekey overtakes keeps the receiver index of its own keys, on both sides, and
+    /// the next send has the new one.
+    #[test]
+    fn send_token_carries_the_receiver_index_of_its_epoch() {
+        use crate::protocol::wire::WIRE_VERSIONS_V1_V2;
+        let (a_sk, a_pk) = alice();
+        let (b_sk, b_pk) = bob();
+        let cfg = SessionConfig::default();
+        let (a, init) = Session::new_v2_initiator(
+            &a_sk,
+            a_pk,
+            b_pk,
+            ReceiverIndex(300),
+            WIRE_VERSIONS_V1_V2,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        let (b, resp) =
+            Session::new_v2_responder(&b_sk, b_pk, a_pk, ReceiverIndex(400), &init, &cfg).unwrap();
+        a.complete_v2_initiator(&resp).unwrap();
+        assert!(b.confirm_responder_from_initiator());
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        let rekey = |ours, theirs, new_theirs| {
+            let init = a
+                .initiate_v2_rekey(
+                    ReceiverIndex(ours),
+                    ReceiverIndex(theirs),
+                    WIRE_VERSIONS_V1_V2,
+                    None,
+                )
+                .unwrap();
+            b.respond_v2_rekey(&init, ReceiverIndex(new_theirs))
+                .unwrap()
+        };
+        let sent = |session: &Session| {
+            let token = session.allocate_send().unwrap();
+            (token.phase.0, token.counter.0, token.their_receiver_index.0)
+        };
+
+        let resp = rekey(301, 400, 401).resp;
+        let session = Arc::clone(&a);
+        a.set_alloc_yield(move || {
+            session.complete_v2_initiator(&resp).unwrap();
+        });
+        let phase = a.key_phase().0;
+        assert_eq!(sent(&a), (phase, 0, 400));
+        assert_eq!(sent(&a), (phase + 1, 0, 401));
+
+        let session = Arc::clone(&b);
+        b.set_alloc_yield(move || {
+            session.promote_next_unconfirmed().unwrap();
+        });
+        assert_eq!(sent(&b), (phase, 0, 300));
+        assert_eq!(sent(&b), (phase + 1, 0, 301));
+
+        // The next two rekeys come without a message between them, so the second one also
+        // promotes the first.
+        let resp = rekey(302, 401, 402).resp;
+        a.complete_v2_initiator(&resp).unwrap();
+        assert_eq!(sent(&b), (phase + 1, 1, 301));
+        rekey(303, 402, 403);
+        assert_eq!(sent(&b), (phase + 2, 0, 302));
+    }
+
+    /// Wire v1 learns the index apart from the keys, and keeps it across a rekey.
+    #[test]
+    fn v1_epochs_keep_the_receiver_index() {
+        let session = make_initial_session();
+        session.set_their_receiver_index(ReceiverIndex(7));
+        session.upgrade(make_upgraded_keys()).unwrap();
+        assert_eq!(
+            session.allocate_send().unwrap().their_receiver_index,
+            ReceiverIndex(7)
+        );
+        session.set_their_receiver_index(ReceiverIndex(8));
+        let (eph_sk, eph_pk) = test_keypair(52);
+        session.start_rekey(eph_sk, eph_pk).unwrap();
+        session
+            .complete_rekey(make_rekey_keys(), ReceiverIndex(99))
+            .unwrap();
+        assert_eq!(
+            session.allocate_send().unwrap().their_receiver_index,
+            ReceiverIndex(8)
+        );
     }
 }

@@ -124,10 +124,9 @@ impl SessionEntry {
     }
 }
 
-/// Maps PeerId -> session + receiver index for outbound lookups.
+/// Maps PeerId -> session for outbound lookups.
 struct PeerSession {
     session: Arc<Session>,
-    their_receiver_index: ReceiverIndex,
     /// Wire `msg_id` allocator for multi-fragment outbound messages. u64 and
     /// monotonically increasing per session — wrap is practically impossible,
     /// so a fresh message can never collide with a stale partial assembly
@@ -506,6 +505,60 @@ pub fn select_wire_version(peer_wire_versions: &[u16], require_pq: bool) -> Resu
     Ok(WIRE_VERSION_1)
 }
 
+/// Packets of one message, each encrypted when the iterator reaches it.
+/// See [`SessionManager::outbound_fragments`].
+pub struct OutboundFragments<'a> {
+    manager: &'a SessionManager,
+    peer_id: PeerId,
+    session: Arc<Session>,
+    payload: &'a [u8],
+    chunk_size: usize,
+    msg_id: u64,
+    next: u16,
+    total: u16,
+}
+
+impl OutboundFragments<'_> {
+    fn encrypt_next(&self) -> Result<EncryptedPayload> {
+        let peer = self
+            .manager
+            .peers
+            .get(&self.peer_id.0)
+            .ok_or(ProofNetError::PeerNotFound(self.peer_id.0))?;
+        if !Arc::ptr_eq(&peer.session, &self.session) {
+            return Err(ProofNetError::SessionNotEstablished(self.peer_id.0));
+        }
+        let start = usize::from(self.next) * self.chunk_size;
+        let end = (start + self.chunk_size).min(self.payload.len());
+        SessionManager::encrypt_type_six(
+            &peer.session,
+            self.peer_id,
+            self.msg_id,
+            self.next,
+            self.total,
+            &self.payload[start..end],
+        )
+    }
+}
+
+impl Iterator for OutboundFragments<'_> {
+    type Item = Result<EncryptedPayload>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next == self.total {
+            return None;
+        }
+        let packet = self.encrypt_next();
+        // A message missing one packet is useless, so an error is the last item.
+        self.next = if packet.is_ok() {
+            self.next + 1
+        } else {
+            self.total
+        };
+        Some(packet)
+    }
+}
+
 impl SessionManager {
     /// Create a new session manager with the given X25519 identity.
     pub fn new(identity: IdentityKeypair) -> Self {
@@ -880,7 +933,6 @@ impl SessionManager {
             peer_id.0,
             PeerSession {
                 session,
-                their_receiver_index: ReceiverIndex::NONE,
                 next_msg_id: AtomicU64::new(0),
             },
         );
@@ -1015,11 +1067,11 @@ impl SessionManager {
         if their_recv_idx == ReceiverIndex::NONE {
             return Err(ProofNetError::InvalidReceiverIndex(their_recv_idx.0));
         }
-        let mut entry = self
+        let entry = self
             .peers
-            .get_mut(&peer_id.0)
+            .get(&peer_id.0)
             .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        entry.their_receiver_index = their_recv_idx;
+        entry.session.set_their_receiver_index(their_recv_idx);
         Ok(())
     }
 
@@ -1037,9 +1089,12 @@ impl SessionManager {
     /// Distinct from [`Self::receiver_index_for_peer`], which returns the
     /// locally allocated index set unconditionally at `add_peer`.
     pub fn their_receiver_index_for_peer(&self, peer_id: PeerId) -> Option<ReceiverIndex> {
-        self.peers
-            .get(&peer_id.0)
-            .map(|entry| entry.their_receiver_index)
+        self.peers.get(&peer_id.0).map(|entry| {
+            entry
+                .session
+                .their_receiver_index()
+                .unwrap_or(ReceiverIndex::NONE)
+        })
     }
 
     /// Return the current active receiver index allocated for a given peer.
@@ -1322,12 +1377,10 @@ impl SessionManager {
             .peers
             .get(&peer_id.0)
             .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        let their_recv_idx = peer_session.their_receiver_index;
-        if their_recv_idx == ReceiverIndex::NONE {
+        if peer_session.session.their_receiver_index().is_none()
+            || !session_carries_traffic(&peer_session.session)
+        {
             return Err(ProofNetError::SessionNotEstablished(peer_id.0));
-        }
-        if !session_carries_traffic(&peer_session.session) {
-            return Err(ProofNetError::SessionNotEstablished(their_recv_idx.0));
         }
         let token = peer_session
             .session
@@ -1337,7 +1390,7 @@ impl SessionManager {
         let header = TypeTwoHeader {
             signal: SignalByte::default(),
             reserved: 0,
-            receiver_index: their_recv_idx,
+            receiver_index: token.their_receiver_index,
             counter: token.counter,
         };
 
@@ -1374,14 +1427,13 @@ impl SessionManager {
             .peers
             .get(&peer_id.0)
             .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        let their_recv_idx = peer_session.their_receiver_index;
-        if their_recv_idx == ReceiverIndex::NONE {
+        if peer_session.session.their_receiver_index().is_none() {
             if !session_carries_traffic(&peer_session.session) {
                 return Err(ProofNetError::SessionNotEstablished(peer_id.0));
             }
             return Err(ProofNetError::PeerNotFound(peer_id.0));
         }
-        Self::encrypt_type_six(&peer_session.session, their_recv_idx, 0, 0, 1, payload)
+        Self::encrypt_type_six(&peer_session.session, peer_id, 0, 0, 1, payload)
     }
 
     /// Encrypt an outbound payload as one or more Type 0x06 packets, each at
@@ -1406,12 +1458,32 @@ impl SessionManager {
     /// enforces a 64 MiB *global* retained-bytes budget across all in-flight
     /// assemblies, so more than four concurrent max-size (16 MiB) assemblies
     /// can still be rejected under memory pressure.
+    ///
+    /// All packets are encrypted now, under the current keys. When sending them can outlast a
+    /// rekey, use [`Self::outbound_fragments`].
     pub fn prepare_outbound_fragmented(
         &self,
         peer_id: PeerId,
         payload: &[u8],
         max_packet_bytes: usize,
     ) -> Result<Vec<EncryptedPayload>> {
+        self.outbound_fragments(peer_id, payload, max_packet_bytes)?
+            .collect()
+    }
+
+    /// [`Self::prepare_outbound_fragmented`], but each packet is encrypted when the iterator
+    /// reaches it.
+    ///
+    /// A receiver keeps the previous keys only briefly after a rekey, so packets encrypted long
+    /// before they are sent can become unreadable. Here each packet uses the keys current at that
+    /// moment. The iterator ends with an error if the session is replaced or removed, because the
+    /// receiver discards the fragments it already has. It holds no lock between packets.
+    pub fn outbound_fragments<'a>(
+        &'a self,
+        peer_id: PeerId,
+        payload: &'a [u8],
+        max_packet_bytes: usize,
+    ) -> Result<OutboundFragments<'a>> {
         // Symmetric per-message cap (GHST-1166 B3): reject before fragmenting
         // so an over-cap payload never reports send success it can't deliver.
         self.check_message_cap(payload.len())?;
@@ -1435,8 +1507,7 @@ impl SessionManager {
             .peers
             .get(&peer_id.0)
             .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-        let their_recv_idx = peer_session.their_receiver_index;
-        if their_recv_idx == ReceiverIndex::NONE {
+        if peer_session.session.their_receiver_index().is_none() {
             if !session_carries_traffic(&peer_session.session) {
                 return Err(ProofNetError::SessionNotEstablished(peer_id.0));
             }
@@ -1452,33 +1523,24 @@ impl SessionManager {
             0
         };
 
-        let mut packets = Vec::with_capacity(total);
-        for i in 0..total {
-            let start = i * chunk_size;
-            let end = (start + chunk_size).min(payload.len());
-            let chunk = if start < payload.len() {
-                &payload[start..end]
-            } else {
-                &[]
-            };
-            packets.push(Self::encrypt_type_six(
-                &peer_session.session,
-                their_recv_idx,
-                msg_id,
-                i as u16,
-                total as u16,
-                chunk,
-            )?);
-        }
-        Ok(packets)
+        Ok(OutboundFragments {
+            manager: self,
+            peer_id,
+            session: Arc::clone(&peer_session.session),
+            payload,
+            chunk_size,
+            msg_id,
+            next: 0,
+            total: total as u16,
+        })
     }
 
     /// Build and AEAD-encrypt one Type 0x06 packet: header (as AAD) + payload
-    /// ciphertext + tag. Counter and keys come from the same `EpochState`
-    /// instance via `allocate_send`.
+    /// ciphertext + tag. Counter, keys and receiver index come from the same
+    /// `EpochState` instance via `allocate_send`.
     fn encrypt_type_six(
         session: &Session,
-        their_recv_idx: ReceiverIndex,
+        peer_id: PeerId,
         msg_id: u64,
         fragment: u16,
         total: u16,
@@ -1487,7 +1549,7 @@ impl SessionManager {
         // No application data under static-only keys (GHST-1393). Checked
         // before allocating a counter so a refused send consumes nothing.
         if !session_carries_traffic(session) {
-            return Err(ProofNetError::SessionNotEstablished(their_recv_idx.0));
+            return Err(ProofNetError::SessionNotEstablished(peer_id.0));
         }
         let token = session
             .allocate_send()
@@ -1495,7 +1557,7 @@ impl SessionManager {
 
         let header = TypeSixHeader {
             signal: SignalByte::default(),
-            receiver_index: their_recv_idx,
+            receiver_index: token.their_receiver_index,
             counter: token.counter,
             msg_id,
             fragment,
@@ -1636,9 +1698,6 @@ impl SessionManager {
                         "aborted pending_receiver_index {aborted_pending:?} must not remain routed"
                     );
                 }
-                if let Some(mut peer) = self.peers.get_mut(&entry.peer_id.0) {
-                    peer.their_receiver_index = promoted.their_receiver_index;
-                }
             }
         }
         if confirm_responder && !entry.superseded.load(Ordering::Acquire) {
@@ -1666,10 +1725,6 @@ impl SessionManager {
             entry.peer_id.0,
             PeerSession {
                 session: Arc::clone(&entry.session),
-                their_receiver_index: entry
-                    .session
-                    .their_receiver_index()
-                    .unwrap_or(ReceiverIndex::NONE),
                 next_msg_id: AtomicU64::new(0),
             },
         );
@@ -2358,10 +2413,6 @@ impl SessionManager {
                 peer_id.0,
                 PeerSession {
                     session: Arc::clone(&candidate.session),
-                    their_receiver_index: candidate
-                        .session
-                        .their_receiver_index()
-                        .unwrap_or(ReceiverIndex::NONE),
                     next_msg_id: AtomicU64::new(0),
                 },
             );
@@ -2420,7 +2471,6 @@ impl SessionManager {
             peer_id.0,
             PeerSession {
                 session,
-                their_receiver_index: ReceiverIndex::NONE,
                 next_msg_id: AtomicU64::new(0),
             },
         );
@@ -2487,8 +2537,7 @@ impl SessionManager {
             // outgoing rekey index, or displaced old_receiver_index (when
             // Probe E1 promoted an unconfirmed rekey-1 epoch before rekey 2),
             // and register the new receive-only rekey slot.
-            // Only advance `their_receiver_index` to a promoted epoch (Probe E1);
-            // the new rekey epoch stays receive-only until the initiator sends
+            // The new rekey epoch stays receive-only until the initiator sends
             // its first AEAD-valid packet under `new_our_recv_idx`.
             if let Some(old_unconfirmed) = res.replaced_unconfirmed_index {
                 self.index_table.remove(old_unconfirmed);
@@ -2502,11 +2551,6 @@ impl SessionManager {
                     self.index_table.lookup(displaced_old).is_none(),
                     "displaced old_receiver_index {displaced_old:?} must not remain routed"
                 );
-            }
-            if let Some(promoted_their_idx) = res.promoted_their_receiver_index {
-                if let Some(mut peer) = self.peers.get_mut(&entry.peer_id.0) {
-                    peer.their_receiver_index = promoted_their_idx;
-                }
             }
             self.index_table
                 .insert(new_our_recv_idx, Arc::clone(&entry))?;
@@ -2673,7 +2717,6 @@ impl SessionManager {
                 peer_id.0,
                 PeerSession {
                     session,
-                    their_receiver_index: init.sender_index,
                     next_msg_id: AtomicU64::new(0),
                 },
             );
@@ -2748,9 +2791,6 @@ impl SessionManager {
             );
         }
 
-        if let Some(mut peer) = self.peers.get_mut(&peer_id.0) {
-            peer.their_receiver_index = completed.their_receiver_index;
-        }
         self.pin_peer_v2(peer_did, Some(&peer_pub));
         if !is_rekey {
             // This session replaces one we had accepted, if any. The peer may have sent
@@ -2764,7 +2804,7 @@ impl SessionManager {
         let confirmation = if confirm && !is_rekey && peer_initiates {
             Some(Self::encrypt_type_six(
                 &entry.session,
-                completed.their_receiver_index,
+                peer_id,
                 CONFIRMATION_MSG_ID,
                 0,
                 2,
@@ -2791,7 +2831,11 @@ impl SessionManager {
                 .index_table
                 .lookup(our_cur_idx)
                 .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-            (Arc::clone(&peer.session), peer.their_receiver_index, entry)
+            let their_live_idx = peer
+                .session
+                .their_receiver_index()
+                .unwrap_or(ReceiverIndex::NONE);
+            (Arc::clone(&peer.session), their_live_idx, entry)
         };
 
         let counter = self.next_v2_handshake_counter()?;
@@ -2828,7 +2872,11 @@ impl SessionManager {
                 .index_table
                 .lookup(our_cur_idx)
                 .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
-            (Arc::clone(&peer.session), peer.their_receiver_index, entry)
+            let their_live_idx = peer
+                .session
+                .their_receiver_index()
+                .unwrap_or(ReceiverIndex::NONE);
+            (Arc::clone(&peer.session), their_live_idx, entry)
         };
 
         let counter = self.next_v2_handshake_counter()?;
@@ -3929,7 +3977,7 @@ mod tests {
         let header = TypeTwoHeader {
             signal: SignalByte::default(),
             reserved: 0,
-            receiver_index: alice_peer.their_receiver_index,
+            receiver_index: alice_peer.session.their_receiver_index().unwrap(),
             counter,
         };
 
@@ -5155,6 +5203,120 @@ mod tests {
         assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
     }
 
+    /// Sending a large message over a relay can outlast a rekey, and the receiver drops the old
+    /// keys soon after one. Two rekeys drop them at once.
+    #[test]
+    fn a_fragmented_message_survives_rekeys_while_it_is_sent() {
+        let (alice, bob, packet) = v2_pair_with_confirmation();
+        bob.process_inbound_assembled(&packet).unwrap();
+        let alice_pub = *alice.identity.public_key();
+        let message = vec![7u8; 3000];
+        let mut packets = alice.outbound_fragments(PeerId(0), &message, 1400).unwrap();
+
+        let first = packets.next().unwrap().unwrap();
+        assert!(matches!(
+            bob.process_inbound_assembled(first.as_bytes()).unwrap(),
+            InboundOutcome::FragmentBuffered(_)
+        ));
+        for _ in 0..2 {
+            let init = alice
+                .initiate_v2_rekey(PeerId(0), WIRE_VERSIONS_V1_V2)
+                .unwrap();
+            let resp = bob
+                .accept_v2_handshake_init(
+                    &init,
+                    &alice_pub,
+                    PeerId(0),
+                    None,
+                    OversightMode::Autonomous,
+                    None,
+                )
+                .unwrap();
+            alice.complete_v2_handshake_resp(&resp, None).unwrap();
+            assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+        }
+
+        let mut received = None;
+        for packet in packets {
+            if let InboundOutcome::Complete(_, payload, _) = bob
+                .process_inbound_assembled(packet.unwrap().as_bytes())
+                .unwrap()
+            {
+                received = Some(payload);
+            }
+        }
+        assert_eq!(received, Some(message));
+    }
+
+    /// A sender that runs between the two halves of a rekey, when the session has its new keys but
+    /// the manager has not finished, addresses the packet to those keys.
+    #[test]
+    fn a_fragment_sent_in_the_middle_of_a_rekey_is_readable() {
+        let (alice, bob, packet) = v2_pair_with_confirmation();
+        bob.process_inbound_assembled(&packet).unwrap();
+        let session =
+            |manager: &SessionManager| Arc::clone(&manager.peers.get(&0).unwrap().session);
+        let message = vec![7u8; 3000];
+        let deliver = |to: &SessionManager, packet: Option<Result<EncryptedPayload>>| {
+            to.process_inbound_assembled(packet.unwrap().unwrap().as_bytes())
+                .unwrap()
+        };
+        let mut from_alice = alice.outbound_fragments(PeerId(0), &message, 1400).unwrap();
+        let mut from_bob = bob.outbound_fragments(PeerId(0), &message, 1400).unwrap();
+        deliver(&bob, from_alice.next());
+        deliver(&alice, from_bob.next());
+
+        let init = alice
+            .initiate_v2_rekey(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        let resp = v2_accept(&bob, &alice, &init).unwrap();
+        let resp = HandshakeRespPQ::decode_from(&resp[..]).unwrap();
+        session(&alice).complete_v2_initiator(&resp).unwrap();
+        // Bob reads Alice's packet, so what he sends next is under the new keys as well.
+        let second = from_alice.next();
+        session(&bob).promote_next_unconfirmed().unwrap();
+        deliver(&bob, second);
+        deliver(&alice, from_bob.next());
+
+        for (to, mut rest) in [(&bob, from_alice), (&alice, from_bob)] {
+            assert!(matches!(
+                deliver(to, rest.next()),
+                InboundOutcome::Complete(_, payload, _) if payload == message
+            ));
+        }
+    }
+
+    /// The receiver discards the fragments it has when the session is replaced, so the sender must
+    /// hear that the message failed.
+    #[test]
+    fn a_replaced_session_ends_a_fragmented_send_with_an_error() {
+        let (alice, bob) = fragment_pair();
+        let payload = vec![1u8; TEST_CHUNK * 3];
+        let mut packets = alice
+            .outbound_fragments(PeerId(1), &payload, TEST_MAX_PACKET)
+            .unwrap();
+        packets.next().unwrap().unwrap();
+        alice.remove_peer(PeerId(1)).unwrap();
+        bob.remove_peer(PeerId(0)).unwrap();
+        alice
+            .add_peer(
+                bob.identity.public_key(),
+                PeerId(1),
+                OversightMode::Autonomous,
+            )
+            .unwrap();
+        bob.add_peer(
+            alice.identity.public_key(),
+            PeerId(0),
+            OversightMode::Autonomous,
+        )
+        .unwrap();
+        connect_managers(&alice, &bob);
+        assert_round_trip(&alice, PeerId(1), &bob, PeerId(0));
+        assert!(packets.next().unwrap().is_err());
+        assert!(packets.next().is_none());
+    }
+
     /// F4 regression: a restarted peer (same identity, fresh session) sends a
     /// new Initiator setup. The survivor rebuilds its session, so the restarted
     /// peer's counter-0 message is accepted instead of dropped as a replay.
@@ -5335,7 +5497,7 @@ mod tests {
             let peer = bob.peers.get(&0).unwrap();
             let stored = (
                 peer.session.their_ephemeral_public().unwrap().to_bytes(),
-                peer.their_receiver_index,
+                peer.session.their_receiver_index().unwrap(),
             );
             assert!(
                 setups.contains(&stored),
@@ -6522,7 +6684,7 @@ mod tests {
         let header = TypeTwoHeader {
             signal: SignalByte::default(),
             reserved: 0,
-            receiver_index: ps.their_receiver_index,
+            receiver_index: token.their_receiver_index,
             counter: token.counter,
         };
         let mut buf = BytesMut::with_capacity(TYPE_TWO_HEADER_SIZE + payload.len() + 16);

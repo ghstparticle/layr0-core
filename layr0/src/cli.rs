@@ -722,9 +722,6 @@ pub struct PeerAddArgs {
     /// Relay on which to answer an invite. Switches the daemon to it if it is on another one
     #[arg(long)]
     pub relay: Option<String>,
-    /// Agent Unix socket on which to answer an invite (default: as for `layr0 send`)
-    #[arg(long)]
-    pub socket: Option<PathBuf>,
     /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
     #[arg(long, default_value_t = false)]
     pub allow_insecure_local_did: bool,

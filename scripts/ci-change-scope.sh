@@ -75,6 +75,12 @@ else
     case "$path" in
       .github/workflows/ci.yml|.github/workflows/release-layr0.yml)
         rust_changed=true; policy_changed=true ;;
+      # Read by mcp/tests/packaging_manifests.rs and scripts/tests/test_packaging_manifests.py.
+      server.json|mcp_config.json|orca-plugin.json|.claude-plugin/*|.antigravity-plugin/*|packaging/*|skills/layr0/SKILL.md|scripts/build-mcpb.sh)
+        rust_changed=true; policy_changed=true ;;
+      # Read by the Python test only.
+      docs/packaging/*|docs/INSTALL_STORES.md)
+        policy_changed=true ;;
       .github/workflows/security.yml)
         dependencies=true ;;
       .github/workflows/reference-agent-release-check.yml|SKILL.md|scripts/ci-change-scope.sh|scripts/tests/*|stress/harness/teeth.sh)

@@ -2,19 +2,24 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use layr0::agent::{AgentDaemon, AgentDaemonConfig, Clock, DaemonHandle};
 use layr0::custody::{CustodyIdentity, InitIdentityOptions, StateDirLock};
+use layr0_core::identity::keypair::{IdentityKeypair, SigningIdentity};
+use layr0_core::identity::MlDsa65KeyPair;
 use layr0_relay::config::RelayConfig;
 use layr0_relay::RelayServer;
+use layr0_sdk::identity_v2::IdentityV2;
+use layr0_sdk::webvh::{compute_jcs_entry_hash, PreRotatedUpdateKey};
 use layr0_sdk::{AgentCard, WakeMode};
 
 /// Serves fixed bodies by path: `/cards/<did>` and `/agents/<name>/did.jsonl`.
@@ -24,6 +29,8 @@ pub struct Host {
     pub routes: Arc<Mutex<HashMap<String, String>>>,
     /// Paths requested so far.
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// Answer everything with 503.
+    pub down: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -33,11 +40,12 @@ impl Host {
             port: listener.local_addr().unwrap().port(),
             routes: Arc::default(),
             requests: Arc::default(),
+            down: Arc::default(),
         };
-        let (routes, requests) = (host.routes.clone(), host.requests.clone());
+        let this = host.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let (routes, requests) = (routes.clone(), requests.clone());
+                let host = this.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(&mut stream);
                     let mut request = String::new();
@@ -47,9 +55,14 @@ impl Host {
                         line.clear();
                     }
                     let path = request.split(' ').nth(1).unwrap_or_default();
-                    requests.lock().push(path.to_string());
-                    let found = routes.lock().get(path).cloned();
-                    let status = if found.is_some() { 200 } else { 404 };
+                    host.requests.lock().push(path.to_string());
+                    let down = host.down.load(Ordering::SeqCst);
+                    let found = host.routes.lock().get(path).cloned().filter(|_| !down);
+                    let status = match found {
+                        Some(_) => 200,
+                        None if down => 503,
+                        None => 404,
+                    };
                     let body = found.unwrap_or_default();
                     let response = format!(
                         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -65,6 +78,44 @@ impl Host {
     /// Create a custody identity in `dir`, then publish its log and its signed card.
     pub fn create_agent(&self, dir: &Path, name: &str) -> String {
         self.create_agent_with(dir, name, None)
+    }
+
+    /// Publish a DID whose verified log ends in a deactivation. Returns the DID and its log from
+    /// before that.
+    #[allow(dead_code)]
+    pub fn deactivated_did(&self) -> (String, String) {
+        let next = SigningIdentity::generate();
+        let next_key = || {
+            let copy = SigningIdentity::from_base64(&next.signing_key_base64()).unwrap();
+            PreRotatedUpdateKey::from_signing_identity(copy)
+        };
+        let id = IdentityV2::create_with_keys_and_mlkem(
+            &format!("127.0.0.1%3A{}", self.port),
+            &["agents", "gone"],
+            MlDsa65KeyPair::generate().unwrap(),
+            IdentityKeypair::generate(),
+            None,
+            None,
+            PreRotatedUpdateKey::generate(),
+            next_key(),
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let log = id.did_jsonl().unwrap();
+        let first: Value = serde_json::from_str(log.trim()).unwrap();
+        let time = "2026-01-02T00:00:00Z";
+        let mut last = json!({
+            "versionId": first["versionId"],
+            "versionTime": time,
+            "parameters": { "updateKeys": [next_key().multikey()], "deactivated": true },
+            "state": first["state"],
+        });
+        last["versionId"] = json!(format!("2-{}", compute_jcs_entry_hash(&last).unwrap()));
+        let proof = next_key().consume_to_sign(&last, time).unwrap();
+        last["proof"] = json!([proof]);
+        let path = "/agents/gone/did.jsonl".to_string();
+        self.routes.lock().insert(path, format!("{log}{last}\n"));
+        (id.did().to_string(), log)
     }
 
     pub fn create_agent_with(&self, dir: &Path, name: &str, wake_mode: Option<WakeMode>) -> String {

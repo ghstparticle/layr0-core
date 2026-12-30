@@ -9,8 +9,21 @@ use crate::protocol::wire::{TypeSixHeader, WireEncode, TYPE_SIX_HEADER_SIZE};
 use crate::routing::allowed_ips::PeerId;
 use crate::types::{Counter, ReceiverIndex, SignalByte};
 
-/// Default timeout for incomplete fragment sets (5 seconds).
-const DEFAULT_FRAGMENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an unfinished message waits for its next new fragment before it is dropped.
+///
+/// A relay carries one fragment per HTTP request, so a message arrives over many seconds, and a
+/// single fragment can be held up by a client timeout or a poll backoff. One minute covers either.
+/// Only a fragment that adds data restarts this wait. A duplicate does not.
+pub const FRAGMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long an unfinished message may be held in total, however steadily its fragments arrive.
+///
+/// This stops a peer that trickles fragments from holding memory forever. Memory in the meantime
+/// is bounded by [`DEFAULT_MAX_IN_PROGRESS`] and [`DEFAULT_MAX_RETAINED_BYTES`]. A sender that
+/// needs longer than this for one message cannot deliver it.
+pub const MAX_ASSEMBLY_LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+const _: () = assert!(FRAGMENT_IDLE_TIMEOUT.as_secs() < MAX_ASSEMBLY_LIFETIME.as_secs());
 
 /// Default cap on concurrent in-progress fragment assemblies.
 ///
@@ -87,6 +100,8 @@ struct InProgressMessage {
     total: u16,
     received_count: u16,
     created_at: Instant,
+    /// When the last fragment that added data arrived.
+    last_fragment_at: Instant,
     /// Sum of stored fragment payload lengths, mirrored into the assembler's
     /// global `retained_bytes` on insert/removal.
     bytes: usize,
@@ -98,14 +113,23 @@ struct InProgressMessage {
     action: OversightAction,
 }
 
+impl InProgressMessage {
+    fn is_expired(&self, now: Instant, idle_timeout: Duration, max_lifetime: Duration) -> bool {
+        now.saturating_duration_since(self.last_fragment_at) >= idle_timeout
+            || now.saturating_duration_since(self.created_at) >= max_lifetime
+    }
+}
+
 /// Reassembles fragmented Type 0x06 application messages from multiple packets.
 ///
 /// Each message is identified by (PeerId, msg_id). Fragments arrive as individual
 /// Type 0x06 packets and are buffered until all fragments are present, at which
-/// point the complete message bytes are returned.
+/// point the complete message bytes are returned. An unfinished message is dropped when no new
+/// fragment arrives for the idle timeout, or when it reaches the maximum lifetime.
 pub struct FragmentAssembler {
     in_progress: HashMap<FragmentKey, InProgressMessage>,
-    timeout: Duration,
+    idle_timeout: Duration,
+    max_lifetime: Duration,
     max_in_progress: usize,
     max_retained_bytes: usize,
     max_message_bytes: usize,
@@ -118,18 +142,11 @@ impl FragmentAssembler {
     /// # Panics
     /// Panics if `max_in_progress` is zero.
     pub fn new(max_in_progress: usize) -> Self {
-        assert!(max_in_progress > 0, "max_in_progress must be > 0");
-        Self {
-            in_progress: HashMap::new(),
-            timeout: DEFAULT_FRAGMENT_TIMEOUT,
-            max_in_progress,
-            max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
-            max_message_bytes: MAX_MESSAGE_BYTES,
-            retained_bytes: 0,
-        }
+        Self::with_timeout(FRAGMENT_IDLE_TIMEOUT, max_in_progress)
     }
 
-    /// Create a new assembler with a custom timeout and in-progress cap.
+    /// Create a new assembler with a custom idle timeout and in-progress cap. The maximum
+    /// lifetime is [`MAX_ASSEMBLY_LIFETIME`], or the idle timeout when that is longer.
     ///
     /// # Panics
     /// Panics if `max_in_progress` is zero.
@@ -137,7 +154,8 @@ impl FragmentAssembler {
         assert!(max_in_progress > 0, "max_in_progress must be > 0");
         Self {
             in_progress: HashMap::new(),
-            timeout,
+            idle_timeout: timeout,
+            max_lifetime: timeout.max(MAX_ASSEMBLY_LIFETIME),
             max_in_progress,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_message_bytes: MAX_MESSAGE_BYTES,
@@ -229,10 +247,37 @@ impl FragmentAssembler {
         generation: AssemblyGeneration,
         current: AssemblyGeneration,
     ) -> Result<Option<(Vec<u8>, OversightAction)>> {
-        // Opportunistic expiry of stale assemblies (GHST-1166 B1): nothing in
-        // the SDK/MCP inbound paths calls cleanup() periodically, so do it
-        // here — cheap relative to the AEAD the caller just performed.
-        self.cleanup();
+        self.insert_at(
+            peer_id,
+            msg_id,
+            fragment_index,
+            total,
+            action,
+            data,
+            generation,
+            current,
+            Instant::now(),
+        )
+    }
+
+    /// [`Self::insert_with_generation`] at a given time, so tests need not wait.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_at(
+        &mut self,
+        peer_id: PeerId,
+        msg_id: u64,
+        fragment_index: u16,
+        total: u16,
+        action: OversightAction,
+        data: Vec<u8>,
+        generation: AssemblyGeneration,
+        current: AssemblyGeneration,
+        now: Instant,
+    ) -> Result<Option<(Vec<u8>, OversightAction)>> {
+        // Expiry of stale assemblies on the hot path (GHST-1166 B1): an expired partial must
+        // never be completed by a fresh fragment, and nothing in the SDK/MCP inbound paths calls
+        // cleanup() periodically. Cheap relative to the AEAD the caller just performed.
+        self.cleanup_at(now);
 
         if total == 0 {
             return Err(ProofNetError::FragmentReassembly(
@@ -277,16 +322,6 @@ impl FragmentAssembler {
             return Ok(Some((data, action)));
         }
 
-        // Stale-assembly expiry on the hot path (GHST-1166 B1): an expired
-        // partial must never be completed by a fresh fragment — discard it
-        // (refunding its bytes) and let this fragment start a fresh assembly.
-        if let Some(existing) = self.in_progress.get(&key) {
-            if existing.created_at.elapsed() >= self.timeout {
-                let stale = self.in_progress.remove(&key).unwrap();
-                self.retained_bytes = self.retained_bytes.saturating_sub(stale.bytes);
-            }
-        }
-
         // Oversight-epoch binding (GHST-1166 B2): a fragment arriving under a
         // different oversight action than the one the assembly was created
         // under invalidates the whole assembly — fail closed.
@@ -317,17 +352,14 @@ impl FragmentAssembler {
 
         // Cap check: only for NEW assemblies (existing keys bypass the cap)
         if !self.in_progress.contains_key(&key) && self.in_progress.len() >= self.max_in_progress {
-            self.cleanup();
-            if self.in_progress.len() >= self.max_in_progress {
-                return Err(ProofNetError::FragmentCapExceeded {
-                    current: self.in_progress.len(),
-                    max: self.max_in_progress,
-                });
-            }
+            return Err(ProofNetError::FragmentCapExceeded {
+                current: self.in_progress.len(),
+                max: self.max_in_progress,
+            });
         }
 
         // Duplicate fragments are free — drop them before charging the byte
-        // budget or triggering cleanup (a re-sent fragment must never be
+        // budget (a re-sent fragment must never be
         // rejected as over-budget).
         if let Some(existing) = self.in_progress.get(&key) {
             if existing.total == total && existing.fragments[fragment_index as usize].is_some() {
@@ -355,14 +387,11 @@ impl FragmentAssembler {
         // not memory. Every stored fragment charges the global budget;
         // completion and timeout cleanup refund it.
         if self.retained_bytes.saturating_add(data.len()) > self.max_retained_bytes {
-            self.cleanup();
-            if self.retained_bytes.saturating_add(data.len()) > self.max_retained_bytes {
-                return Err(ProofNetError::FragmentBytesExceeded {
-                    retained: self.retained_bytes,
-                    incoming: data.len(),
-                    max: self.max_retained_bytes,
-                });
-            }
+            return Err(ProofNetError::FragmentBytesExceeded {
+                retained: self.retained_bytes,
+                incoming: data.len(),
+                max: self.max_retained_bytes,
+            });
         }
 
         let entry = self
@@ -373,7 +402,8 @@ impl FragmentAssembler {
                 fragments: vec![None; total as usize],
                 total,
                 received_count: 0,
-                created_at: Instant::now(),
+                created_at: now,
+                last_fragment_at: now,
                 bytes: 0,
                 action,
             });
@@ -394,6 +424,7 @@ impl FragmentAssembler {
         let stored_len = data.len();
         *slot = Some(data);
         entry.received_count += 1;
+        entry.last_fragment_at = now;
         entry.bytes += stored_len;
         self.retained_bytes += stored_len;
 
@@ -444,12 +475,17 @@ impl FragmentAssembler {
         self.retained_bytes = self.retained_bytes.saturating_sub(freed);
     }
 
-    /// Remove entries older than the configured timeout. Call periodically.
+    /// Drop unfinished messages that are past the idle timeout or the maximum lifetime.
+    /// Call periodically.
     pub fn cleanup(&mut self) {
-        let timeout = self.timeout;
+        self.cleanup_at(Instant::now());
+    }
+
+    fn cleanup_at(&mut self, now: Instant) {
+        let (idle_timeout, max_lifetime) = (self.idle_timeout, self.max_lifetime);
         let mut freed = 0usize;
         self.in_progress.retain(|_, v| {
-            let live = v.created_at.elapsed() < timeout;
+            let live = !v.is_expired(now, idle_timeout, max_lifetime);
             if !live {
                 freed += v.bytes;
             }
@@ -1151,5 +1187,86 @@ mod tests {
             }
         }
         assert_eq!(result, Some((original, OversightAction::Allow)));
+    }
+
+    /// Insert 1 KiB fragment `index` of message 7 at `now`.
+    fn insert_kib(
+        asm: &mut FragmentAssembler,
+        index: u16,
+        total: u16,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        let gen = AssemblyGeneration::default();
+        asm.insert_at(
+            PeerId(1),
+            7,
+            index,
+            total,
+            OversightAction::Allow,
+            vec![index as u8; 1024],
+            gen,
+            gen,
+            now,
+        )
+        .unwrap()
+        .map(|(message, _)| message)
+    }
+
+    /// A 16 MiB message is 365 relay packets. At 300 ms each it takes 110 seconds to arrive.
+    #[test]
+    fn a_message_that_keeps_arriving_is_not_dropped() {
+        const TOTAL: u16 = 365;
+        let start = Instant::now();
+        let mut asm = FragmentAssembler::new(DEFAULT_MAX_IN_PROGRESS);
+        for i in 0..TOTAL - 1 {
+            let now = start + Duration::from_millis(300) * u32::from(i);
+            assert!(insert_kib(&mut asm, i, TOTAL, now).is_none());
+            assert_eq!(asm.retained_bytes(), 1024 * (usize::from(i) + 1));
+        }
+        let end = start + Duration::from_millis(300) * u32::from(TOTAL);
+        let message = insert_kib(&mut asm, TOTAL - 1, TOTAL, end).expect("complete message");
+        assert_eq!(message.len(), 1024 * usize::from(TOTAL));
+        assert_eq!(asm.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn a_message_that_stops_arriving_is_dropped_after_the_idle_timeout() {
+        let start = Instant::now();
+        let mut asm = FragmentAssembler::new(DEFAULT_MAX_IN_PROGRESS);
+        insert_kib(&mut asm, 0, 3, start);
+        let second = start + FRAGMENT_IDLE_TIMEOUT - Duration::from_millis(1);
+        insert_kib(&mut asm, 1, 3, second);
+        asm.cleanup_at(second + FRAGMENT_IDLE_TIMEOUT - Duration::from_millis(1));
+        assert_eq!(asm.pending_count(), 1);
+        asm.cleanup_at(second + FRAGMENT_IDLE_TIMEOUT);
+        assert_eq!((asm.pending_count(), asm.retained_bytes()), (0, 0));
+    }
+
+    /// A peer that sends a new fragment just often enough still loses the memory it holds.
+    #[test]
+    fn a_trickled_message_is_dropped_at_the_maximum_lifetime() {
+        let start = Instant::now();
+        let step = FRAGMENT_IDLE_TIMEOUT / 2;
+        let mut asm = FragmentAssembler::new(DEFAULT_MAX_IN_PROGRESS);
+        let mut now = start;
+        let mut index = 0;
+        while now < start + MAX_ASSEMBLY_LIFETIME {
+            assert!(insert_kib(&mut asm, index, MAX_FRAGMENTS, now).is_none());
+            index += 1;
+            assert_eq!(asm.retained_bytes(), 1024 * usize::from(index));
+            now += step;
+        }
+        asm.cleanup_at(start + MAX_ASSEMBLY_LIFETIME);
+        assert_eq!((asm.pending_count(), asm.retained_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_duplicate_fragment_does_not_extend_the_idle_timeout() {
+        let start = Instant::now();
+        let mut asm = FragmentAssembler::new(DEFAULT_MAX_IN_PROGRESS);
+        insert_kib(&mut asm, 0, 2, start);
+        insert_kib(&mut asm, 0, 2, start + FRAGMENT_IDLE_TIMEOUT / 2);
+        asm.cleanup_at(start + FRAGMENT_IDLE_TIMEOUT);
+        assert_eq!(asm.pending_count(), 0);
     }
 }

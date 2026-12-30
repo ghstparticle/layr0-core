@@ -17,10 +17,9 @@ use common::{daemon, relay, Host};
 use layr0::agent::ops::{AgentOp, AgentResponse, DaemonInboxMessage};
 use layr0::agent::socket::{read_cbor_frame, write_cbor_frame, AgentClient};
 use layr0::agent::DaemonHandle;
-use layr0_core::identity::keypair::{IdentityKeypair, SigningIdentity};
+use layr0_core::identity::keypair::IdentityKeypair;
 use layr0_core::identity::MlDsa65KeyPair;
 use layr0_relay::RelayServer;
-use layr0_sdk::identity_v2::IdentityV2;
 use layr0_sdk::webvh::{compute_jcs_entry_hash, PreRotatedUpdateKey};
 use layr0_sdk::WakeMode;
 
@@ -545,47 +544,11 @@ async fn blocked_peer_is_refused_and_never_shown() {
     );
 }
 
-/// Publish a DID whose verified log ends in a deactivation.
-fn deactivated_did(host: &Host) -> String {
-    let next = SigningIdentity::generate();
-    let next_key = || {
-        let copy = SigningIdentity::from_base64(&next.signing_key_base64()).unwrap();
-        PreRotatedUpdateKey::from_signing_identity(copy)
-    };
-    let id = IdentityV2::create_with_keys_and_mlkem(
-        &format!("127.0.0.1%3A{}", host.port),
-        &["agents", "gone"],
-        MlDsa65KeyPair::generate().unwrap(),
-        IdentityKeypair::generate(),
-        None,
-        None,
-        PreRotatedUpdateKey::generate(),
-        next_key(),
-        "2026-01-01T00:00:00Z",
-    )
-    .unwrap();
-    let log = id.did_jsonl().unwrap();
-    let first: Value = serde_json::from_str(log.trim()).unwrap();
-    let time = "2026-01-02T00:00:00Z";
-    let mut last = json!({
-        "versionId": first["versionId"],
-        "versionTime": time,
-        "parameters": { "updateKeys": [next_key().multikey()], "deactivated": true },
-        "state": first["state"],
-    });
-    last["versionId"] = json!(format!("2-{}", compute_jcs_entry_hash(&last).unwrap()));
-    let proof = next_key().consume_to_sign(&last, time).unwrap();
-    last["proof"] = json!([proof]);
-    let path = "/agents/gone/did.jsonl".to_string();
-    host.routes.lock().insert(path, format!("{log}{last}\n"));
-    id.did().to_string()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn unusable_dids_fail_closed() {
     let net = Net::start().await;
     let alice = net.agent("alice").await;
-    let gone = deactivated_did(&net.host);
+    let (gone, _) = net.host.deactivated_did();
     let unpublished = gone.replace(":gone", ":nobody");
     for (did, reason) in [
         ("did:web:example.com", "invalid DID"),

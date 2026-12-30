@@ -20,7 +20,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use common::{daemon, relay, Host};
-use layr0::agent::ops::{AgentOp, AgentResponse, WebhookSecret};
+use layr0::agent::ops::{AgentOp, AgentResponse, SecretString};
 use layr0::agent::socket::AgentClient;
 use layr0::agent::DaemonHandle;
 use layr0_core::identity::MlDsa65PublicKey;
@@ -252,7 +252,7 @@ async fn agent_socket_clients_cannot_touch_the_webhook() {
     let client = AgentClient::new(agent.daemon.socket_path());
     let set = AgentOp::SetWebhook {
         url: URL.to_string(),
-        secret: WebhookSecret::new(SECRET.to_string()),
+        secret: SecretString::new(SECRET.to_string()),
     };
     for op in [set, AgentOp::ClearWebhook, AgentOp::WebhookStatus] {
         match client.call(&op).await.unwrap() {

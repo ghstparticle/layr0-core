@@ -721,26 +721,70 @@ fn is_base64url_or_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
 }
 
-#[inline]
-fn is_kv_value_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'.' | b'_'
-                | b'~'
-                | b'+'
-                | b'/'
-                | b'='
-                | b'@'
-                | b'!'
-                | b'#'
-                | b'$'
-                | b'%'
-                | b'^'
-                | b'&'
-                | b'*'
-                | b'-'
-        )
+/// A web address or a DID, which may follow a sensitive key without being a secret itself.
+/// URLs with a password are redacted by [`match_credentialed_url`].
+fn starts_with_public_address(value: &str) -> bool {
+    [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "did:webvh:",
+        "did:key:",
+    ]
+    .iter()
+    .any(|prefix| starts_with_ignore_ascii_case(value, prefix))
+}
+
+/// Whether a quote that closes before `rest` ends the value, as in `"abc",` but not `"ab":cd`.
+fn quote_ends_value(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None | Some(',' | ';' | ')' | ']' | '}') => true,
+        Some('.' | '!' | '?') => chars.next().is_none_or(char::is_whitespace),
+        Some(c) => c.is_whitespace(),
+    }
+}
+
+/// End of the value at `start` that has no quotes around it, or `start` if it is no secret.
+///
+/// The value goes on to the next whitespace, because any character may be part of a secret. Only
+/// punctuation that belongs to the text around it is left out: a final `.` or an unpaired `)`.
+/// `bugs-intake/src/scrubber.ts` in layr0-infra reads values the same way.
+fn kv_value_end(input: &str, start: usize, eol: usize) -> usize {
+    let rest = &input[start..eol];
+    if starts_with_public_address(rest) {
+        return start;
+    }
+    // Sentinels of earlier redactions are private-use characters (`pick_sentinel`).
+    let is_end = |c: char| c.is_whitespace() || ('\u{e000}'..='\u{f8ff}').contains(&c);
+    let mut value = &rest[..rest.find(is_end).unwrap_or(rest.len())];
+    let count = |c: char| value.matches(c).count();
+    let mut unpaired = [
+        (')', count(')').saturating_sub(count('('))),
+        (']', count(']').saturating_sub(count('['))),
+        ('}', count('}').saturating_sub(count('{'))),
+        ('"', count('"') % 2),
+        ('\'', count('\'') % 2),
+        ('`', count('`') % 2),
+    ];
+    while let Some(last) = value.chars().next_back() {
+        if !matches!(last, ',' | ';' | '.' | '!' | '?') {
+            match unpaired.iter_mut().find(|(c, n)| *c == last && *n > 0) {
+                Some((_, n)) => *n -= 1,
+                None => break,
+            }
+        }
+        value = &value[..value.len() - 1];
+    }
+    start + value.len()
+}
+
+/// `value` without the quotes, brackets and punctuation around it.
+fn kv_value_core(value: &str) -> &str {
+    value
+        .trim_start_matches(['(', '[', '{', '"', '\'', '`'])
+        .trim_end_matches([')', ']', '}', '"', '\'', '`', '.', ',', ';', '!', '?'])
 }
 
 fn is_plain_english_word(s: &str) -> bool {
@@ -749,6 +793,13 @@ fn is_plain_english_word(s: &str) -> bool {
         return false;
     };
     first.is_ascii_alphabetic() && chars.all(|c| c.is_ascii_lowercase())
+}
+
+/// Prose or a type after `token:`, such as `expired`, `Option::None` or `Option<String>`.
+fn is_plain_words(value: &str) -> bool {
+    value
+        .split([':', '<', '>', ','])
+        .all(|word| word.is_empty() || is_plain_english_word(word))
 }
 
 fn pick_sentinel(input: &str) -> Result<char, String> {
@@ -1101,10 +1152,14 @@ fn match_cli_secret_flag(s: &str, i: usize) -> Option<(usize, &'static str)> {
     if first == b'-' {
         return None;
     }
+    // Neither scan may look for the end of the line first. With many flags on one long line that
+    // would take quadratic time.
     if matches!(first, b'"' | b'\'' | b'`') {
-        let eol = find_line_end(s, pos);
-        if let Some(rel_close) = s[pos + 1..eol].find(first as char) {
-            let close_idx = pos + 1 + rel_close;
+        let close_idx = s[pos + 1..]
+            .find([first as char, '\n'])
+            .map(|rel| pos + 1 + rel)
+            .filter(|&at| bytes[at] == first);
+        if let Some(close_idx) = close_idx {
             let inner = s[pos + 1..close_idx].trim();
             if inner.len() >= 6 {
                 return Some((close_idx + 1, "[REDACTED:cli_secret_flag]"));
@@ -1112,15 +1167,8 @@ fn match_cli_secret_flag(s: &str, i: usize) -> Option<(usize, &'static str)> {
         }
         return None;
     }
-    let val_start = pos;
-    while pos < bytes.len() && is_kv_value_byte(bytes[pos]) {
-        pos += 1;
-    }
-    if pos - val_start >= 6 {
-        Some((pos, "[REDACTED:cli_secret_flag]"))
-    } else {
-        None
-    }
+    let end = kv_value_end(s, pos, bytes.len());
+    (kv_value_core(&s[pos..end]).len() >= 6).then_some((end, "[REDACTED:cli_secret_flag]"))
 }
 
 fn find_line_end(text: &str, from: usize) -> usize {
@@ -1455,50 +1503,68 @@ fn match_jwt_token(s: &str, i: usize) -> Option<(usize, &'static str)> {
     }
 }
 
+/// RFC 3986 URL of any scheme with a password: `scheme://[user]:password@host`.
+///
+/// Passwords pasted without percent-encoding match too. Linear: a scheme is read once, from its
+/// first byte, and no later scan goes past the next `/`, so scans of different URLs do not overlap.
 fn match_credentialed_url(s: &str, i: usize) -> Option<(usize, &'static str)> {
     let bytes = s.as_bytes();
-    if !is_word_boundary_before(bytes, i) {
-        return None;
-    }
-    let scheme_len = if starts_with_ignore_ascii_case(&s[i..], "https://") {
-        8
-    } else if starts_with_ignore_ascii_case(&s[i..], "http://") {
-        7
-    } else {
-        return None;
+    let is_scheme_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
+    let scan = |from: usize, accept: &dyn Fn(u8) -> bool| {
+        let len = bytes[from..].iter().take_while(|b| accept(**b)).count();
+        from + len
     };
-    let user_start = i + scheme_len;
-    let mut pos = user_start;
-    while pos < bytes.len()
-        && !bytes[pos].is_ascii_whitespace()
-        && !matches!(bytes[pos], b':' | b'/' | b'@')
-    {
-        pos += 1;
-    }
-    if pos == user_start || pos >= bytes.len() || bytes[pos] != b':' {
+    if i > 0 && is_scheme_byte(bytes[i - 1]) {
         return None;
     }
-    pos += 1;
-    let pass_start = pos;
-    while pos < bytes.len()
-        && !bytes[pos].is_ascii_whitespace()
-        && !matches!(bytes[pos], b'/' | b'@')
+    let scheme_end = scan(i, &is_scheme_byte);
+    // The run may start with a list dash or a digit from the text before the URL.
+    if !bytes[i..scheme_end].iter().any(u8::is_ascii_alphabetic)
+        || !bytes[scheme_end..].starts_with(b"://")
     {
-        pos += 1;
-    }
-    if pos == pass_start || pos >= bytes.len() || bytes[pos] != b'@' {
         return None;
     }
-    pos += 1;
-    let host_start = pos;
-    while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/' {
-        pos += 1;
+    let user_start = scheme_end + 3;
+    if bytes.get(user_start) == Some(&b'[') {
+        return None; // IPv6 host
     }
-    if pos > host_start {
-        Some((pos, "[REDACTED:credentialed_url]"))
-    } else {
-        None
+    // Quotes and angle brackets end a URL in JSON, HTML and Markdown.
+    let user_end = scan(user_start, &|b| {
+        !b.is_ascii_whitespace() && !matches!(b, b':' | b'/' | b'"' | b'<' | b'>' | b'`')
+    });
+    if bytes.get(user_end) != Some(&b':') {
+        return None;
     }
+    let pass_start = user_end + 1;
+    let port_end = scan(pass_start, &|b| b.is_ascii_digit());
+    // `host:8080?name=` and `"host:8080"` have a port, not a password. Anything less clear may be
+    // a password that was pasted as it is, such as `8080,abc` or `12)abc`.
+    let ends_port = match bytes.get(port_end) {
+        Some(b'"' | b'<' | b'>' | b'`') => true,
+        Some(b'\'' | b')' | b',') => bytes
+            .get(port_end + 1)
+            .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_punctuation()),
+        Some(b'?') => {
+            let name_end = scan(port_end + 1, &is_word_byte);
+            name_end > port_end + 1 && bytes.get(name_end) == Some(&b'=')
+        }
+        _ => false,
+    };
+    let is_port = ends_port && (1..=5).contains(&(port_end - pass_start));
+    if is_port {
+        return None;
+    }
+    // The password goes on to the last `@`, because it may contain or start with one itself.
+    let authority_end = scan(pass_start, &|b| !b.is_ascii_whitespace() && b != b'/');
+    let pass_len = bytes[pass_start..authority_end]
+        .iter()
+        .rposition(|b| *b == b'@')
+        .filter(|len| *len > 0)?;
+    let host_start = pass_start + pass_len + 1;
+    let host_end = scan(host_start, &|b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'/' | b'"' | b'\'' | b'<' | b'>' | b'`' | b')')
+    });
+    Some((host_end, "[REDACTED:credentialed_url]"))
 }
 
 fn scrub_kv_secret_assignments(
@@ -1511,6 +1577,10 @@ fn scrub_kv_secret_assignments(
     let mut cursor = 0usize;
     let mut i = 0usize;
     let mut count = 0usize;
+    // Up to here the text is known to be plain words, so `token:token:token:...` is read once.
+    let mut plain_until = 0usize;
+    // End of the current line. It is looked up once per line, not once per key.
+    let mut eol = 0usize;
 
     while i < bytes.len() {
         if bytes[i] >= 0x80 {
@@ -1553,76 +1623,49 @@ fn scrub_kv_secret_assignments(
         pos += 1;
 
         let kind = classify_assignment_key(key);
-        if kind == AssignmentKeyKind::None {
+        // `Token::new` is a path, not an assignment.
+        let is_path = sep == b':' && bytes.get(pos) == Some(&b':');
+        let is_plain = kind == AssignmentKeyKind::Bare && pos < plain_until;
+        if kind == AssignmentKeyKind::None || is_path || is_plain {
             i = pos;
             continue;
         }
 
-        let eol = input[pos..].find('\n').map_or(bytes.len(), |rel| {
-            let lf = pos + rel;
-            if lf > pos && bytes[lf - 1] == b'\r' {
-                lf - 1
-            } else {
-                lf
-            }
-        });
+        if eol < pos {
+            eol = find_line_end(input, pos);
+        }
 
         let mut val_start = pos;
         while val_start < eol && matches!(bytes[val_start], b' ' | b'\t') {
             val_start += 1;
         }
 
+        let certain = kind == AssignmentKeyKind::Always || sep == b'=' || key_quoted;
         let mut redact_end: Option<usize> = None;
         if val_start < eol {
             let first = bytes[val_start];
-            if matches!(first, b'"' | b'\'' | b'`') {
-                if let Some(rel_close) = input[val_start + 1..eol].find(first as char) {
-                    let close_idx = val_start + 1 + rel_close;
-                    let inner = input[val_start + 1..close_idx].trim();
-                    if inner.len() >= 6
-                        && !is_sentinel_only(inner, sentinel)
-                        && !inner.contains(sentinel)
-                        && !inner.bytes().all(|b| b == b'`')
-                    {
-                        redact_end = Some(close_idx + 1);
-                    }
-                } else {
-                    let mut val_end = val_start + 1;
-                    while val_end < eol && is_kv_value_byte(bytes[val_end]) {
-                        val_end += 1;
-                    }
-                    let val = &input[val_start + 1..val_end];
-                    if val.len() >= 6
-                        && !is_sentinel_only(val, sentinel)
-                        && !val.contains(sentinel)
-                        && !val.bytes().all(|b| b == b'`')
-                    {
-                        if kind == AssignmentKeyKind::Always || sep == b'=' || key_quoted {
-                            redact_end = Some(val_end);
-                        } else {
-                            let stripped =
-                                val.trim_end_matches([',', '.', ';', '!', '?', ')', ']']);
-                            if val.len() >= 8 && !is_plain_english_word(stripped) {
-                                redact_end = Some(val_end);
-                            }
-                        }
-                    }
+            let close = matches!(first, b'"' | b'\'' | b'`')
+                .then(|| input[val_start + 1..eol].find(first as char))
+                .flatten()
+                .map(|rel_close| val_start + 1 + rel_close)
+                .filter(|close| quote_ends_value(&input[close + 1..eol]));
+            if let Some(close) = close {
+                let inner = input[val_start + 1..close].trim();
+                if inner.len() >= 6
+                    && !inner.contains(sentinel)
+                    && !inner.bytes().all(|b| b == b'`')
+                {
+                    redact_end = Some(close + 1);
                 }
             } else {
-                let mut val_end = val_start;
-                while val_end < eol && is_kv_value_byte(bytes[val_end]) {
-                    val_end += 1;
-                }
-                let val = &input[val_start..val_end];
-                if val.len() >= 6 && !val.contains(sentinel) {
-                    if kind == AssignmentKeyKind::Always || sep == b'=' || key_quoted {
-                        redact_end = Some(val_end);
-                    } else {
-                        let stripped = val.trim_end_matches([',', '.', ';', '!', '?', ')', ']']);
-                        if val.len() >= 8 && !is_plain_english_word(stripped) {
-                            redact_end = Some(val_end);
-                        }
-                    }
+                let val_end = kv_value_end(input, val_start, eol);
+                let core = kv_value_core(&input[val_start..val_end]);
+                if certain {
+                    redact_end = (core.len() >= 6).then_some(val_end);
+                } else if is_plain_words(core) {
+                    plain_until = val_end;
+                } else if core.len() >= 8 {
+                    redact_end = Some(val_end);
                 }
             }
         } else if eol < bytes.len() {
@@ -1658,13 +1701,15 @@ fn scrub_kv_secret_assignments(
                     unwrapped = &unwrapped[1..];
                     quoted_or_ticked = true;
                 }
-                if unwrapped.len() >= 6
-                    && !unwrapped.bytes().all(|b| b == b'`')
-                    && unwrapped.bytes().all(is_kv_value_byte)
-                    && (kind == AssignmentKeyKind::Always
-                        || sep == b'='
+                let core = kv_value_core(unwrapped);
+                if core.len() >= 6
+                    && !unwrapped.contains(char::is_whitespace)
+                    // A nested key, as in YAML.
+                    && !unwrapped.ends_with(':')
+                    && !starts_with_public_address(unwrapped)
+                    && (certain
                         || quoted_or_ticked
-                        || (unwrapped.len() >= 8 && !is_plain_english_word(unwrapped)))
+                        || (core.len() >= 8 && !is_plain_words(core)))
                 {
                     redact_end = Some(next_eol);
                 }
@@ -3429,6 +3474,175 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "email scanner took {elapsed:?} on 16 KiB pathological dotted domain"
         );
+    }
+
+    #[test]
+    fn scrubber_redacts_a_password_in_a_url_of_any_scheme() {
+        // `*` stands for a fake password and `@`, and `%` for `@`, so that secret scanners do not
+        // report this file.
+        for (url, rest) in [
+            ("postgres://admin:*localhost:5432/app", "/app"),
+            ("redis://:*cache:6379/0", "/0"),
+            ("amqp://svc:*host:5672", ""),
+            ("mongodb+srv://u:*c0.example.net/db", "/db"),
+            ("HTTPS://user:*example.com/x", "/x"),
+            ("ssh://git:*example.com:22/r.git", "/r.git"),
+            ("smtp://me@example.com:*smtp.example.com", ""),
+            ("mysql://u:p%*db/app", "/app"),
+            ("mysql://u:12#*db/app", "/app"),
+            ("mysql://u:12?*db/app", "/app"),
+            ("mysql://u:12345%db/app", "/app"),
+            ("x-y.z+1://u:*h", ""),
+            ("https://user:%*host/p", "/p"),
+            ("postgres://admin:%*localhost:5432/app", "/app"),
+            ("mysql://u:p%x\"y'%*db/app", "/app"),
+            ("mysql://u:*db%/app", "/app"),
+            ("mysql://u:*/app", "/app"),
+            ("mysql://u:8080,*db/app", "/app"),
+            ("mysql://u:12)*db/app", "/app"),
+            ("mysql://u:12'*db/app", "/app"),
+        ] {
+            let url = url.replace('*', "S3cretPass@").replace('%', "@");
+            for (prefix, end) in [
+                ("", " end"),
+                ("see ", "\n"),
+                ("url=", ""),
+                ("\"", "\",\"n\":1"),
+                ("(", ") end"),
+                ("\u{e9}", " \u{e9}"),
+                ("- ", " - "),
+            ] {
+                let text = format!("{prefix}{url}{end}");
+                let res = scrub_text(&text).unwrap();
+                assert!(res.blocked, "{text}");
+                assert_eq!(
+                    res.text,
+                    format!("{prefix}[REDACTED:credentialed_url]{rest}{end}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scrubber_keeps_urls_without_a_password_and_dids() {
+        for text in [
+            "did:webvh:QmScid:directory.layr0.dev:agents:bob",
+            "did:webvh:QmScid:127.0.0.1%3A8080:agents:bob",
+            "auth: did:webvh:QmScid:directory.layr0.dev:agents:bob",
+            "token: https://example.com:8443/docs#a:b",
+            "secret:\nhttps://example.com/docs",
+            "https://relay.layr0.dev/v2/inbox?did=x:y",
+            "http://localhost:8080",
+            "http://[::1]:8080/a",
+            "http://localhost:8080?next=a@b",
+            r#"{"url":"http://localhost:8080","to":"a@b"}"#,
+            r#"{"url":"https://example.com","to":"a:b@c"}"#,
+            "['http://localhost:8080','a@b']",
+            "(http://localhost:8080),a@b",
+            "[http://localhost:8080,'a@b']",
+            "ssh://git@host:22/org/repo.git",
+            "wss://relay.layr0.dev/ws",
+            "postgres://localhost:5432/app",
+            "postgres://admin@localhost:5432/app",
+            "postgres://admin:@localhost/app",
+            "http://a/b:c@d",
+            "a://b://c",
+            "://a:b@c",
+            "12://a:b@c",
+        ] {
+            let res = scrub_text(text).unwrap();
+            assert_eq!((res.text.as_str(), res.total_redactions), (text, 0));
+        }
+    }
+
+    #[test]
+    fn scrubber_redacts_a_whole_secret_with_colons_and_parentheses() {
+        for (text, scrubbed) in [
+            ("api_key: ab:Xk29fjQ81zz", "@"),
+            ("password: (Xk29fjQ81zz)", "@"),
+            ("password=Sup3rSec:Xk29fjQ81zz", "@"),
+            ("token: ab(cd):Xk29fjQ81zz ok", "@ ok"),
+            ("api_key: \"ab:Xk29fjQ81zz", "@"),
+            ("password:\nab:Xk29fjQ81zz\nok", "@\nok"),
+            ("password:\n(Xk29fjQ81zz)", "@"),
+            ("{\"token\": ab:Xk29fjQ81zz, \"a\": 1}", "{\"@, \"a\": 1}"),
+            ("Leaked api_key: ab:Xk29fjQ81zz.", "Leaked @."),
+            ("(password=Sup3rSec:Xk29fjQ81zz)", "(@)"),
+            ("password: (Xk29fjQ81zz).", "@."),
+            ("run `password=Sup3rSec:Xk29fjQ81zz` now", "run `@` now"),
+            ("api_key: \"ab\":Xk29fjQ81zz", "@"),
+            ("password=ab;[c]?Xk29fjQ81zz", "@"),
+            ("secret: (Xk29fjQ81zz)", "@"),
+        ] {
+            let res = scrub_text(text).unwrap();
+            assert!(res.blocked, "{text}");
+            assert_eq!(
+                res.text,
+                scrubbed.replace('@', "[REDACTED:secret_assignment]")
+            );
+        }
+        let res = scrub_text("run layr0 --password ab:Xk29fjQ81zz now").unwrap();
+        assert_eq!(res.text, "run layr0 [REDACTED:cli_secret_flag] now");
+        for text in [
+            "Token::new(Xk29fjQ81zz)",
+            "token: Option::None",
+            "token: (optional)",
+            "token: Option<String>,",
+            "Invalid token: expected valid base64 header",
+            "The token: (undefined) value caused a retry",
+            "Error verifying secret: verification failed on step 2.",
+            "token: missing: retry",
+            "credentials:\n  username:\n",
+        ] {
+            assert_eq!(scrub_text(text).unwrap().text, text);
+        }
+    }
+
+    #[test]
+    fn scrubber_url_and_assignment_scans_are_linear_time() {
+        for unit in [
+            "a:", "a://", "a://b:", "a://b:c@", "a-", "!a://b", "token:", "token:)", ")", "token:<",
+        ] {
+            let input = unit.repeat(256 * 1024 / unit.len());
+            let start = std::time::Instant::now();
+            for i in 0..input.len() {
+                let _ = match_credentialed_url(&input, i);
+            }
+            let _ = scrub_kv_secret_assignments(&input, '\u{e000}', &mut Vec::new());
+            let elapsed = start.elapsed();
+            assert!(elapsed < Duration::from_secs(2), "{unit}: {elapsed:?}");
+        }
+    }
+
+    /// Nothing here is redacted, so every key and flag is looked at. Searching for the end of the
+    /// line for each of them takes far longer than the limit.
+    #[test]
+    fn scrubber_scans_one_long_line_in_linear_time() {
+        for unit in ["password: a ", " --token a", " --token \"a\""] {
+            let input = unit.repeat(8 * 1024 * 1024 / unit.len());
+            let start = std::time::Instant::now();
+            for i in 0..input.len() {
+                assert_eq!(match_cli_secret_flag(&input, i), None);
+            }
+            let (_, count) = scrub_kv_secret_assignments(&input, '\u{e000}', &mut Vec::new());
+            assert_eq!(count, 0);
+            let elapsed = start.elapsed();
+            assert!(elapsed < Duration::from_secs(20), "{unit}: {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn cli_flag_values_end_with_their_line() {
+        for end in ["\n", "\r\n"] {
+            let text = format!("x --token \"ab{end}cdefgh\" y --token ab{end}cdefgh");
+            assert_eq!(scrub_text(&text).unwrap().text, text);
+            let text = format!("x --token \"S3cretPass\"{end}y --token S3cretPass{end}z");
+            let flag = "[REDACTED:cli_secret_flag]";
+            assert_eq!(
+                scrub_text(&text).unwrap().text,
+                format!("x {flag}{end}y {flag}{end}z")
+            );
+        }
     }
 
     #[test]

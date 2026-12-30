@@ -40,7 +40,7 @@ use layr0_sdk::standalone::{
     MANAGED_RELAY_MAX_PAYLOAD_BYTES, RELAY_FRAGMENT_BUDGET, SELF_HOSTED_RELAY_FRAGMENT_BUDGET,
 };
 
-use crate::agent::ops::WebhookSecret;
+use crate::agent::ops::SecretString;
 use crate::custody::CustodyIdentity;
 use crate::verify::is_globally_routable_ip;
 
@@ -200,7 +200,7 @@ const MAX_WEBHOOK_URL_BYTES: usize = 2048;
 
 /// One operation on `/v2/webhooks`.
 pub enum WebhookRequest {
-    Set { url: String, secret: WebhookSecret },
+    Set { url: String, secret: SecretString },
     Clear,
     Status,
 }
@@ -1213,7 +1213,7 @@ mod tests {
 
     #[test]
     fn webhook_secret_and_url_path_stay_out_of_logs() {
-        let secret = WebhookSecret::new("hunter2-hunter2".to_string());
+        let secret = SecretString::new("hunter2-hunter2".to_string());
         assert!(!format!("{secret:?}").contains("hunter2"));
         let url = "https://wake.example.com/wake/token123".to_string();
         let detail = WebhookRequest::Set { url, secret }.audit_detail();

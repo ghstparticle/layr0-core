@@ -1729,6 +1729,10 @@ async fn p2_2_multi_fragment_envelopes_stay_unacked_until_full_reassembly() {
         );
     }
 
+    // A large message takes many relay requests, so its fragments can arrive far apart. Releases
+    // up to 0.4 dropped an unfinished message after 5 seconds and lost it without an error.
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+
     // Step 2: Send final fragment 1!
     alice_relay
         .send_bytes(&bob_did, fragments[1].as_bytes(), "message")
@@ -4278,8 +4282,8 @@ async fn p1_4_peers_cbor_startup_restore_enforces_policy_allowed_peers() {
 
 /// P1-2 regression test: flooding Bob's inbox with `sealed_pq_v1` envelopes from unreachable /
 /// tarpit `did:webvh` domains MUST NOT starve Wire v2 `session_setup` handshakes or legitimate
-/// pinned-peer `sealed_pq_v1` delivery under `relay_poll_lock`, and unreachable envelopes must
-/// hit bounded negative-cache + transient-strike eviction.
+/// pinned-peer `sealed_pq_v1` delivery under `relay_poll_lock`, and answers from the negative
+/// cache must not evict the unreachable envelopes.
 #[tokio::test]
 async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handshake_or_legit_delivery(
 ) {
@@ -4495,7 +4499,7 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
     );
 
     // 3. Subsequent `Recv` calls hit the 30s negative cache for already-failed tarpit domains
-    //    (zero network delay!) and strike-evict them after 3 transient failures.
+    //    (zero network delay!). A cached failure is no new evidence, so nothing is evicted.
     for _ in 0..3 {
         let _ = bob_client
             .call(&AgentOp::Recv {
@@ -4504,7 +4508,7 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
             .await
             .unwrap();
     }
-    let (remaining_after_strikes, _) = store
+    let (remaining, _) = store
         .list_messages_filtered(
             bob.did.clone(),
             20,
@@ -4515,10 +4519,10 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
         )
         .await
         .unwrap();
-    assert!(
-        remaining_after_strikes.len() < 6,
-        "negative-cached unreachable envelopes must be strike-evicted instead of wedging forever (remaining={})",
-        remaining_after_strikes.len()
+    assert_eq!(
+        remaining.len(),
+        6,
+        "cached failures must not use up the tries of an unread envelope"
     );
 
     tarpit_task.abort();

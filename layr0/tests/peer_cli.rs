@@ -16,7 +16,7 @@ use tokio::process::Command;
 use common::{daemon_with, relay, Host};
 use layr0::agent::ops::{AgentOp, AgentResponse, LivePeer};
 use layr0::agent::policy::{PeerMode, PolicyConfig, PolicyDecision};
-use layr0::agent::socket::AgentClient;
+use layr0::agent::socket::{read_cbor_frame, write_cbor_frame, AgentClient};
 use layr0::agent::{Clock, DaemonHandle};
 use layr0_relay::RelayServer;
 
@@ -544,6 +544,176 @@ async fn expired_and_misdirected_invites_are_refused() {
     assert_eq!(alice.policy().allowed_peers, [bob.did.as_str()]);
 }
 
+/// With a separate user for the daemon, the operator may use `operator.sock` but not `agent.sock`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_who_may_not_use_the_agent_socket_can_answer_an_invite() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let own_uid = std::os::unix::fs::MetadataExt::uid(&alice.dir.path().metadata().unwrap());
+    let policy = format!("{EMPTY_ALLOWLIST}allowed_uids = [{}]\n", own_uid + 1);
+    let bob = net.agent("bob", Some(&policy)).await;
+    let agent_socket = AgentClient::new(bob.daemon.as_ref().unwrap().socket_path());
+    match agent_socket.call(&AgentOp::Status).await.unwrap() {
+        AgentResponse::Error { code, .. } => assert_eq!(code, "unauthorized"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    let invite = alice.invite(&["--as", "bob"]).await;
+    let link = invite["link"].as_str().unwrap();
+    let answer = bob.add(link, &["--as", "alice"]).await;
+    assert_eq!(answer["status"], "answered");
+    assert!(alice.pinned(&bob.did).await);
+    assert!(bob.pinned(&alice.did).await);
+    for agent in [&alice, &bob] {
+        assert_not_on_disk(agent.dir.path(), token(link));
+    }
+}
+
+/// An agent that cannot answer the invite says so before the peer is admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_that_cannot_be_answered_changes_nothing() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let policy = format!(
+        "{EMPTY_ALLOWLIST}allowed_relay_urls = [\"{}\"]\n",
+        net.relay.base_url()
+    );
+    let bob = net.agent("bob", Some(&policy)).await;
+    let invite = alice.invite(&[]).await;
+    let link = invite["link"].as_str().unwrap();
+    let args = ["peer", "add", link, "--as", "alice", "--yes", LOCAL_DID];
+
+    let elsewhere = [&args[..], &["--relay", "http://127.0.0.1:9"]].concat();
+    bob.fails(&elsewhere).await;
+    assert_eq!(bob.read("policy.toml"), policy);
+    assert_eq!(bob.read("aliases.toml"), "");
+
+    // The daemon applies its own blocklist, whatever the caller checked.
+    let entry =
+        json!([{ "did": alice.did, "name": null, "rejected_at": "", "reason": null }]).to_string();
+    std::fs::write(bob.dir.path().join("blocklist.json"), entry).unwrap();
+    let check = AgentOp::AnswerInvite {
+        peer_did: alice.did.clone(),
+        token: None,
+    };
+    match bob.call(check).await {
+        AgentResponse::Error { code, .. } => assert_eq!(code, "peer_blocked"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+/// Answering an invite is one more way to learn that a registered peer's DID was deactivated. Its
+/// old keys must not come back afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_a_deactivated_peer_retires_its_registration() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", None).await;
+    let (gone, active_log) = net.host.deactivated_did();
+    let path = "/agents/gone/did.jsonl".to_string();
+    let deactivated_log = net
+        .host
+        .routes
+        .lock()
+        .insert(path.clone(), active_log.clone())
+        .unwrap();
+    // This registers the peer, although nobody answers.
+    let send = ["send", &gone, "x", LOCAL_DID];
+    let registered = stderr(&alice.output(&send).await);
+    assert!(!registered.contains("webvh_pin_violation"), "{registered}");
+    assert!(alice.live_peer(&gone).await.is_some());
+
+    net.host.routes.lock().insert(path.clone(), deactivated_log);
+    let answer = AgentOp::AnswerInvite {
+        peer_did: gone.clone(),
+        token: None,
+    };
+    match alice.call(answer).await {
+        AgentResponse::Error { code, message } => {
+            assert_eq!(code, "peer_keys_unavailable");
+            assert!(message.contains("deactivated"), "{message}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    net.host.routes.lock().insert(path, active_log);
+    let replayed = stderr(&alice.output(&send).await);
+    assert!(replayed.contains("webvh_pin_violation"), "{replayed}");
+}
+
+/// A daemon that was not restarted after an upgrade does not know `AnswerInvite`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_does_not_know_how_to_answer_changes_nothing() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", Some(EMPTY_ALLOWLIST)).await;
+    let invite = alice.invite(&[]).await;
+    let link = invite["link"].as_str().unwrap();
+
+    // Everything but `AnswerInvite` goes to Bob's daemon.
+    let old = bob.dir.path().join("old.sock");
+    let listener = tokio::net::UnixListener::bind(&old).unwrap();
+    let real = AgentClient::new(bob.daemon.as_ref().unwrap().operator_socket_path());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let request = read_cbor_frame(&mut stream).await.unwrap();
+            let mut answer = Vec::new();
+            match ciborium::from_reader(&request[..]).unwrap() {
+                AgentOp::AnswerInvite { .. } => {
+                    let refusal = AgentResponse::Error {
+                        code: "invalid_op".into(),
+                        message: "unknown variant".into(),
+                    };
+                    ciborium::into_writer(&refusal, &mut answer).unwrap();
+                }
+                _ => answer = real.call_raw_cbor(&request).await.unwrap(),
+            }
+            write_cbor_frame(&mut stream, &answer).await.unwrap();
+        }
+    });
+
+    let socket = old.to_str().unwrap();
+    let mut args = vec!["peer", "add", link, "--yes", LOCAL_DID];
+    args.extend(["--operator-socket", socket]);
+    let err = bob.fails(&args).await;
+    assert!(err.contains("restart `layr0 agent`"), "{err}");
+    assert_eq!(bob.read("policy.toml"), EMPTY_ALLOWLIST);
+}
+
+/// While an invite is open the daemon looks through sealed mail for the answer. Mail from a peer
+/// whose DID host is down must still be there when somebody asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn looking_for_invite_answers_never_drops_unread_mail() {
+    let net = Net::start().await;
+    let bob = net.agent("bob", None).await;
+    let policy = format!(
+        "peer_mode = \"allowlist\"\nallowed_peers = [\"{}\"]\n",
+        bob.did
+    );
+    let mut alice = net.agent("alice", Some(&policy)).await;
+    bob.send(&alice, "unread", true).await;
+
+    let before = net.log_requests("bob");
+    net.host.down.store(true, Ordering::SeqCst);
+    alice.invite(&[]).await;
+    for _ in 0..100 {
+        if net.log_requests("bob") > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(net.log_requests("bob") > before, "no sweep looked");
+    // Several more sweeps follow.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!alice.read("audit.jsonl").contains("unavailable"));
+
+    // A restart forgets that the host was down.
+    net.host.down.store(false, Ordering::SeqCst);
+    alice.stop().await;
+    alice.start().await;
+    let got = alice.wait("20").await.expect("the mail was dropped");
+    assert_eq!(got["message"]["data"]["text"], "unread");
+}
+
 /// The invite is consumed on disk before the peer is pinned. A daemon that stops in between
 /// finishes the pairing when it starts again.
 #[tokio::test(flavor = "multi_thread")]
@@ -643,6 +813,10 @@ async fn only_the_operator_socket_manages_peers() {
         create.clone(),
         AgentOp::ListInvites,
         AgentOp::RevokeInvite { id },
+        AgentOp::AnswerInvite {
+            peer_did: alice.did.clone(),
+            token: None,
+        },
     ] {
         match agent_socket.call(&op).await.unwrap() {
             AgentResponse::Error { code, .. } => assert_eq!(code, "operator_channel_required"),

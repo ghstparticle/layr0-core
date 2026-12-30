@@ -74,6 +74,10 @@ const RELAY_ENVELOPE_JSON_RESERVE: usize = 4 * 1024;
 /// 64 KiB. A message may still be up to the core's `MAX_MESSAGE_BYTES` (16 MiB), the cap the
 /// receiver's `FragmentAssembler` enforces too. The receiver also holds at most 64 MiB of
 /// unfinished messages in total, so several very large ones at once can still be refused.
+///
+/// Such a message is up to 365 relay requests. The receiver keeps an unfinished message while new
+/// packets arrive at least every `FRAGMENT_IDLE_TIMEOUT` (60 seconds), for at most
+/// `MAX_ASSEMBLY_LIFETIME` (5 minutes) in total.
 pub const RELAY_FRAGMENT_BUDGET: usize =
     (MANAGED_RELAY_MAX_PAYLOAD_BYTES - RELAY_ENVELOPE_JSON_RESERVE) / 4 * 3;
 
