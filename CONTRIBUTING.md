@@ -74,6 +74,10 @@ Deployed clients cannot be force-upgraded, so wire formats and cross-language en
 
 Do not modify golden vectors to make a failing test pass. Any intentional protocol change requires a spec update under [`docs/specs/`](docs/specs/) and coordinated cross-repo vector updates.
 
+## Cryptography
+
+Never hand-roll cryptographic primitives or custom protocols. Use the reviewed crates that the workspace already depends on, and the formats it already defines: Wire v2, `sealed-pq-v1`, COSE, and RFC 9421. A feature that seems to need a new handshake, key exchange, or cipher needs a design discussion and a spec under [`docs/specs/`](docs/specs/) before any code.
+
 ## Code Hygiene
 
 - Keep `layr0-core`, `layr0-sdk`, and `layr0-relay` free of `unsafe` code.

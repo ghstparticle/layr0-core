@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use layr0::agent::{AgentDaemon, AgentDaemonConfig, DaemonHandle};
+use layr0::agent::{AgentDaemon, AgentDaemonConfig, Clock, DaemonHandle};
 use layr0::custody::{CustodyIdentity, InitIdentityOptions, StateDirLock};
 use layr0_relay::config::RelayConfig;
 use layr0_relay::RelayServer;
@@ -22,6 +22,8 @@ use layr0_sdk::{AgentCard, WakeMode};
 pub struct Host {
     pub port: u16,
     pub routes: Arc<Mutex<HashMap<String, String>>>,
+    /// Paths requested so far.
+    pub requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl Host {
@@ -30,11 +32,12 @@ impl Host {
         let host = Self {
             port: listener.local_addr().unwrap().port(),
             routes: Arc::default(),
+            requests: Arc::default(),
         };
-        let routes = host.routes.clone();
+        let (routes, requests) = (host.routes.clone(), host.requests.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let routes = routes.clone();
+                let (routes, requests) = (routes.clone(), requests.clone());
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(&mut stream);
                     let mut request = String::new();
@@ -44,6 +47,7 @@ impl Host {
                         line.clear();
                     }
                     let path = request.split(' ').nth(1).unwrap_or_default();
+                    requests.lock().push(path.to_string());
                     let found = routes.lock().get(path).cloned();
                     let status = if found.is_some() { 200 } else { 404 };
                     let body = found.unwrap_or_default();
@@ -103,12 +107,20 @@ impl Host {
     }
 }
 
+// Each test crate compiles its own copy of this module, and not all of them use this.
+#[allow(dead_code)]
 pub async fn daemon(dir: &Path, relay_url: &str) -> DaemonHandle {
+    daemon_with(dir, relay_url, Clock::default()).await
+}
+
+pub async fn daemon_with(dir: &Path, relay_url: &str, clock: Clock) -> DaemonHandle {
     let mut config = AgentDaemonConfig::for_state_dir(dir.to_path_buf());
     config.accept_weak_custody = true;
     config.allow_insecure_local_relay = true;
     config.relay_url = Some(relay_url.to_string());
     config.relay_poll_interval = Duration::from_millis(100);
+    config.tick_interval = Duration::from_millis(100);
+    config.clock = clock;
     let daemon = AgentDaemon::start(config).await.unwrap();
     daemon.spawn_serving().await.unwrap()
 }

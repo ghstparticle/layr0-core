@@ -63,7 +63,7 @@ The next section covers Wire v2, `sealed-pq-v1` and the custody daemon. The [Wir
   | `weak` | `keys.cbor`, mode `0600`, owned by the same user as the agent. Requires `--accept-weak-custody` |
 
   In every level, the X25519 and ML-KEM-768 private keys are in the daemon's memory while it runs.
-- **Limits**: by default any process running as the daemon's user can use `agent.sock`, so it can send and read messages as the agent. `layr0 init` writes `peer_mode = "open"`, which permits any peer; `peer_mode = "allowlist"` permits only the DIDs in `allowed_peers`, and nobody if that list is empty. The hosts for signed HTTP requests and the mailboxes for email delegations are denied until listed in `policy.toml`.
+- **Limits**: by default any process running as the daemon's user can use `agent.sock`, so it can send and read messages as the agent. `layr0 init` writes `peer_mode = "open"`, which permits any peer; `peer_mode = "allowlist"` permits only the DIDs in `allowed_peers`, and nobody if that list is empty. The peers are changed only through `operator.sock` or the file itself, never through `agent.sock` or MCP; in same-user mode, any process of that user can do both. While a [pairing invite](docs/peers.md#what-an-open-invite-exposes) is open, the daemon authenticates a limited number of messages from unlisted senders, which includes fetching their DID logs. The hosts for signed HTTP requests and the mailboxes for email delegations are denied until listed in `policy.toml`.
 
 ## Wire v1 Threat Model (Legacy)
 

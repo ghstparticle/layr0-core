@@ -150,7 +150,7 @@ allowed_peers = ["did:key:z6MkIgnoredArrayTable11111111111111111"]
         for label, sample, expected in valid_corpus:
             with self.subTest(label=label):
                 fb = MOD.parse_policy_toml(sample, force_fallback=True)
-                self.assertEqual(fb, ("allowlist" if expected else "open", expected))
+                self.assertEqual(fb, ("allowlist" if expected else "open", expected, {}))
                 if MOD.tomllib is not None:
                     tl = MOD.parse_policy_toml(sample, force_fallback=False)
                     self.assertEqual(fb, tl)
@@ -212,7 +212,35 @@ allowed_peers = ["did:key:z6MkIgnoredArrayTable11111111111111111"]
             for force_fallback in (True, False):
                 with self.subTest(sample=sample, force_fallback=force_fallback):
                     parsed = MOD.parse_policy_toml(sample, force_fallback=force_fallback)
-                    self.assertEqual(parsed, expected)
+                    self.assertEqual(parsed, (*expected, {}))
+
+    def test_leases_match_the_daemon(self):
+        # The Rust test `policy_vectors_match_the_wake_script_and_the_mcp_server` runs the same file.
+        with open(os.path.join(HERE, "policy_vectors.json"), encoding="utf-8") as handle:
+            vectors = json.load(handle)
+        peer = vectors["peer"]
+        for vector in vectors["cases"]:
+            for force_fallback in (True, False):
+                with self.subTest(name=vector["name"], force_fallback=force_fallback):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = os.path.join(tmp, "policy.toml")
+                        with open(path, "w", encoding="utf-8", newline="") as handle:
+                            handle.write(vector["toml"].replace("PEER", peer))
+
+                        def wakes():
+                            count, _ = MOD.filter_pending_by_policy(
+                                [{"from": peer, "count": 1}],
+                                tmp,
+                                allow_unpinned=True,
+                                force_fallback=force_fallback,
+                                now=vectors["now"],
+                            )
+                            return count == 1
+
+                        if vector["admitted"] is None:
+                            self.assertRaises(MOD.PolicyParseError, wakes)
+                        else:
+                            self.assertEqual(wakes(), vector["admitted"])
 
     def test_bare_cr_on_disk_fails_closed_both_parsers(self):
         raw = (
@@ -380,6 +408,32 @@ class OrcaWakeIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("suppressed unpinned peer", err)
         self.assertEqual(self.wakes(), [])
+
+    def test_expired_lease_stops_wakes_until_it_is_renewed(self):
+        def policy(expires_at, on_expiry):
+            self.write_policy(
+                f'peer_mode = "allowlist"\nallowed_peers = ["{PINNED_DID}"]\n'
+                f'[peer_leases."{PINNED_DID}"]\n'
+                f'expires_at = "{expires_at}"\non_expiry = "{on_expiry}"\n'
+            )
+
+        policy("2020-01-01T00:00:00Z", "deny")
+        self.set_inbox(1, [{"from": PINNED_DID, "count": 1}])
+        code, err = self.run_once(env={"LAYR0_WAKE_ALLOW_UNPINNED": "1"})
+        self.assertEqual(code, 0, err)
+        self.assertIn("lease in policy.toml expired", err)
+        self.assertNotIn(PINNED_DID, err)
+        self.assertEqual(self.wakes(), [])
+
+        policy("2020-01-01T00:00:00Z", "demote")
+        self.set_inbox(2, [{"from": PINNED_DID, "count": 1}])
+        self.run_once()
+        self.assertEqual(len(self.wakes()), 1)
+
+        policy("2999-01-01T00:00:00Z", "deny")
+        self.set_inbox(3, [{"from": PINNED_DID, "count": 1}])
+        self.run_once()
+        self.assertEqual(len(self.wakes()), 2)
 
     def test_empty_allowed_peers_fail_closed_by_default(self):
         self.write_policy("allowed_peers = []\n")

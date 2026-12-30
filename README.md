@@ -47,12 +47,23 @@ cargo build --release --locked -p layr0
 
 #### Choose Who May Message Your Agent
 
-`layr0 init` writes `peer_mode = "open"` to `<state_dir>/policy.toml`, which admits any peer. To admit only peers you name, change both lines and restart `layr0 agent`:
+`layr0 init` writes `peer_mode = "open"` to `<state_dir>/policy.toml`, which admits any peer. To admit only peers you name, pin the first one with `--pin`. A running agent applies it at once:
 
-```toml
-peer_mode = "allowlist"
-allowed_peers = ["did:webvh:<scid>:directory.layr0.dev:agents:<name>"]
+```sh
+layr0 peer add did:webvh:<scid>:directory.layr0.dev:agents:alice --as alice --pin
+layr0 peer add <did> --as contractor --ttl 30d   # refused after 30 days, until renewed
+layr0 peer list
+layr0 peer rm contractor
 ```
+
+Or pair two agents with a link that works once:
+
+```sh
+layr0 peer invite --as bob --qr        # on yours
+layr0 peer add '<link>' --as alice     # on Bob's
+```
+
+See [Peers, leases, and invites](docs/peers.md).
 
 An allowlist with no entries admits nobody. The daemon refuses to start if `peer_mode` is `"open"` while `allowed_peers` has entries, or if it has any other value. A file from an earlier version, without `peer_mode`, keeps its meaning: an allowlist if `allowed_peers` has entries, open if not. `layr0 status --json` reports the mode in force as `peer_mode`.
 

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use layr0_mcp::leases::{OnExpiry, PeerLease, Timestamp};
 use layr0_sdk::agent_card::{Capability, WakeMode};
 
 use crate::agent::policy::PeerMode;
@@ -208,6 +209,44 @@ pub enum AgentOp {
     /// Ask the connected relay which webhook is registered. Requires `operator.sock`.
     WebhookStatus,
 
+    /// Show the peers in force in the running daemon. Requires `operator.sock`.
+    ListPeers,
+
+    /// Apply `peer_mode`, `allowed_peers`, and `peer_leases` from `policy.toml` now, and close the
+    /// sessions of peers that are no longer admitted. Other policy settings keep their values
+    /// until a restart. Requires `operator.sock`.
+    ReloadPeers {
+        /// Also close this peer's session, even if `peer_mode = "open"` still admits it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disconnect: Option<String>,
+    },
+
+    /// Record a one-time invite. The caller makes the token and sends only its hash, so the token
+    /// itself is never in the daemon before the invited peer presents it. Requires
+    /// `operator.sock`.
+    CreateInvite {
+        /// Hex SHA-256 of the 43-character token.
+        token_sha256: String,
+        ttl_secs: u64,
+        /// Local nickname for the peer that redeems the invite.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        /// Only this DID may redeem the invite.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_did: Option<String>,
+        /// Lease granted to the peer, counted from the moment it redeems the invite.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_ttl_secs: Option<u64>,
+        #[serde(default)]
+        on_expiry: OnExpiry,
+    },
+
+    /// List open invites. Requires `operator.sock`.
+    ListInvites,
+
+    /// Cancel an open invite. Requires `operator.sock`.
+    RevokeInvite { id: String },
+
     /// Perform a pre-rotated `did:webvh` log update (key rotation or legacy alias bind).
     /// Requires `operator.sock` + either isolated operator UID or out-of-band `operator_secret`.
     WebvhUpdate {
@@ -342,6 +381,11 @@ impl AgentOp {
                 | Self::SetWebhook { .. }
                 | Self::ClearWebhook
                 | Self::WebhookStatus
+                | Self::ListPeers
+                | Self::ReloadPeers { .. }
+                | Self::CreateInvite { .. }
+                | Self::ListInvites
+                | Self::RevokeInvite { .. }
         )
     }
 
@@ -366,6 +410,11 @@ impl AgentOp {
             Self::SetWebhook { .. } => "set_webhook",
             Self::ClearWebhook => "clear_webhook",
             Self::WebhookStatus => "webhook_status",
+            Self::ListPeers => "list_peers",
+            Self::ReloadPeers { .. } => "reload_peers",
+            Self::CreateInvite { .. } => "create_invite",
+            Self::ListInvites => "list_invites",
+            Self::RevokeInvite { .. } => "revoke_invite",
             Self::WebvhUpdate { .. } => "webvh_update",
             Self::Approve { .. } => "approve",
             Self::SendAuthorized { .. } => "send_authorized",
@@ -434,6 +483,35 @@ pub struct PendingSender {
     pub last_seq: u64,
 }
 
+/// One peer as the running daemon sees it, reported by [`AgentOp::ListPeers`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivePeer {
+    pub did: String,
+    /// Named in `allowed_peers`.
+    pub pinned: bool,
+    /// May exchange messages right now, taking the mode and the lease into account.
+    pub admitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<PeerLease>,
+    /// Has a Wire v2 session.
+    pub session: bool,
+}
+
+/// An open invite. Holds nothing that could redeem it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteInfo {
+    pub id: String,
+    pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub on_expiry: OnExpiry,
+}
+
 /// Typed response envelope returned by `layr0 agent`. Never contains private key material.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -484,6 +562,25 @@ pub enum AgentResponse {
         /// Random 16-byte lowercase hex identifier generated at daemon startup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         daemon_boot_id: Option<String>,
+        /// What the owner should know: expired leases, and (on `operator.sock` only) new pairings.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        owner_notices: Vec<String>,
+    },
+
+    /// Answer to [`AgentOp::ListPeers`] and [`AgentOp::ReloadPeers`].
+    Peers {
+        /// Where the daemon reads `policy.toml`, so that a client can tell it edited another one.
+        state_dir: String,
+        peer_mode: PeerMode,
+        peers: Vec<LivePeer>,
+        /// Peers whose registration and session this request ended.
+        disconnected: Vec<String>,
+        owner_notices: Vec<String>,
+    },
+
+    /// Answer to the invite operations: the invites that were created, listed, or revoked.
+    Invites {
+        invites: Vec<InviteInfo>,
     },
 
     RelayConnected {

@@ -8,7 +8,8 @@
 //!   - `allowed_audiences` (out-of-policy audience parks as `PendingApproval(id)` and fails closed on timeout)
 //!   - `max_ttl_secs` (`<= 86_400` s / 24h for `/email/*`)
 //!   - `bound_from` (`pol` MUST contain a single `["==", ".from", bound_from]`; duplicate `.from` rejected)
-//! - Peer admission: explicit `peer_mode` (`"open"` or `"allowlist"`) plus `allowed_peers`
+//! - Peer admission: explicit `peer_mode` (`"open"` or `"allowlist"`) plus `allowed_peers`, and
+//!   expiring `peer_leases` in either mode
 //! - `SignHttpRequest`: **default-deny** `allowed_http_hosts` allowlist (empty = deny all;
 //!   explicit hostnames or explicit `"*"` opt-in required).
 
@@ -21,7 +22,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use layr0_mcp::leases::{check_peer_settings, OnExpiry, PeerLeases};
 use layr0_sdk::delegation_v2::{normalize_addr_spec, PolicyPredicate};
+
+pub use layr0_mcp::leases::PeerMode;
 
 /// Maximum default delegation TTL (24 hours per R9 / U13).
 pub const MAX_EMAIL_DELEGATION_TTL_SECS: u64 = 86_400;
@@ -55,43 +59,15 @@ pub enum PolicyDecision {
     Denied(String),
 }
 
-/// Who may exchange messages with this daemon (`peer_mode` in `policy.toml`).
-///
-/// Any other string fails to parse, so a typo stops the daemon instead of opening it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PeerMode {
-    /// Every peer DID is admitted. `allowed_peers` must be empty.
-    Open,
-    /// Only DIDs in `allowed_peers` are admitted. An empty list admits nobody.
-    Allowlist,
-}
-
-impl PeerMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Allowlist => "allowlist",
-        }
-    }
-}
-
-impl fmt::Display for PeerMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Comment block written above `peer_mode` in a new `policy.toml`.
-const POLICY_TOML_HEADER: &str = r#"# Layr0 daemon policy. Restart `layr0 agent` after editing.
+const POLICY_TOML_HEADER: &str = r#"# Layr0 daemon policy.
 #
 # peer_mode decides who may exchange messages with this agent:
 #   "open"       Any peer DID. allowed_peers must stay empty.
 #   "allowlist"  Only the DIDs in allowed_peers. An empty list admits nobody.
 #
-# To admit only peers you name, change both lines together:
-#   peer_mode = "allowlist"
-#   allowed_peers = ["did:webvh:<scid>:directory.layr0.dev:agents:<name>"]
+# `layr0 peer add --pin <did>` switches to an allowlist and applies it at once. After editing
+# peers by hand, run `layr0 peer reload`; for other settings, restart `layr0 agent`.
 "#;
 
 /// Daemon policy loaded from `<state_dir>/policy.toml`.
@@ -156,6 +132,10 @@ pub struct PolicyConfig {
     /// Even when `true`, live `did:webvh` fetches and operator `<state_dir>/did_logs/`
     /// ALWAYS take precedence over inline logs, and deactivation ALWAYS wins.
     pub allow_inline_did_logs: bool,
+    /// Expiring leases by peer DID, honoured in both peer modes. A peer without one never
+    /// expires. Last, because TOML tables must follow plain values.
+    #[serde(skip_serializing_if = "PeerLeases::is_empty")]
+    pub peer_leases: PeerLeases,
 }
 
 impl Default for PolicyConfig {
@@ -178,6 +158,7 @@ impl Default for PolicyConfig {
             allow_sealed_fallback: true,
             trusted_owner_roots: Vec::new(),
             allow_inline_did_logs: false,
+            peer_leases: PeerLeases::new(),
         }
     }
 }
@@ -220,20 +201,20 @@ impl PolicyConfig {
         if !mode_was_set && !policy.allowed_peers.is_empty() {
             policy.peer_mode = PeerMode::Allowlist;
         }
-        policy.validate_peer_mode()?;
+        policy.validate_peers()?;
         Ok((policy, mode_was_set))
     }
 
-    /// Refuse `peer_mode = "open"` next to a list of peers that it would silently ignore.
-    fn validate_peer_mode(&self) -> Result<(), String> {
-        if self.peer_mode == PeerMode::Open && !self.allowed_peers.is_empty() {
-            return Err(
-                "peer_mode = \"open\" admits every peer, but allowed_peers is not empty; set \
-                 peer_mode = \"allowlist\" to enforce the list, or empty allowed_peers"
-                    .to_string(),
-            );
-        }
-        Ok(())
+    /// Refuse peer settings that would silently have no effect.
+    fn validate_peers(&self) -> Result<(), String> {
+        check_peer_settings(self.peer_mode, &self.allowed_peers, &self.peer_leases)
+    }
+
+    /// Text of a new `policy.toml`, with the comment block that explains the peer settings.
+    pub(crate) fn render_new(&self) -> Result<String, String> {
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| format!("serialize default policy.toml: {e}"))?;
+        Ok(format!("{POLICY_TOML_HEADER}{body}"))
     }
 
     /// Write `policy.toml` to `state_dir` if it does not yet exist.
@@ -242,10 +223,8 @@ impl PolicyConfig {
         if path.exists() {
             return Ok(());
         }
-        self.validate_peer_mode()?;
-        let body = toml::to_string_pretty(self)
-            .map_err(|e| format!("serialize default policy.toml: {e}"))?;
-        let rendered = format!("{POLICY_TOML_HEADER}{body}");
+        self.validate_peers()?;
+        let rendered = self.render_new()?;
         crate::custody::atomic_write_bytes(&path, rendered.as_bytes(), 0o600)
             .map_err(|e| e.to_string())
     }
@@ -629,11 +608,26 @@ impl PolicyConfig {
         }
     }
 
-    /// Evaluate a peer DID against `peer_mode` and `allowed_peers`, for UDP and relay paths alike.
+    /// [`Self::evaluate_peer_at`] the current time.
+    pub fn evaluate_peer(&self, peer_did: &str) -> PolicyDecision {
+        self.evaluate_peer_at(peer_did, chrono::Utc::now().timestamp())
+    }
+
+    /// Evaluate a peer DID against its lease, `peer_mode`, and `allowed_peers`, for UDP and relay
+    /// paths alike. A lease that expired with `on_expiry = "deny"` refuses the peer in both modes.
     ///
     /// A non-empty `allowed_peers` is always enforced. [`Self::from_toml`] refuses it next to
     /// `peer_mode = "open"`; a policy built in code that way is treated as an allowlist.
-    pub fn evaluate_peer(&self, peer_did: &str) -> PolicyDecision {
+    pub fn evaluate_peer_at(&self, peer_did: &str, now: i64) -> PolicyDecision {
+        if let Some(lease) = self.peer_leases.get(peer_did) {
+            if lease.on_expiry == OnExpiry::Deny && lease.is_expired(now) {
+                return PolicyDecision::Denied(format!(
+                    "the lease of peer DID '{peer_did}' expired at {}; renew it with \
+                     `layr0 peer renew`",
+                    lease.expires_at
+                ));
+            }
+        }
         if self.allowed_peers.is_empty() {
             return match self.peer_mode {
                 PeerMode::Open => PolicyDecision::Allowed,

@@ -20,6 +20,7 @@ use layr0::doctor::run_doctor;
 use layr0::init::{run_init, InitArgs};
 use layr0::mcp::{run_mcp, McpSubcommandArgs};
 use layr0::messaging::{run_ask, run_send, run_wait};
+use layr0::peer::run_peer;
 use layr0::proxy::{spawn_proxy, ProxyConfig};
 use layr0::publish::{run_publish, PublishArgs};
 use layr0::report_bug::run_report_bug;
@@ -208,6 +209,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                     relay_url,
                     relay_transport,
                     daemon_boot_id,
+                    owner_notices,
                     ..
                 }) = client.call(&AgentOp::Status).await
                 {
@@ -235,6 +237,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                                 "relay_url": relay_url,
                                 "relay_transport": relay_transport,
                                 "daemon_boot_id": daemon_boot_id,
+                                "owner_notices": owner_notices,
                             }))?
                         );
                     } else {
@@ -261,6 +264,9 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                         println!("peers={peer_count} pinned_v2={pinned_v2_peers}");
                         if !pending_approvals.is_empty() {
                             println!("pending_approvals={}", pending_approvals.join(", "));
+                        }
+                        for notice in &owner_notices {
+                            println!("notice={}", sanitize_terminal_str(notice));
                         }
                     }
                     return Ok(0);
@@ -544,6 +550,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         Command::Search(args) => run_search(args).await,
         Command::Doctor(args) => run_doctor(args).await,
         Command::ReportBug(args) => run_report_bug(*args).await,
+        Command::Peer { action } => run_peer(action).await,
         Command::Webhook { action } => run_webhook(action).await,
         Command::Upgrade(args) => run_upgrade(args).await,
 

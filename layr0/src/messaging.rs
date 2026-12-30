@@ -261,13 +261,13 @@ pub(crate) fn unexpected(resp: &AgentResponse) -> Box<dyn Error> {
 }
 
 /// A peer that passed validation and the blocklist, registered with the daemon.
-struct OpenPeer {
+pub(crate) struct OpenPeer {
     did: String,
     relay_url: Option<String>,
     key_sources: Value,
 }
 
-async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
+pub(crate) async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
     let peer = daemon.resolve_peer(&args.peer_did)?;
     daemon.refuse_blocked(peer.as_str())?;
     let mut relay_url = daemon.select_relay(args.daemon.relay.as_deref()).await?;
@@ -327,7 +327,7 @@ async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
 }
 
 /// Send the message and return the JSON receipt.
-async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -> CliResult<Value> {
+pub(crate) async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -> CliResult<Value> {
     let op = AgentOp::Send {
         peer_did: peer.did.clone(),
         payload: args.message.clone().into_bytes(),

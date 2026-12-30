@@ -14,6 +14,9 @@ Security defaults:
   `peer_mode = "open"` or a missing `policy.toml` suppresses wakes unless
   `LAYR0_WAKE_ALLOW_UNPINNED=1` is explicitly set for initial bootstrap.
   `peer_mode = "open"` with a non-empty `allowed_peers` is an error, as in the daemon.
+- Never wakes for a peer whose lease in `peer_leases` expired with `on_expiry = "deny"`,
+  even when `LAYR0_WAKE_ALLOW_UNPINNED=1`. After `on_expiry = "demote"` it still wakes: the
+  peer may write, and the woken bot sees its messages marked as untrusted.
   Malformed or non-UTF-8 `policy.toml` ALWAYS fails closed (never advancing `seq`),
   even when `LAYR0_WAKE_ALLOW_UNPINNED=1`.
 - Persists `daemon_id` (preferring `daemon_boot_id` from `layr0 wait --peek --json`,
@@ -39,6 +42,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 try:
     import tomllib  # Python 3.11+
@@ -55,6 +59,14 @@ EXIT_LAYR0_TIMEOUT = 3
 ALLOW_UNPINNED_ENV = "LAYR0_WAKE_ALLOW_UNPINNED"
 PEER_MODE_OPEN = "open"
 PEER_MODE_ALLOWLIST = "allowlist"
+ON_EXPIRY_DENY = "deny"
+ON_EXPIRY_DEMOTE = "demote"
+# RFC 3339 with whole seconds, exactly the subset that `layr0 agent` accepts.
+LEASE_TIME = re.compile(
+    r"(?:19[7-9][0-9]|[2-9][0-9]{3})-[0-9]{2}-[0-9]{2}"
+    r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 SECRET_ENV = (
     "LAYR0_SIGNING_KEY",
     "PROOFNET_SIGNING_KEY",
@@ -185,9 +197,11 @@ class _TomlParser:
         self.n = len(self.text)
         self.pos = 0
         self.root = {}
-        # Track explicitly defined table paths and immutable (inline/dotted) containers.
-        self.defined_tables = set()
-        self.array_tables = set()
+        # Containers by id(). All of them stay reachable from `root` while parsing, so no id
+        # is reused. A table is closed once a header or a dotted key has defined it.
+        self.header_tables = set()
+        self.dotted_tables = set()
+        self.table_arrays = set()
         self.inline_tables = set()
 
     def _eof(self):
@@ -469,6 +483,9 @@ class _TomlParser:
             nxt = cur[seg]
             if not isinstance(nxt, dict) or id(nxt) in self.inline_tables:
                 raise PolicyParseError("cannot extend non-table or inline table with dotted key")
+            if id(nxt) in self.header_tables:
+                raise PolicyParseError("cannot extend a [table] with a dotted key")
+            self.dotted_tables.add(id(nxt))
             cur = nxt
         leaf = keys[-1]
         if leaf in cur:
@@ -476,23 +493,13 @@ class _TomlParser:
         cur[leaf] = value
 
     def _enter_table(self, keys, is_array):
-        path_key = tuple(keys)
-        if is_array:
-            if path_key in self.defined_tables:
-                raise PolicyParseError("cannot redefine table as array-of-tables")
-            self.array_tables.add(path_key)
-        else:
-            if path_key in self.defined_tables or path_key in self.array_tables:
-                raise PolicyParseError("duplicate table header in policy.toml")
-            self.defined_tables.add(path_key)
-
         cur = self.root
         for seg in keys[:-1]:
             if seg not in cur:
                 cur[seg] = {}
             nxt = cur[seg]
             if isinstance(nxt, list):
-                if not nxt or not isinstance(nxt[-1], dict):
+                if id(nxt) not in self.table_arrays:
                     raise PolicyParseError("cannot traverse non-table array in table header")
                 cur = nxt[-1]
             elif isinstance(nxt, dict) and id(nxt) not in self.inline_tables:
@@ -504,17 +511,18 @@ class _TomlParser:
         if is_array:
             if leaf not in cur:
                 cur[leaf] = []
-            if not isinstance(cur[leaf], list):
-                raise PolicyParseError("array-of-tables conflicts with non-array key")
-            new_table = {}
-            cur[leaf].append(new_table)
-            return new_table
-
-        if leaf not in cur:
-            cur[leaf] = {}
-        target = cur[leaf]
-        if not isinstance(target, dict) or id(target) in self.inline_tables:
-            raise PolicyParseError("table header conflicts with existing value")
+                self.table_arrays.add(id(cur[leaf]))
+            if id(cur[leaf]) not in self.table_arrays:
+                raise PolicyParseError("array-of-tables conflicts with existing key")
+            target = {}
+            cur[leaf].append(target)
+        else:
+            target = cur.setdefault(leaf, {})
+            if not isinstance(target, dict) or id(target) in self.inline_tables:
+                raise PolicyParseError("table header conflicts with existing value")
+            if id(target) in self.header_tables or id(target) in self.dotted_tables:
+                raise PolicyParseError("duplicate table in policy.toml")
+        self.header_tables.add(id(target))
         return target
 
     def parse(self):
@@ -558,8 +566,73 @@ def parse_policy_toml_fallback(text):
         raise PolicyParseError("policy.toml nesting exceeds parser depth limit") from err
 
 
+def _is_string(value):
+    return isinstance(value, str)
+
+
+def _is_int_up_to(limit):
+    return lambda value: type(value) is int and 0 <= value <= limit
+
+
+# The other keys of policy.toml. This script does not use them, but `layr0 agent` refuses a file
+# in which one has the wrong type, so this script must refuse it too.
+_LIST_KEYS = {
+    "allowed_uids": _is_int_up_to(2**32 - 1),
+    "allowed_gids": _is_int_up_to(2**32 - 1),
+    "operator_uids": _is_int_up_to(2**32 - 1),
+    "allowed_cmd_prefixes": _is_string,
+    "allowed_audiences": _is_string,
+    "allowed_mailboxes": _is_string,
+    "allowed_http_hosts": _is_string,
+    "allowed_relay_urls": _is_string,
+    "trusted_owner_roots": _is_string,
+}
+_PLAIN_KEYS = {
+    "max_ttl_secs": _is_int_up_to(2**63 - 1),
+    "approval_timeout_secs": _is_int_up_to(2**63 - 1),
+    "bound_from": _is_string,
+    "multimail_service_did": _is_string,
+    "allow_sealed_fallback": lambda value: isinstance(value, bool),
+    "allow_inline_did_logs": lambda value: isinstance(value, bool),
+}
+
+
+def _check_types(data):
+    for key, valid in _LIST_KEYS.items():
+        value = data.get(key, [])
+        if not isinstance(value, list) or not all(valid(item) for item in value):
+            raise PolicyParseError(f"policy.toml {key} has a value of the wrong type")
+    for key, valid in _PLAIN_KEYS.items():
+        if key in data and not valid(data[key]):
+            raise PolicyParseError(f"policy.toml {key} has a value of the wrong type")
+
+
+def _parse_leases(raw):
+    """Return `{did: (expires_at, on_expiry)}` from the `peer_leases` table."""
+    if not isinstance(raw, dict):
+        raise PolicyParseError("policy.toml peer_leases must be a table")
+    leases = {}
+    for did, lease in raw.items():
+        if did[:4].lower() != "did:":
+            raise PolicyParseError("policy.toml peer_leases has a key that is not a DID")
+        if not isinstance(lease, dict) or not set(lease) <= {"expires_at", "on_expiry"}:
+            raise PolicyParseError("policy.toml has a malformed peer_leases entry")
+        expires_at = lease.get("expires_at")
+        on_expiry = lease.get("on_expiry", ON_EXPIRY_DENY)
+        if on_expiry not in (ON_EXPIRY_DENY, ON_EXPIRY_DEMOTE):
+            raise PolicyParseError('policy.toml on_expiry must be "deny" or "demote"')
+        if not isinstance(expires_at, str) or not LEASE_TIME.fullmatch(expires_at):
+            raise PolicyParseError("policy.toml expires_at must be an RFC 3339 string")
+        try:
+            moment = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        except ValueError as err:
+            raise PolicyParseError("policy.toml expires_at is not a real date") from err
+        leases[did] = (moment.timestamp(), on_expiry)
+    return leases
+
+
 def parse_policy_toml(text, force_fallback=False):
-    """Return `(peer_mode, allowed_peers)` from `policy.toml` text.
+    """Return `(peer_mode, allowed_peers, peer_leases)` from `policy.toml` text.
 
     Uses `tomllib` (3.11+) or the stdlib fallback (3.9/3.10). A file without `peer_mode`
     is an allowlist if `allowed_peers` has entries and open if it has none.
@@ -575,23 +648,26 @@ def parse_policy_toml(text, force_fallback=False):
 
     if not isinstance(data, dict):
         raise PolicyParseError("policy.toml root must be a table")
+    _check_types(data)
     raw_peers = data.get("allowed_peers", [])
     if not isinstance(raw_peers, list) or not all(
         isinstance(item, str) and item.strip() for item in raw_peers
     ):
         raise PolicyParseError("policy.toml allowed_peers must be a list of non-empty strings")
+    leases = _parse_leases(data.get("peer_leases", {}))
     if "peer_mode" not in data:
-        return (PEER_MODE_ALLOWLIST if raw_peers else PEER_MODE_OPEN), list(raw_peers)
+        inferred = PEER_MODE_ALLOWLIST if raw_peers else PEER_MODE_OPEN
+        return inferred, list(raw_peers), leases
     peer_mode = data["peer_mode"]
     if peer_mode not in (PEER_MODE_OPEN, PEER_MODE_ALLOWLIST):
         raise PolicyParseError('policy.toml peer_mode must be "open" or "allowlist"')
     if peer_mode == PEER_MODE_OPEN and raw_peers:
         raise PolicyParseError('policy.toml has peer_mode = "open" but allowed_peers is not empty')
-    return peer_mode, list(raw_peers)
+    return peer_mode, list(raw_peers), leases
 
 
 def load_policy(state_dir, force_fallback=False):
-    """Load `(peer_mode, allowed_peers)` from `<state_dir>/policy.toml`.
+    """Load `(peer_mode, allowed_peers, peer_leases)` from `<state_dir>/policy.toml`.
 
     An absent `policy.toml` is open with no peers, as in `layr0 agent`.
     Raises `PolicyParseError` if it is unreadable, non-UTF-8, malformed, or contradictory.
@@ -603,7 +679,7 @@ def load_policy(state_dir, force_fallback=False):
         with open(path, encoding="utf-8", newline="") as handle:
             text = handle.read()
     except FileNotFoundError:
-        return PEER_MODE_OPEN, []
+        return PEER_MODE_OPEN, [], {}
     except UnicodeDecodeError as err:
         raise PolicyParseError(f"non-UTF-8 policy.toml: {err.reason}") from err
     except OSError as err:
@@ -611,7 +687,9 @@ def load_policy(state_dir, force_fallback=False):
     return parse_policy_toml(text, force_fallback=force_fallback)
 
 
-def filter_pending_by_policy(pending, state_dir, allow_unpinned=False, force_fallback=False):
+def filter_pending_by_policy(
+    pending, state_dir, allow_unpinned=False, force_fallback=False, now=None
+):
     """Return `(allowed_count, suppressed_reason_or_None)`.
 
     Fail-closed by default:
@@ -621,8 +699,21 @@ def filter_pending_by_policy(pending, state_dir, allow_unpinned=False, force_fal
       list counts nobody, even if `allow_unpinned=True`.
     - `peer_mode = "open"` -> `(0, "fail-closed: allowed_peers is empty ...")` unless
       `allow_unpinned=True`.
+    - A sender whose lease expired with `on_expiry = "deny"` never counts.
+
+    `now` is the Unix time to judge leases by; tests set it.
     """
-    peer_mode, allowed_peers = load_policy(state_dir, force_fallback=force_fallback)
+    peer_mode, allowed_peers, leases = load_policy(state_dir, force_fallback=force_fallback)
+    now = time.time() if now is None else now
+    denied = {
+        did
+        for did, (expires_at, on_expiry) in leases.items()
+        if on_expiry == ON_EXPIRY_DENY and now >= expires_at
+    }
+    expired = [item for item in pending if item.get("from") in denied]
+    pending = [item for item in pending if item.get("from") not in denied]
+    if expired and not pending:
+        return 0, "suppressed peer(s) whose lease in policy.toml expired"
 
     if peer_mode == PEER_MODE_OPEN:
         if not allow_unpinned:

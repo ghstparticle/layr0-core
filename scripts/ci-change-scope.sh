@@ -29,6 +29,9 @@ else
       # Compared with the output of `layr0 agent print-systemd` by its unit tests.
       examples/systemd/*.service)
         rust_changed=true ;;
+      # Run by layr0/tests/peer_cli.rs.
+      examples/orca-wake/layr0-orca-wake.py|examples/orca-wake/policy_vectors.json)
+        rust_changed=true ;;
       tests/xruntime/*)
         workerd_changed=true ;;
       tests/golden/*)

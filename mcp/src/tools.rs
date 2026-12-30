@@ -396,11 +396,9 @@ pub struct AgentState {
     /// Loaded from `<config_dir>/allowlist.json` at startup. Written back on
     /// `layr0_proceed`, `layr0_promote`, and `layr0_demote`.
     pub allowlist: Vec<AllowlistEntry>,
-    /// DIDs that have already had a trust notice injected in this session.
-    /// Ensures SANDBOX_PROMPT / PROVISIONAL_NOTICE is injected only once per
-    /// peer per session — repeated `layr0_receive` / `layr0_invoke`
-    /// calls don't re-inject.
-    pub notice_injected_peers: HashSet<String>,
+    /// Peers whose trust notice was shown in this session, with the tier it described. Each
+    /// notice is shown once per tier: `refresh_trust` drops the entry when the tier changes.
+    pub(crate) notice_injected_peers: HashMap<String, PeerTrustLevel>,
     /// DIDs promoted to Trusted for the current session. This set is populated
     /// from allowlist entries with Trusted tier at startup, and updated by
     /// layr0_promote / layr0_demote at runtime.
@@ -537,7 +535,7 @@ pub enum TrustTier {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PeerTrustLevel {
+pub(crate) enum PeerTrustLevel {
     Untrusted,
     Provisional,
     Trusted,
@@ -1311,7 +1309,12 @@ pub fn stored_trust_level(did: &str) -> &'static str {
 }
 
 /// Trust level the operator has recorded for `did` in `<state_dir>/allowlist.json`.
+///
+/// An expired lease in `<state_dir>/policy.toml` withholds the recorded trust.
 pub fn stored_trust_level_in(state_dir: &std::path::Path, did: &str) -> &'static str {
+    if crate::leases::lease_withholds_trust(state_dir, did, Utc::now().timestamp()) {
+        return "untrusted";
+    }
     match load_allowlist_at(&state_dir.join("allowlist.json"))
         .iter()
         .find(|e| e.did == did)
@@ -1320,6 +1323,21 @@ pub fn stored_trust_level_in(state_dir: &std::path::Path, did: &str) -> &'static
         Some(e) if e.trust_tier == TrustTier::Trusted => "trusted",
         Some(_) => "provisional",
     }
+}
+
+/// Delete the trust recorded for `did` in `<state_dir>/allowlist.json`, so that a peer the
+/// operator removed, or one that has just paired, starts at `untrusted`. Returns whether there
+/// was any. A running MCP server picks the change up at its next tool call.
+pub fn forget_trust_in(state_dir: &std::path::Path, did: &str) -> Result<bool, String> {
+    let path = state_dir.join("allowlist.json");
+    let mut entries = load_allowlist_at(&path);
+    let before = entries.len();
+    entries.retain(|e| !same_peer(&e.did, did));
+    if entries.len() == before {
+        return Ok(false);
+    }
+    save_allowlist_at(&path, &entries)?;
+    Ok(true)
 }
 
 /// Raw verified `did:webvh` log bundle forwarded to the custody daemon so the daemon
@@ -1728,7 +1746,8 @@ async fn send_sandbox_report(req: SignedDirectoryRequest) {
 }
 
 impl AgentState {
-    /// Build a test-isolated AgentState that does NOT read from disk.
+    /// Build a test-isolated AgentState with a state directory of its own, which does not exist
+    /// until something is saved in it.
     /// `pub(crate)` so other in-crate test modules (e.g. server.rs) can build
     /// an `AppState` without duplicating access to this struct's private
     /// fields (`pending_invoke_replies`, `pending_legacy_invoke_by_peer`).
@@ -1747,7 +1766,7 @@ impl AgentState {
             session_tickets: HashMap::new(),
             session_setup_responded: HashSet::new(),
             allowlist: Vec::new(),
-            notice_injected_peers: HashSet::new(),
+            notice_injected_peers: HashMap::new(),
             graduated_peers: HashSet::new(),
             blocklist: Vec::new(),
             inherited_blocklist: Vec::new(),
@@ -1759,7 +1778,9 @@ impl AgentState {
             webhook_url: None,
             allow_insecure_local_did: false,
             inbound_notices: None,
-            state_dir: None,
+            state_dir: Some(
+                std::env::temp_dir().join(format!("layr0-mcp-state-{}", uuid::Uuid::new_v4())),
+            ),
         }
     }
 
@@ -1846,7 +1867,52 @@ impl AgentState {
         Ok(())
     }
 
+    /// Bring trust up to date with the state directory. Every tool call starts here, because
+    /// the operator edits trust and leases while this server runs.
+    ///
+    /// A notice describes one tier. Once the peer is at another tier the notice no longer
+    /// counts as shown, so a second demotion warns again.
+    fn refresh_trust(&mut self) {
+        self.forget_revoked_trust();
+        let mut noticed = std::mem::take(&mut self.notice_injected_peers);
+        noticed.retain(|did, tier| self.peer_trust_tier(did) == *tier);
+        self.notice_injected_peers = noticed;
+    }
+
+    /// Drop trust that is no longer recorded in `allowlist.json`: `layr0 peer rm` and pairing
+    /// delete records while this server runs. A file that is missing or unreadable records
+    /// nobody. Never adds trust.
+    fn forget_revoked_trust(&mut self) {
+        if self.allowlist.is_empty() && self.graduated_peers.is_empty() {
+            return;
+        }
+        let recorded: HashSet<String> = self
+            .aliases_dir()
+            .map(|dir| load_allowlist_at(&dir.join("allowlist.json")))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.did)
+            .collect();
+        let known = self.allowlist.iter().map(|entry| &entry.did);
+        for did in known.chain(&self.graduated_peers) {
+            if !recorded.contains(did) {
+                self.notice_injected_peers.remove(did);
+            }
+        }
+        self.allowlist.retain(|entry| recorded.contains(&entry.did));
+        self.graduated_peers.retain(|did| recorded.contains(did));
+    }
+
+    fn lease_expired(&self, did: &str) -> bool {
+        self.aliases_dir().is_ok_and(|dir| {
+            crate::leases::lease_withholds_trust(&dir, did, Utc::now().timestamp())
+        })
+    }
+
     fn peer_trust_tier(&self, did: &str) -> PeerTrustLevel {
+        if self.lease_expired(did) {
+            return PeerTrustLevel::Untrusted;
+        }
         if self.graduated_peers.contains(did) {
             return PeerTrustLevel::Trusted;
         }
@@ -2200,7 +2266,7 @@ impl AgentState {
             session_tickets: HashMap::new(),
             session_setup_responded: HashSet::new(),
             allowlist,
-            notice_injected_peers: HashSet::new(),
+            notice_injected_peers: HashMap::new(),
             graduated_peers,
             blocklist,
             inherited_blocklist,
@@ -2708,9 +2774,10 @@ fn inject_trust_notice(
     state: &mut AgentState,
     resp: &mut serde_json::Map<String, Value>,
 ) {
-    match state.peer_trust_tier(did) {
+    let tier = state.peer_trust_tier(did);
+    match tier {
         PeerTrustLevel::Untrusted => {
-            state.notice_injected_peers.insert(did.to_string());
+            state.notice_injected_peers.insert(did.to_string(), tier);
             resp.insert("trust_level".to_string(), json!("untrusted"));
             resp.insert("system_notice".to_string(), json!(SANDBOX_PROMPT));
             resp.insert("sandbox_actions".to_string(), json!({
@@ -2719,7 +2786,7 @@ fn inject_trust_notice(
             }));
         }
         PeerTrustLevel::Provisional => {
-            state.notice_injected_peers.insert(did.to_string());
+            state.notice_injected_peers.insert(did.to_string(), tier);
             resp.insert("trust_level".to_string(), json!("provisional"));
             resp.insert("system_notice".to_string(), json!(PROVISIONAL_NOTICE));
             resp.insert("provisional_actions".to_string(), json!({
@@ -2764,6 +2831,7 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
     // --- Send phase: hold the lock only for the synchronous prepare + send ---
     {
         let mut state = app.agent_state.lock().await;
+        state.refresh_trust();
         if state.is_blocked(&peer_did) {
             return Err("cannot invoke a permanently blocked peer".to_string());
         }
@@ -2826,6 +2894,8 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
         Ok(Ok(msg)) => {
             let response = invoke_response_payload(&msg.payload);
             let mut state = app.agent_state.lock().await;
+            // Trust may have been revoked during the wait.
+            state.refresh_trust();
             let mut result = json!({
                 "status": "completed",
                 "from": msg.from,
@@ -2835,10 +2905,11 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
             });
             annotate_peer_alias(&mut result, &msg.from, &aliases_dir);
 
-            if !state.notice_injected_peers.contains(&msg.from) {
-                match state.peer_trust_tier(&msg.from) {
+            if !state.notice_injected_peers.contains_key(&msg.from) {
+                let tier = state.peer_trust_tier(&msg.from);
+                match tier {
                     PeerTrustLevel::Untrusted => {
-                        state.notice_injected_peers.insert(msg.from.clone());
+                        state.notice_injected_peers.insert(msg.from.clone(), tier);
                         result
                             .as_object_mut()
                             .unwrap()
@@ -2849,7 +2920,7 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
                             .insert("untrusted_peer".to_string(), json!(true));
                     }
                     PeerTrustLevel::Provisional => {
-                        state.notice_injected_peers.insert(msg.from.clone());
+                        state.notice_injected_peers.insert(msg.from.clone(), tier);
                         result
                             .as_object_mut()
                             .unwrap()
@@ -3012,6 +3083,7 @@ pub async fn handle_tool_call(
     args: Value,
     state: &mut AgentState,
 ) -> Result<Value, String> {
+    state.refresh_trust();
     match name {
         "email_list" => handle_email_list(args, state).await,
         "email_read" => handle_email_read(args, state).await,
@@ -3532,16 +3604,17 @@ pub async fn handle_tool_call(
             let mut provisional_senders: Vec<String> = Vec::new();
             for msg in &messages {
                 if let Some(from) = msg.get("from").and_then(|v| v.as_str()) {
-                    if state.notice_injected_peers.contains(from) {
+                    if state.notice_injected_peers.contains_key(from) {
                         continue;
                     }
-                    match state.peer_trust_tier(from) {
+                    let tier = state.peer_trust_tier(from);
+                    match tier {
                         PeerTrustLevel::Untrusted => {
-                            state.notice_injected_peers.insert(from.to_string());
+                            state.notice_injected_peers.insert(from.to_string(), tier);
                             sandboxed_senders.push(from.to_string());
                         }
                         PeerTrustLevel::Provisional => {
-                            state.notice_injected_peers.insert(from.to_string());
+                            state.notice_injected_peers.insert(from.to_string(), tier);
                             provisional_senders.push(from.to_string());
                         }
                         PeerTrustLevel::Trusted => {}
@@ -3578,7 +3651,7 @@ pub async fn handle_tool_call(
                     .peers
                     .iter()
                     .filter(|p| {
-                        !state.notice_injected_peers.contains(&p.did)
+                        !state.notice_injected_peers.contains_key(&p.did)
                             && state.peer_trust_tier(&p.did) == PeerTrustLevel::Untrusted
                     })
                     .map(|p| p.did.clone())
@@ -3587,7 +3660,7 @@ pub async fn handle_tool_call(
                     .peers
                     .iter()
                     .filter(|p| {
-                        !state.notice_injected_peers.contains(&p.did)
+                        !state.notice_injected_peers.contains_key(&p.did)
                             && state.peer_trust_tier(&p.did) == PeerTrustLevel::Provisional
                     })
                     .map(|p| p.did.clone())
@@ -3595,7 +3668,9 @@ pub async fn handle_tool_call(
 
                 if !unnoticed_untrusted.is_empty() {
                     for did in &unnoticed_untrusted {
-                        state.notice_injected_peers.insert(did.clone());
+                        state
+                            .notice_injected_peers
+                            .insert(did.clone(), PeerTrustLevel::Untrusted);
                     }
                     json!({
                         "messages": messages,
@@ -3609,7 +3684,9 @@ pub async fn handle_tool_call(
                     })
                 } else if !unnoticed_provisional.is_empty() {
                     for did in &unnoticed_provisional {
-                        state.notice_injected_peers.insert(did.clone());
+                        state
+                            .notice_injected_peers
+                            .insert(did.clone(), PeerTrustLevel::Provisional);
                     }
                     json!({
                         "messages": messages,
@@ -3651,6 +3728,13 @@ pub async fn handle_tool_call(
                 ));
             }
 
+            if state.lease_expired(peer_did) {
+                return Err(format!(
+                    "the lease of {peer_did} has expired; only the operator can restore trust, \
+                     with `layr0 peer renew`"
+                ));
+            }
+
             // Verify we've actually communicated with this peer
             if !state.peers.iter().any(|p| p.did == peer_did) {
                 return Err(format!(
@@ -3660,7 +3744,7 @@ pub async fn handle_tool_call(
 
             // Verify the peer was in sandbox (warned) — can't graduate someone
             // who was never untrusted
-            if !state.notice_injected_peers.contains(peer_did)
+            if !state.notice_injected_peers.contains_key(peer_did)
                 && state.peer_trust_tier(peer_did) == PeerTrustLevel::Untrusted
             {
                 return Err(format!(
@@ -3699,6 +3783,7 @@ pub async fn handle_tool_call(
             };
 
             state.allowlist.push(entry);
+            state.notice_injected_peers.remove(peer_did);
 
             save_allowlist_at(&aliases_dir.join("allowlist.json"), &state.allowlist)?;
 
@@ -3739,6 +3824,13 @@ pub async fn handle_tool_call(
                 ));
             }
 
+            if state.lease_expired(peer_did) {
+                return Err(format!(
+                    "the lease of {peer_did} has expired; only the operator can restore trust, \
+                     with `layr0 peer renew`"
+                ));
+            }
+
             let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
 
             let entry = state
@@ -3761,6 +3853,7 @@ pub async fn handle_tool_call(
             entry.trust_tier = TrustTier::Trusted;
             entry.promoted_at = Some(now_rfc3339());
             state.graduated_peers.insert(peer_did.to_string());
+            state.notice_injected_peers.remove(peer_did);
             save_allowlist_at(&aliases_dir.join("allowlist.json"), &state.allowlist)?;
 
             tracing::info!(
@@ -3969,7 +4062,7 @@ pub async fn handle_tool_call(
                 .retain(|(d, _)| !same_peer(d, peer_did));
             state
                 .notice_injected_peers
-                .retain(|d| !same_peer(d, peer_did));
+                .retain(|d, _| !same_peer(d, peer_did));
             state.graduated_peers.retain(|d| !same_peer(d, peer_did));
 
             // Drop any remaining inbox messages from this peer
@@ -6377,14 +6470,17 @@ mod tests {
         let peer_did = SigningIdentity::generate().to_did_key();
         let mut state = test_state();
         state.set_state_dir(Some(dir.clone()));
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.clone(),
-            name: Some("blocked-provisional".into()),
-            graduated_at: Some(now_rfc3339()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.clone(),
+                name: Some("blocked-provisional".into()),
+                graduated_at: Some(now_rfc3339()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
         state.inherited_blocklist.push(BlocklistEntry {
             did: peer_did.clone(),
             name: None,
@@ -6456,12 +6552,14 @@ mod tests {
             ("layr0_load_identity", json!({ "signing_key": key })),
         ] {
             let mut state = test_state();
-            let did = "did:key:zOldPeer".to_string();
+            let did = "did:key:zPreviousPeer1".to_string();
             state.peers.push(PeerEntry::new(did.clone(), None, Some(0)));
             state.session_tickets.insert(did.clone(), "ticket".into());
             state.session_setup_responded.insert((did.clone(), 7));
-            state.notice_injected_peers.insert(did.clone());
-            state.graduated_peers.insert(did.clone());
+            state
+                .notice_injected_peers
+                .insert(did.clone(), PeerTrustLevel::Untrusted);
+            allow(&mut state, trusted(&did));
             state.inbox_push(InboxMessage {
                 from: did.clone(),
                 payload: "for the old identity".into(),
@@ -6536,7 +6634,7 @@ mod tests {
             session_tickets: HashMap::new(),
             session_setup_responded: HashSet::new(),
             allowlist: Vec::new(),
-            notice_injected_peers: HashSet::new(),
+            notice_injected_peers: HashMap::new(),
             graduated_peers: HashSet::new(),
             blocklist: Vec::new(),
             inherited_blocklist: Vec::new(),
@@ -6638,11 +6736,29 @@ mod tests {
             .is_err());
     }
 
-    /// Build a test-isolated AgentState that does NOT read from disk.
-    /// Avoids allowlist.json / blocklist.json side effects in sandbox-related tests.
-    /// Delegates to `AgentState::test_state` (shared with server.rs tests).
     fn test_state() -> AgentState {
         AgentState::test_state()
+    }
+
+    /// Give a peer the trust in `entry`, in memory and in `allowlist.json`.
+    fn allow(state: &mut AgentState, entry: AllowlistEntry) {
+        if entry.trust_tier == TrustTier::Trusted {
+            state.graduated_peers.insert(entry.did.clone());
+        }
+        state.allowlist.push(entry);
+        let path = state.aliases_dir().unwrap().join("allowlist.json");
+        save_allowlist_at(&path, &state.allowlist).unwrap();
+    }
+
+    fn trusted(did: &str) -> AllowlistEntry {
+        AllowlistEntry {
+            did: did.to_string(),
+            name: None,
+            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+            trust_tier: TrustTier::Trusted,
+            promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
+            demoted_at: None,
+        }
     }
 
     #[test]
@@ -6706,7 +6822,7 @@ mod tests {
         assert_eq!(untrusted[0].as_str().unwrap(), untrusted_did);
 
         // Peer should now be in notice_injected_peers
-        assert!(state.notice_injected_peers.contains(untrusted_did));
+        assert!(state.notice_injected_peers.contains_key(untrusted_did));
     }
 
     #[tokio::test]
@@ -6742,16 +6858,19 @@ mod tests {
     #[tokio::test]
     async fn receive_injects_provisional_notice_for_allowlisted_peer() {
         let mut state = test_state();
-        let provisional_did = "did:key:zTrusted789";
+        let provisional_did = "did:key:zProvisionaL789";
 
-        state.allowlist.push(AllowlistEntry {
-            did: provisional_did.to_string(),
-            name: Some("provisional-agent".to_string()),
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: provisional_did.to_string(),
+                name: Some("provisional-agent".to_string()),
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
 
         state.inbox_push(InboxMessage {
             from: provisional_did.to_string(),
@@ -6778,15 +6897,17 @@ mod tests {
         let mut state = test_state();
         let trusted_did = "did:key:zTrustedNoNotice";
 
-        state.allowlist.push(AllowlistEntry {
-            did: trusted_did.to_string(),
-            name: Some("trusted-agent".to_string()),
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Trusted,
-            promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
-            demoted_at: None,
-        });
-        state.graduated_peers.insert(trusted_did.to_string());
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: trusted_did.to_string(),
+                name: Some("trusted-agent".to_string()),
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Trusted,
+                promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
+                demoted_at: None,
+            },
+        );
 
         state.inbox_push(InboxMessage {
             from: trusted_did.to_string(),
@@ -6826,7 +6947,9 @@ mod tests {
             Some("test-peer".to_string()),
             Some(1),
         ));
-        state.notice_injected_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         let result = handle_tool_call(
             "layr0_proceed",
@@ -6854,7 +6977,9 @@ mod tests {
         state
             .peers
             .push(PeerEntry::new(peer_did.to_string(), None, Some(2)));
-        state.notice_injected_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         let result = handle_tool_call(
             "layr0_bail",
@@ -6867,7 +6992,7 @@ mod tests {
         assert_eq!(result.get("status").unwrap().as_str().unwrap(), "bailed");
         assert!(!state.peers.iter().any(|p| p.did == peer_did));
         // notice_injected_peers must be cleared so re-contact triggers fresh warning
-        assert!(!state.notice_injected_peers.contains(peer_did));
+        assert!(!state.notice_injected_peers.contains_key(peer_did));
     }
 
     #[tokio::test]
@@ -6902,8 +7027,10 @@ mod tests {
         state
             .peers
             .push(PeerEntry::new(peer_did.to_string(), None, Some(3)));
-        state.notice_injected_peers.insert(peer_did.to_string());
-        state.graduated_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
+        allow(&mut state, trusted(peer_did));
 
         // Now receive from this graduated peer — should NOT warn
         state.inbox_push(InboxMessage {
@@ -6924,14 +7051,17 @@ mod tests {
         let mut state = test_state();
         let peer_did = "did:key:zProvisionaLRepeat";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: None,
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: None,
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
 
         state.inbox_push(InboxMessage {
             from: peer_did.to_string(),
@@ -6969,13 +7099,14 @@ mod tests {
             Some("peer".to_string()),
             Some(4),
         ));
-        state.notice_injected_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         handle_tool_call("layr0_proceed", json!({"peer_did": peer_did}), &mut state)
             .await
             .unwrap();
 
-        state.notice_injected_peers.remove(peer_did);
         state.inbox_push(InboxMessage {
             from: peer_did.to_string(),
             payload: "post proceed".to_string(),
@@ -6992,19 +7123,148 @@ mod tests {
         );
     }
 
+    /// Receive one message from `did` and return the notice that came with it.
+    async fn notice_on_receive(state: &mut AgentState, did: &str) -> Option<String> {
+        state.inbox_push(InboxMessage {
+            from: did.to_string(),
+            payload: "hello".to_string(),
+            received_at: "1000".to_string(),
+            owner_auth: None,
+        });
+        let result = handle_tool_call("layr0_receive", json!({}), state)
+            .await
+            .unwrap();
+        assert_eq!(result["count"], 1);
+        let notice = result["system_notice"].as_str().map(str::to_string);
+        if notice.as_deref() == Some(SANDBOX_PROMPT) {
+            assert_eq!(result["untrusted_peers"], json!([did]));
+        }
+        notice
+    }
+
+    fn write_demote_lease(state: &AgentState, did: &str, expires_at: &str) {
+        let dir = state.aliases_dir().unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let text = format!(
+            "[peer_leases.\"{did}\"]\nexpires_at = \"{expires_at}\"\non_expiry = \"demote\"\n"
+        );
+        fs::write(dir.join("policy.toml"), text).unwrap();
+    }
+
+    const PAST: &str = "2020-01-01T00:00:00Z";
+    const FUTURE: &str = "9999-01-01T00:00:00Z";
+
+    #[tokio::test]
+    async fn a_peer_demoted_by_its_lease_is_announced_as_untrusted_again() {
+        let mut state = test_state();
+        let did = SigningIdentity::generate().to_did_key();
+        state.peers.push(PeerEntry::new(did.clone(), None, Some(1)));
+
+        let warned = Some(SANDBOX_PROMPT.to_string());
+        assert_eq!(notice_on_receive(&mut state, &did).await, warned);
+        assert_eq!(notice_on_receive(&mut state, &did).await, None);
+        for tool in ["layr0_proceed", "layr0_promote"] {
+            handle_tool_call(tool, json!({ "peer_did": did }), &mut state)
+                .await
+                .unwrap();
+            assert!(state.notice_injected_peers.is_empty(), "{tool}");
+        }
+        assert_eq!(notice_on_receive(&mut state, &did).await, None);
+
+        // Every expiry warns once, also after a renewal.
+        for _ in 0..2 {
+            write_demote_lease(&state, &did, PAST);
+            assert_eq!(notice_on_receive(&mut state, &did).await, warned);
+            assert_eq!(notice_on_receive(&mut state, &did).await, None);
+            write_demote_lease(&state, &did, FUTURE);
+            assert_eq!(notice_on_receive(&mut state, &did).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provisional_peer_demoted_by_its_lease_is_announced_as_untrusted() {
+        let mut state = test_state();
+        let did = SigningIdentity::generate().to_did_key();
+        let mut entry = trusted(&did);
+        entry.trust_tier = TrustTier::Provisional;
+        allow(&mut state, entry);
+
+        let provisional = Some(PROVISIONAL_NOTICE.to_string());
+        assert_eq!(notice_on_receive(&mut state, &did).await, provisional);
+        write_demote_lease(&state, &did, PAST);
+        let warned = Some(SANDBOX_PROMPT.to_string());
+        assert_eq!(notice_on_receive(&mut state, &did).await, warned);
+        write_demote_lease(&state, &did, FUTURE);
+        assert_eq!(notice_on_receive(&mut state, &did).await, provisional);
+    }
+
+    #[tokio::test]
+    async fn a_peer_removed_and_paired_again_is_announced_as_untrusted_again() {
+        let mut state = test_state();
+        let did = SigningIdentity::generate().to_did_key();
+        state.peers.push(PeerEntry::new(did.clone(), None, Some(1)));
+        let warned = Some(SANDBOX_PROMPT.to_string());
+        assert_eq!(notice_on_receive(&mut state, &did).await, warned);
+        for tool in ["layr0_proceed", "layr0_promote"] {
+            handle_tool_call(tool, json!({ "peer_did": did }), &mut state)
+                .await
+                .unwrap();
+        }
+
+        // `layr0 peer rm` and pairing both delete the trust record this way.
+        let dir = state.aliases_dir().unwrap();
+        assert_eq!(forget_trust_in(&dir, &did), Ok(true));
+        assert_eq!(notice_on_receive(&mut state, &did).await, warned);
+        assert!(state.graduated_peers.is_empty() && state.allowlist.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_or_breaking_the_allowlist_file_revokes_trust() {
+        for broken in [None, Some("not json")] {
+            let mut state = test_state();
+            let did = SigningIdentity::generate().to_did_key();
+            state.peers.push(PeerEntry::new(did.clone(), None, Some(1)));
+            allow(&mut state, trusted(&did));
+            let ask = json!({ "peer_did": did });
+            let notice = handle_tool_call("layr0_request_notice", ask.clone(), &mut state)
+                .await
+                .unwrap();
+            assert_eq!(notice["trust_level"], "trusted");
+            state
+                .notice_injected_peers
+                .insert(did.clone(), PeerTrustLevel::Trusted);
+
+            let path = state.aliases_dir().unwrap().join("allowlist.json");
+            match broken {
+                Some(text) => fs::write(&path, text).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            state.forget_revoked_trust();
+            assert!(state.allowlist.is_empty() && state.graduated_peers.is_empty());
+            assert!(state.notice_injected_peers.is_empty());
+            let notice = handle_tool_call("layr0_request_notice", ask, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(notice["trust_level"], "untrusted");
+        }
+    }
+
     #[tokio::test]
     async fn promote_provisional_peer_to_trusted() {
         let mut state = test_state();
         let peer_did = "did:key:zPromoteProvisionaL";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: Some("peer".to_string()),
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: Some("peer".to_string()),
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
 
         let result = handle_tool_call("layr0_promote", json!({"peer_did": peer_did}), &mut state)
             .await
@@ -7041,15 +7301,17 @@ mod tests {
         let mut state = test_state();
         let peer_did = "did:key:zALreadyTrustedPeer";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: None,
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Trusted,
-            promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
-            demoted_at: None,
-        });
-        state.graduated_peers.insert(peer_did.to_string());
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: None,
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Trusted,
+                promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
+                demoted_at: None,
+            },
+        );
 
         let result = handle_tool_call("layr0_promote", json!({"peer_did": peer_did}), &mut state)
             .await
@@ -7065,16 +7327,20 @@ mod tests {
         let mut state = test_state();
         let peer_did = "did:key:zDemoteTrustedPeer";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: None,
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Trusted,
-            promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
-            demoted_at: None,
-        });
-        state.graduated_peers.insert(peer_did.to_string());
-        state.notice_injected_peers.insert(peer_did.to_string());
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: None,
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Trusted,
+                promoted_at: Some("2026-01-02T00:00:00Z".to_string()),
+                demoted_at: None,
+            },
+        );
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         let result = handle_tool_call("layr0_demote", json!({"peer_did": peer_did}), &mut state)
             .await
@@ -7087,7 +7353,7 @@ mod tests {
         let entry = state.allowlist.iter().find(|e| e.did == peer_did).unwrap();
         assert_eq!(entry.trust_tier, TrustTier::Provisional);
         assert!(!state.graduated_peers.contains(peer_did));
-        assert!(!state.notice_injected_peers.contains(peer_did));
+        assert!(!state.notice_injected_peers.contains_key(peer_did));
     }
 
     #[tokio::test]
@@ -7095,15 +7361,20 @@ mod tests {
         let mut state = test_state();
         let peer_did = "did:key:zDemoteProvisionaLPeer";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: None,
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
-        state.notice_injected_peers.insert(peer_did.to_string());
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: None,
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         let result = handle_tool_call("layr0_demote", json!({"peer_did": peer_did}), &mut state)
             .await
@@ -7114,7 +7385,7 @@ mod tests {
             "demoted_to_untrusted"
         );
         assert!(!state.allowlist.iter().any(|e| e.did == peer_did));
-        assert!(!state.notice_injected_peers.contains(peer_did));
+        assert!(!state.notice_injected_peers.contains_key(peer_did));
     }
 
     #[tokio::test]
@@ -7135,15 +7406,20 @@ mod tests {
         let mut state = test_state();
         let peer_did = "did:key:zDemoteThenReceive";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: None,
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
-        state.notice_injected_peers.insert(peer_did.to_string());
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: None,
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         handle_tool_call("layr0_demote", json!({"peer_did": peer_did}), &mut state)
             .await
@@ -7177,7 +7453,9 @@ mod tests {
             Some("bad-actor".to_string()),
             Some(99),
         ));
-        state.notice_injected_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         let result = handle_tool_call(
             "layr0_reject",
@@ -7199,15 +7477,17 @@ mod tests {
         let mut state = test_state();
         let peer_did = "did:key:zRejectRemoveALLowList";
 
-        state.allowlist.push(AllowlistEntry {
-            did: peer_did.to_string(),
-            name: Some("was-trusted".to_string()),
-            graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
-            trust_tier: TrustTier::Provisional,
-            promoted_at: None,
-            demoted_at: None,
-        });
-        state.graduated_peers.insert(peer_did.to_string());
+        allow(
+            &mut state,
+            AllowlistEntry {
+                did: peer_did.to_string(),
+                name: Some("was-trusted".to_string()),
+                graduated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            },
+        );
         state
             .peers
             .push(PeerEntry::new(peer_did.to_string(), None, Some(10)));
@@ -7263,7 +7543,9 @@ mod tests {
         state
             .peers
             .push(PeerEntry::new(peer_did.to_string(), None, Some(5)));
-        state.notice_injected_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
 
         let result =
             handle_tool_call("layr0_proceed", json!({"peer_did": peer_did}), &mut state).await;
@@ -7328,7 +7610,9 @@ mod tests {
         state
             .session_setup_responded
             .insert((peer_did.to_string(), 0));
-        state.notice_injected_peers.insert(peer_did.to_string());
+        state
+            .notice_injected_peers
+            .insert(peer_did.to_string(), PeerTrustLevel::Untrusted);
         state.inbox_push(InboxMessage {
             from: peer_did.to_string(),
             payload: "dropped".to_string(),
@@ -7350,7 +7634,7 @@ mod tests {
         assert!(!state
             .session_setup_responded
             .contains(&(peer_did.to_string(), 0)));
-        assert!(!state.notice_injected_peers.contains(peer_did));
+        assert!(!state.notice_injected_peers.contains_key(peer_did));
         assert!(state.inbox.is_empty());
         // But blocklist entry should exist
         assert!(state.is_blocked(peer_did));
@@ -7495,7 +7779,9 @@ mod inbox_budget_regressions {
         state
             .peers
             .push(PeerEntry::new(peer_did.clone(), None, Some(1)));
-        state.notice_injected_peers.insert(peer_did.clone());
+        state
+            .notice_injected_peers
+            .insert(peer_did.clone(), PeerTrustLevel::Untrusted);
         state.inbox_push(InboxMessage {
             from: peer_did.clone(),
             payload: "hello via alias".into(),
@@ -7586,11 +7872,15 @@ mod inbox_budget_regressions {
         server_a
             .peers
             .push(PeerEntry::new(peer_x.clone(), None, None));
-        server_a.notice_injected_peers.insert(peer_x.clone());
+        server_a
+            .notice_injected_peers
+            .insert(peer_x.clone(), PeerTrustLevel::Untrusted);
         server_b
             .peers
             .push(PeerEntry::new(peer_y.clone(), None, None));
-        server_b.notice_injected_peers.insert(peer_y.clone());
+        server_b
+            .notice_injected_peers
+            .insert(peer_y.clone(), PeerTrustLevel::Untrusted);
 
         // Server A rejects P and promotes X to trusted.
         handle_tool_call("layr0_reject", json!({"peer_did": peer_p}), &mut server_a)
@@ -7641,6 +7931,39 @@ mod inbox_budget_regressions {
         );
 
         assert_eq!(stored_trust_level_in(&dir_a, &peer_x), "trusted");
+
+        // An expired lease withholds that trust, and the agent cannot restore it by itself.
+        let lease = |at: &str| {
+            let text = format!("[peer_leases.\"{peer_x}\"]\nexpires_at = \"{at}\"\n");
+            std::fs::write(dir_a.join("policy.toml"), text).unwrap();
+        };
+        let mut leased = restarted_a;
+        lease("2020-01-01T00:00:00Z");
+        assert_eq!(leased.peer_trust_tier(&peer_x), PeerTrustLevel::Untrusted);
+        assert_eq!(stored_trust_level_in(&dir_a, &peer_x), "untrusted");
+        leased
+            .peers
+            .push(PeerEntry::new(peer_x.clone(), None, None));
+        leased
+            .notice_injected_peers
+            .insert(peer_x.clone(), PeerTrustLevel::Untrusted);
+        for tool in ["layr0_proceed", "layr0_promote"] {
+            let err = handle_tool_call(tool, json!({"peer_did": peer_x}), &mut leased)
+                .await
+                .unwrap_err();
+            assert!(err.contains("layr0 peer renew"), "{err}");
+        }
+        std::fs::write(dir_a.join("policy.toml"), "peer_leases = 1").unwrap();
+        assert_eq!(stored_trust_level_in(&dir_a, &peer_x), "untrusted");
+        lease("9999-01-01T00:00:00Z");
+        assert_eq!(stored_trust_level_in(&dir_a, &peer_x), "trusted");
+
+        // Trust deleted on disk is gone from a running server at its next tool call.
+        assert_eq!(leased.peer_trust_tier(&peer_x), PeerTrustLevel::Trusted);
+        assert_eq!(forget_trust_in(&dir_a, &peer_x), Ok(true));
+        assert_eq!(forget_trust_in(&dir_a, &peer_x), Ok(false));
+        let _ = handle_tool_call("layr0_get_peers", json!({}), &mut leased).await;
+        assert_eq!(leased.peer_trust_tier(&peer_x), PeerTrustLevel::Untrusted);
         assert_eq!(stored_trust_level_in(&dir_a, &peer_y), "untrusted");
         assert_eq!(stored_trust_level_in(&dir_b, &peer_y), "trusted");
         assert_eq!(stored_trust_level_in(&dir_b, &peer_x), "untrusted");

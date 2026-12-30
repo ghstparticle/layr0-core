@@ -54,7 +54,14 @@ orca bot tools --bot my-bot
 
 ### Pin allowed peers (`<state_dir>/policy.toml`)
 
-`layr0 init` writes `peer_mode = "open"`, which admits every peer. To admit only peers you name, set `peer_mode = "allowlist"` and list their DIDs under `allowed_peers` in `<state_dir>/policy.toml`:
+`layr0 init` writes `peer_mode = "open"`, which admits every peer. To admit only peers you name, pin the first one with `--pin`:
+
+```sh
+layr0 peer add "did:webvh:<scid>:directory.layr0.dev:agents:partner-bot" \
+  --as partner-bot --pin --state-dir "$LAYR0_STATE_DIR"
+```
+
+The running daemon and the wake script both follow at once. The command writes this to `<state_dir>/policy.toml`:
 
 ```toml
 peer_mode = "allowlist"
@@ -73,10 +80,11 @@ allowed_peers = [
 | not set (older files) | one or more DIDs | same as `"allowlist"` | same as `"allowlist"` |
 | not set (older files) | empty | same as `"open"`, with a warning at startup | same as `"open"` |
 
-Restart `layr0 agent` after editing `policy.toml`. `layr0 status --json` reports the running daemon's mode as `peer_mode`. In allowlist mode:
+If you edit the peers by hand, run `layr0 peer reload`. `layr0 status --json` reports the running daemon's mode as `peer_mode`. In allowlist mode:
 
 - **`layr0 agent` enforces `allowed_peers` fail-closed at the daemon boundary:** inbound UDP packets, relay `session_setup`, Wire v2 `message`, and `sealed_pq_v1` envelopes from any DID not in `allowed_peers` are dropped, ACKed, and audited (`sender denied by allowed_peers`), and `wait --peek` (`WaitInbox`) omits denied senders completely.
 - **`layr0-orca-wake.py` also enforces `allowed_peers` fail-closed:** unpinned peers, an empty allowlist, and malformed or contradictory `policy.toml` files never wake the bot. For initial bootstrap in open mode only, you can temporarily set `LAYR0_WAKE_ALLOW_UNPINNED=1`. That variable does not override an empty allowlist or a malformed file.
+- **Leases:** a peer whose lease ended with `on_expiry = "deny"` is refused by the daemon and never wakes the bot, in either mode. After `demote` it still wakes the bot, and its messages arrive as `untrusted`. See [Peers, leases, and invites](../peers.md), which also covers pairing with a link.
 
 ### `trust_level` vs. `policy.toml` `allowed_peers`
 

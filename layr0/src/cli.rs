@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use layr0_mcp::leases::{parse_duration_secs, OnExpiry, Timestamp};
 use layr0_sdk::WakeMode;
 
 #[derive(Parser, Debug)]
@@ -216,6 +217,15 @@ pub enum Command {
     /// File an opt-in, locally scrubbed, sealed-pq-v1 encrypted bug report or check a report's status
     #[command(name = "report-bug")]
     ReportBug(Box<ReportBugArgs>),
+
+    /// Manage who may message this agent, for how long, and invite new peers
+    ///
+    /// Edits `peer_mode`, `allowed_peers`, and `peer_leases` in policy.toml and applies them to
+    /// the running agent at once. To give a peer a nickname only, use `layr0 alias`.
+    Peer {
+        #[command(subcommand)]
+        action: PeerSubcommand,
+    },
 
     /// Have the relay call a URL when a message arrives, to wake an agent that is not running
     Webhook {
@@ -623,6 +633,139 @@ pub struct ReportBugArgs {
 
     #[command(flatten)]
     pub daemon: DaemonArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PeerSubcommand {
+    /// Pin a peer by DID, or answer the invite link it gave you
+    Add(PeerAddArgs),
+    /// List peers, their trust and leases, and where the running agent differs from policy.toml
+    #[command(alias = "ls")]
+    List {
+        #[command(flatten)]
+        common: PeerCommonArgs,
+    },
+    /// Remove a peer with its lease, aliases, and trust, and close its session
+    Rm {
+        /// Peer DID or alias
+        peer: String,
+        /// Do not ask for confirmation
+        #[arg(long, short = 'y', default_value_t = false)]
+        yes: bool,
+        #[command(flatten)]
+        common: PeerCommonArgs,
+    },
+    /// Give a peer a new lease, or remove its lease so that it never expires
+    #[command(group = clap::ArgGroup::new("until").required(true).args(["ttl", "expires", "clear_expiry"]))]
+    Renew {
+        /// Peer DID or alias
+        peer: String,
+        #[command(flatten)]
+        lease: LeaseArgs,
+        /// Remove the lease
+        #[arg(long, default_value_t = false, conflicts_with = "on_expiry")]
+        clear_expiry: bool,
+        #[command(flatten)]
+        common: PeerCommonArgs,
+    },
+    /// Apply peers that were edited by hand in policy.toml to the running agent
+    Reload {
+        #[command(flatten)]
+        common: PeerCommonArgs,
+    },
+    /// Create a one-time link that lets another agent pair with this one
+    Invite(PeerInviteArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct PeerCommonArgs {
+    /// Operator Unix socket path (default: <state_dir>/operator.sock when --state-dir is set, else $LAYR0_OPERATOR_SOCKET, else <default_state_dir>/operator.sock)
+    #[arg(long)]
+    pub operator_socket: Option<PathBuf>,
+    /// State directory holding policy.toml, aliases.toml, and allowlist.json
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// When a lease ends and what happens then.
+#[derive(Args, Debug)]
+pub struct LeaseArgs {
+    /// Lease duration: 90s, 30m, 24h, 30d, or 2w
+    #[arg(long, value_parser = parse_duration_secs, conflicts_with = "expires")]
+    pub ttl: Option<u64>,
+    /// Lease end as an RFC 3339 time with an offset, such as 2027-01-31T12:00:00Z
+    #[arg(long)]
+    pub expires: Option<Timestamp>,
+    /// What expiry does: `deny` refuses the peer, `demote` makes it untrusted (default: deny, or unchanged on renewal)
+    #[arg(long)]
+    pub on_expiry: Option<OnExpiry>,
+}
+
+#[derive(Args, Debug)]
+pub struct PeerAddArgs {
+    /// Peer DID, alias, or invite link (quote the link: it contains a `#`)
+    pub peer: String,
+    /// Nickname for the peer, stored in aliases.toml
+    #[arg(long = "as", value_name = "ALIAS")]
+    pub alias: Option<String>,
+    #[command(flatten)]
+    pub lease: LeaseArgs,
+    /// If the agent admits everyone, switch it to an allowlist that holds only this peer
+    #[arg(long, default_value_t = false)]
+    pub pin: bool,
+    /// Do not ask for confirmation
+    #[arg(long, short = 'y', default_value_t = false)]
+    pub yes: bool,
+    /// Relay on which to answer an invite. Switches the daemon to it if it is on another one
+    #[arg(long)]
+    pub relay: Option<String>,
+    /// Agent Unix socket on which to answer an invite (default: as for `layr0 send`)
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+    #[command(flatten)]
+    pub common: PeerCommonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct PeerInviteArgs {
+    /// Nickname for the peer that answers, stored in aliases.toml
+    #[arg(long = "as", value_name = "ALIAS")]
+    pub alias: Option<String>,
+    /// Only this peer (did:webvh or alias) may answer
+    #[arg(long = "for", value_name = "DID")]
+    pub bound_did: Option<String>,
+    /// How long the invite stays open: 1m to 30d
+    #[arg(long, value_parser = parse_duration_secs, default_value = "24h")]
+    pub ttl: u64,
+    /// Lease of the new peer, counted from its answer (default: no lease)
+    #[arg(long, value_parser = parse_duration_secs)]
+    pub peer_ttl: Option<u64>,
+    /// What the end of that lease does: `deny` refuses the peer, `demote` makes it untrusted (default: deny)
+    #[arg(long, requires = "peer_ttl")]
+    pub on_expiry: Option<OnExpiry>,
+    /// Also draw the link as a QR code
+    #[arg(long, default_value_t = false, conflicts_with = "json")]
+    pub qr: bool,
+    /// List open invites instead of creating one
+    #[arg(long, default_value_t = false, conflicts_with_all = ["alias", "bound_did", "peer_ttl", "qr", "revoke"])]
+    pub list: bool,
+    /// Cancel the open invite with this id instead of creating one
+    #[arg(long, value_name = "ID", conflicts_with_all = ["alias", "bound_did", "peer_ttl", "qr"])]
+    pub revoke: Option<String>,
+    /// Relay on which to wait for the answer. Switches the daemon to it if it is on another one
+    #[arg(long)]
+    pub relay: Option<String>,
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+    #[command(flatten)]
+    pub common: PeerCommonArgs,
 }
 
 #[derive(Subcommand, Debug)]

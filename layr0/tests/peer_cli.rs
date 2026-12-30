@@ -1,0 +1,946 @@
+//! `layr0 peer` and invites through the real binary, with custody daemons in same-UID mode, a
+//! relay, and a loopback `did:webvh` host.
+
+mod common;
+
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::process::Command;
+
+use common::{daemon_with, relay, Host};
+use layr0::agent::ops::{AgentOp, AgentResponse, LivePeer};
+use layr0::agent::policy::{PeerMode, PolicyConfig, PolicyDecision};
+use layr0::agent::socket::AgentClient;
+use layr0::agent::{Clock, DaemonHandle};
+use layr0_relay::RelayServer;
+
+const LOCAL_DID: &str = "--allow-insecure-local-did";
+const EMPTY_ALLOWLIST: &str = "# keep me\npeer_mode = \"allowlist\"\nallowed_peers = []\n";
+const DAY: i64 = 86_400;
+
+/// Seconds the daemon's lease clock runs ahead of real time.
+#[derive(Clone, Default)]
+struct Ahead(Arc<AtomicI64>);
+
+impl Ahead {
+    fn set(&self, secs: i64) {
+        self.0.store(secs, Ordering::SeqCst);
+    }
+
+    fn clock(&self) -> Clock {
+        let ahead = self.0.clone();
+        Clock::new(move || chrono::Utc::now().timestamp() + ahead.load(Ordering::SeqCst))
+    }
+}
+
+struct Net {
+    host: Host,
+    relay: RelayServer,
+    _relay_dir: TempDir,
+}
+
+struct Agent {
+    dir: TempDir,
+    did: String,
+    relay_url: String,
+    ahead: Ahead,
+    daemon: Option<DaemonHandle>,
+}
+
+impl Net {
+    async fn start() -> Self {
+        let (relay, relay_dir) = relay().await;
+        Self {
+            host: Host::start().await,
+            relay,
+            _relay_dir: relay_dir,
+        }
+    }
+
+    /// An agent with this `policy.toml`, or the default one.
+    async fn agent(&self, name: &str, policy: Option<&str>) -> Agent {
+        let dir = TempDir::new().unwrap();
+        let did = self.host.create_agent(dir.path(), name);
+        if let Some(policy) = policy {
+            std::fs::write(dir.path().join("policy.toml"), policy).unwrap();
+        }
+        let mut agent = Agent {
+            dir,
+            did,
+            relay_url: self.relay.base_url(),
+            ahead: Ahead::default(),
+            daemon: None,
+        };
+        agent.start().await;
+        agent
+    }
+
+    fn log_requests(&self, name: &str) -> usize {
+        let path = format!("/agents/{name}/did.jsonl");
+        let requests = self.host.requests.lock();
+        requests.iter().filter(|p| **p == path).count()
+    }
+}
+
+impl Agent {
+    async fn start(&mut self) {
+        let daemon = daemon_with(self.dir.path(), &self.relay_url, self.ahead.clock()).await;
+        self.daemon = Some(daemon);
+    }
+
+    async fn stop(&mut self) {
+        self.daemon.take().unwrap().shutdown().await;
+    }
+
+    async fn output(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_layr0"))
+            .args(args)
+            .env("LAYR0_STATE_DIR", self.dir.path())
+            .env("HOME", self.dir.path())
+            .env_remove("LAYR0_CONFIG_DIR")
+            .env_remove("LAYR0_AGENT_SOCKET")
+            .env_remove("LAYR0_OPERATOR_SOCKET")
+            .env("LAYR0_DIRECTORY_URL", "http://127.0.0.1:9")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap()
+    }
+
+    /// Run a command that must succeed, and return its stdout as JSON.
+    async fn json(&self, args: &[&str]) -> Value {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let out = self.output(&args).await;
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Run a command that must fail, and return its stderr.
+    async fn fails(&self, args: &[&str]) -> String {
+        let out = self.output(args).await;
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        assert!(out.stdout.is_empty(), "{args:?}");
+        stderr(&out)
+    }
+
+    async fn add(&self, peer: &str, more: &[&str]) -> Value {
+        let mut args = vec!["peer", "add", peer, "--yes", LOCAL_DID];
+        args.extend(more);
+        self.json(&args).await
+    }
+
+    async fn invite(&self, more: &[&str]) -> Value {
+        let mut args = vec!["peer", "invite", LOCAL_DID];
+        args.extend(more);
+        self.json(&args).await
+    }
+
+    async fn send(&self, to: &Agent, message: &str, sealed: bool) {
+        let mut args = vec!["send", &to.did, message, LOCAL_DID];
+        if sealed {
+            args.push("--sealed");
+        }
+        self.json(&args).await;
+    }
+
+    /// The next message, or `None` if none arrives in time.
+    async fn wait(&self, secs: &str) -> Option<Value> {
+        let out = self.output(&["wait", "--json", "--timeout", secs]).await;
+        match out.status.code() {
+            Some(0) => Some(serde_json::from_slice(&out.stdout).unwrap()),
+            Some(3) => None,
+            other => panic!("{other:?}: {}", stderr(&out)),
+        }
+    }
+
+    async fn call(&self, op: AgentOp) -> AgentResponse {
+        let daemon = self.daemon.as_ref().unwrap();
+        let client = AgentClient::new(daemon.operator_socket_path());
+        client.call(&op).await.unwrap()
+    }
+
+    async fn live(&self) -> (PeerMode, Vec<LivePeer>) {
+        match self.call(AgentOp::ListPeers).await {
+            AgentResponse::Peers {
+                peer_mode, peers, ..
+            } => (peer_mode, peers),
+            other => panic!("expected Peers, got {other:?}"),
+        }
+    }
+
+    async fn live_peer(&self, did: &str) -> Option<LivePeer> {
+        self.live().await.1.into_iter().find(|p| p.did == did)
+    }
+
+    /// Wait until `did` is pinned in the running daemon.
+    async fn pinned(&self, did: &str) -> bool {
+        for _ in 0..100 {
+            if self.live_peer(did).await.is_some_and(|p| p.pinned) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    async fn notices(&self) -> Vec<String> {
+        let status = self.json(&["status"]).await;
+        serde_json::from_value(status["owner_notices"].clone()).unwrap()
+    }
+
+    fn policy(&self) -> PolicyConfig {
+        PolicyConfig::load_or_default(self.dir.path()).unwrap()
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+
+    /// Wait until the audit log has `count` lines with `needle`.
+    async fn audited(&self, needle: &str, count: usize) {
+        for _ in 0..100 {
+            if self.read("audit.jsonl").matches(needle).count() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("no {count} x {needle} in {}", self.read("audit.jsonl"));
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn token(link: &str) -> &str {
+    link.rsplit_once('.').unwrap().1
+}
+
+/// No file below `dir` contains `needle`.
+fn assert_not_on_disk(dir: &Path, needle: &str) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_not_on_disk(&path, needle);
+        } else if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            let found = bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes());
+            assert!(!found, "{} holds the secret", path.display());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_pin_is_explicit_and_the_last_removal_never_opens_the_daemon() {
+    let net = Net::start().await;
+    let mut alice = net.agent("alice", None).await;
+    let bob = net.agent("bob", None).await;
+    let carol = net.agent("carol", None).await;
+
+    // Without --pin an open agent stays open, and says so.
+    let added = alice.add(&bob.did, &["--as", "bob"]).await;
+    assert_eq!(added["peer_mode"], "open");
+    assert_eq!(added["pinned"], false);
+    assert_eq!(added["alias"], "bob");
+    assert!(added["warnings"][0].as_str().unwrap().contains("--pin"));
+    carol.send(&alice, "still welcome", true).await;
+    let got = alice.wait("20").await.unwrap();
+    assert_eq!(got["message"]["data"]["text"], "still welcome");
+
+    let added = alice.add("bob", &["--pin"]).await;
+    assert_eq!(added["peer_mode"], "allowlist");
+    assert_eq!(added["pinned"], true);
+    assert!(added["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("every peer not on it is refused"));
+    let (mode, peers) = alice.live().await;
+    assert_eq!(mode, PeerMode::Allowlist);
+    assert!(peers.iter().all(|p| p.did == bob.did));
+
+    let removed = alice.json(&["peer", "rm", "bob", "--yes"]).await;
+    assert_eq!(removed["peer_mode"], "allowlist");
+    assert_eq!(removed["alias"], Value::Null);
+    assert_eq!(alice.live().await, (PeerMode::Allowlist, vec![]));
+    alice.stop().await;
+    alice.start().await;
+    assert_eq!(alice.live().await, (PeerMode::Allowlist, vec![]));
+    let policy = alice.policy();
+    assert_eq!(policy.peer_mode, PeerMode::Allowlist);
+    assert!(policy.allowed_peers.is_empty());
+    for did in [&bob.did, &carol.did] {
+        assert!(matches!(
+            policy.evaluate_peer(did),
+            PolicyDecision::Denied(_)
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_added_peer_is_admitted_at_once_and_wakes_the_bot() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+
+    bob.send(&alice, "too early", true).await;
+    assert!(alice.wait("2").await.is_none());
+
+    let added = alice.add(&bob.did, &["--as", "bob", "--ttl", "30d"]).await;
+    assert_eq!(added["status"], "added");
+    assert_eq!(added["applied"], "now");
+    assert_eq!(added["lease"]["on_expiry"], "deny");
+    assert!(alice.read("policy.toml").starts_with("# keep me\n"));
+    bob.send(&alice, "now", true).await;
+
+    // The wake script reads the same policy.toml.
+    let orca = alice.dir.path().join("fake-orca");
+    std::fs::write(&orca, "#!/bin/sh\necho woken >> \"$0.log\"\n").unwrap();
+    std::fs::set_permissions(&orca, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/orca-wake/layr0-orca-wake.py");
+    let wake = Command::new("python3")
+        .arg(script)
+        .args(["--once", "--cooldown", "0", "--to", "bot:test"])
+        .arg("--state-dir")
+        .arg(alice.dir.path())
+        .arg("--state-file")
+        .arg(alice.dir.path().join("wake/state.json"))
+        .env("LAYR0_BIN", env!("CARGO_BIN_EXE_layr0"))
+        .env("ORCA_BIN", &orca)
+        .env("HOME", alice.dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(wake.status.success(), "{}", stderr(&wake));
+    assert!(stderr(&wake).contains("woke: count=1"), "{}", stderr(&wake));
+    assert_eq!(alice.read("fake-orca.log"), "woken\n");
+
+    let got = alice.wait("20").await.unwrap();
+    assert_eq!(got["message"]["data"]["text"], "now");
+    assert_eq!(got["trust_level"], "untrusted");
+
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(listed["drift"], json!([]));
+    let row = &listed["peers"][0];
+    assert_eq!(row["alias"], "bob");
+    assert_eq!(row["trust"], "untrusted");
+    assert_eq!(row["lease"]["expired"], false);
+    assert_eq!(listed["peers"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_peer_ends_its_live_session() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", None).await;
+    let bob = net.agent("bob", None).await;
+    alice.add(&bob.did, &["--pin"]).await;
+    bob.send(&alice, "one", true).await;
+    alice.send(&bob, "two", true).await;
+    bob.send(&alice, "live", false).await;
+    let mut texts = vec![];
+    for _ in 0..2 {
+        texts.push(alice.wait("20").await.unwrap()["message"]["data"]["text"].clone());
+    }
+    assert!(texts.contains(&json!("live")), "{texts:?}");
+    assert!(alice.live_peer(&bob.did).await.unwrap().session);
+
+    let removed = alice.json(&["peer", "rm", &bob.did, "--yes"]).await;
+    assert_eq!(removed["disconnected"], json!([bob.did]));
+    assert_eq!(alice.live_peer(&bob.did).await, None);
+    let AgentResponse::Status { peer_count, .. } = alice.call(AgentOp::Status).await else {
+        panic!("expected Status");
+    };
+    assert_eq!(peer_count, 0);
+    // Bob still holds his half of the session. It opens nothing any more.
+    let _ = bob.output(&["send", &alice.did, "after", LOCAL_DID]).await;
+    assert!(alice.wait("2").await.is_none());
+
+    let err = alice.fails(&["peer", "rm", &bob.did, "--yes"]).await;
+    assert!(err.contains("is not a peer"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_cost_nothing_unless_an_open_invite_could_be_theirs() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    let mallory = net.agent("mallory", None).await;
+    let eve = net.agent("eve", None).await;
+    // The relay reads a sender's log too, but only when the sender first connects. A receive
+    // settles everything that is waiting before it returns.
+    mallory.send(&alice, "one", true).await;
+    let before = net.log_requests("mallory");
+    assert!(alice.wait("1").await.is_none());
+    alice.audited("sender denied by allowed_peers", 1).await;
+    assert_eq!(net.log_requests("mallory"), before);
+
+    // An invite for Bob changes nothing for Mallory.
+    alice.invite(&["--for", &bob.did]).await;
+    mallory.send(&alice, "two", true).await;
+    assert!(alice.wait("1").await.is_none());
+    assert_eq!(net.log_requests("mallory"), before);
+
+    // With an invite for anyone the daemon looks, but not into an envelope that is too large to
+    // be an answer. Nothing is delivered either way.
+    let invite = alice.invite(&[]).await;
+    eve.send(&alice, &"x".repeat(8 * 1024), true).await;
+    let eve_before = net.log_requests("eve");
+    for text in [
+        "three",
+        r#"{"type":"layr0-pair-accept-v1","token":"guess"}"#,
+    ] {
+        mallory.send(&alice, text, true).await;
+    }
+    alice.audited("invite answer refused", 1).await;
+    assert_eq!(net.log_requests("mallory"), before + 1);
+    assert_eq!(net.log_requests("eve"), eve_before);
+    assert!(alice.wait("2").await.is_none());
+    assert!(!alice.pinned_now(&mallory.did).await);
+    let tips = std::fs::read(alice.dir.path().join("webvh_tips.cbor")).unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&tips).contains("mallory"));
+    let invites = alice.json(&["peer", "invite", "--list"]).await;
+    assert_eq!(invites["invites"].as_array().unwrap().len(), 2);
+
+    let id = invite["id"].as_str().unwrap();
+    alice.json(&["peer", "invite", "--revoke", id]).await;
+    let err = alice.fails(&["peer", "invite", "--revoke", id]).await;
+    assert!(err.contains("no open invite"), "{err}");
+}
+
+impl Agent {
+    async fn pinned_now(&self, did: &str) -> bool {
+        self.live_peer(did).await.is_some_and(|p| p.pinned)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invite_pairs_both_sides_and_works_once() {
+    let net = Net::start().await;
+    let mut alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", Some(EMPTY_ALLOWLIST)).await;
+    let carol = net.agent("carol", Some(EMPTY_ALLOWLIST)).await;
+
+    // Trust from an earlier acquaintance must not come back with the invite.
+    let trusted = |did: &str| json!({ "did": did, "name": null, "trust_tier": "trusted" });
+    let entries = json!([trusted(&bob.did), trusted(&carol.did)]);
+    std::fs::write(alice.dir.path().join("allowlist.json"), entries.to_string()).unwrap();
+
+    let invite = alice
+        .invite(&[
+            "--as",
+            "friend",
+            "--peer-ttl",
+            "7d",
+            "--on-expiry",
+            "demote",
+        ])
+        .await;
+    let link = invite["link"].as_str().unwrap().to_string();
+    assert_eq!(
+        link,
+        format!("https://layr0.dev/pair#{}.{}", alice.did, token(&link))
+    );
+    assert_eq!(token(&link).len(), 43);
+    let mode = std::fs::metadata(alice.dir.path().join("invites.json")).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777,
+        0o600
+    );
+
+    // Both answer at the same time.
+    let more = ["--as", "alice"];
+    let (to_bob, to_carol) = tokio::join!(bob.add(&link, &more), carol.add(&link, &more));
+    for answer in [&to_bob, &to_carol] {
+        assert_eq!(answer["status"], "answered");
+        assert_eq!(answer["pinned"], true);
+    }
+    alice.audited("\"invite_redeem\"", 1).await;
+    assert!(alice.wait("1").await.is_none());
+    let peers = alice.policy().allowed_peers;
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    let (winner, loser) = match peers[0] == bob.did {
+        true => (&bob, &carol),
+        false => (&carol, &bob),
+    };
+    assert_eq!(peers[0], winner.did);
+
+    let listed = alice.json(&["peer", "list"]).await;
+    let row = &listed["peers"][0];
+    assert_eq!(
+        (&row["alias"], &row["trust"], &row["lease"]["on_expiry"]),
+        (&json!("friend"), &json!("untrusted"), &json!("demote"))
+    );
+    let remaining = row["lease"]["remaining_secs"].as_i64().unwrap();
+    assert!((7 * DAY - 120..=7 * DAY).contains(&remaining));
+    let notices = alice.notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    for part in [
+        "friend",
+        winner.did.as_str(),
+        "127.0.0.1:",
+        "untrusted",
+        "demote",
+    ] {
+        assert!(notices[0].contains(part), "{part} in {notices:?}");
+    }
+
+    // The token is spent, also after a restart.
+    alice.stop().await;
+    alice.start().await;
+    alice.invite(&[]).await;
+    loser.add(&link, &[]).await;
+    alice.audited("invite answer refused", 1).await;
+    assert!(!alice.pinned_now(&loser.did).await);
+    assert!(alice.wait("1").await.is_none());
+
+    // The winner can talk to Alice, and Alice to the winner.
+    winner.send(&alice, "hello", true).await;
+    let got = alice.wait("20").await.unwrap();
+    assert_eq!(got["message"]["data"]["text"], "hello");
+    assert_eq!(got["trust_level"], "untrusted");
+    alice.send(winner, "hi", true).await;
+    assert!(winner.wait("20").await.is_some());
+
+    for agent in [&alice, &bob, &carol] {
+        assert_not_on_disk(agent.dir.path(), token(&link));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_and_misdirected_invites_are_refused() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    let carol = net.agent("carol", None).await;
+
+    let for_bob = alice.invite(&["--for", &bob.did, "--ttl", "2h"]).await;
+    let link = for_bob["link"].as_str().unwrap();
+    carol.add(link, &[]).await;
+    assert!(alice.wait("1").await.is_none());
+    assert!(!alice.pinned_now(&carol.did).await);
+
+    alice.ahead.set(2 * 3600 + 1);
+    // A second invite keeps the daemon looking, so the first is refused for its age alone.
+    alice.invite(&[]).await;
+    bob.add(link, &[]).await;
+    alice.audited("invite answer refused", 1).await;
+    assert!(!alice.pinned_now(&bob.did).await);
+
+    alice.ahead.set(0);
+    let for_bob = alice.invite(&["--for", &bob.did]).await;
+    bob.add(for_bob["link"].as_str().unwrap(), &[]).await;
+    assert!(alice.pinned(&bob.did).await);
+    assert_eq!(alice.policy().allowed_peers, [bob.did.as_str()]);
+}
+
+/// The invite is consumed on disk before the peer is pinned. A daemon that stops in between
+/// finishes the pairing when it starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_pairing_is_finished_after_a_restart() {
+    let net = Net::start().await;
+    let mut alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    alice.stop().await;
+    let pairing = json!({
+        "did": bob.did, "alias": "bob", "pinned": false,
+        "paired_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    });
+    let store = json!({ "invites": [], "pairings": [pairing] });
+    std::fs::write(alice.dir.path().join("invites.json"), store.to_string()).unwrap();
+    alice.start().await;
+    assert!(alice.pinned(&bob.did).await);
+
+    // Removing the peer also forgets the pairing.
+    alice.json(&["peer", "rm", "bob", "--yes"]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!alice.pinned_now(&bob.did).await);
+    assert!(alice.notices().await.is_empty());
+}
+
+/// An unfinished pairing waits while the blocklist cannot be read, and is dropped if the owner
+/// blocked the peer in the meantime.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_blocked_before_it_was_pinned_is_not_pinned() {
+    let net = Net::start().await;
+    let mut alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    alice.stop().await;
+    let pairing = json!({
+        "did": bob.did, "pinned": false,
+        "paired_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    });
+    let store = json!({ "invites": [], "pairings": [pairing] });
+    std::fs::write(alice.dir.path().join("invites.json"), store.to_string()).unwrap();
+    let blocklist = alice.dir.path().join("blocklist.json");
+    std::fs::write(&blocklist, "not json").unwrap();
+    alice.start().await;
+    let notices = alice.notices().await;
+    assert!(notices[0].contains("not pinned yet"), "{notices:?}");
+
+    let blocked = json!([{ "did": bob.did, "name": null, "rejected_at": "", "reason": null }]);
+    let new = alice.dir.path().join("blocklist.new");
+    std::fs::write(&new, blocked.to_string()).unwrap();
+    std::fs::rename(&new, &blocklist).unwrap();
+    alice.audited("denied_blocklist", 1).await;
+    assert!(alice.notices().await.is_empty());
+
+    // Unblocking does not bring the spent invite back.
+    std::fs::remove_file(&blocklist).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!alice.pinned_now(&bob.did).await);
+    assert!(alice.policy().allowed_peers.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_peer_that_redeems_an_invite_keeps_its_trust_and_the_notice_says_so() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    alice.add(&bob.did, &[]).await;
+    let trust = json!([{ "did": bob.did, "name": null, "trust_tier": "trusted" }]);
+    std::fs::write(alice.dir.path().join("allowlist.json"), trust.to_string()).unwrap();
+
+    let invite = alice.invite(&[]).await;
+    bob.add(invite["link"].as_str().unwrap(), &[]).await;
+    alice.audited("\"invite_redeem\"", 1).await;
+    let notices = alice.notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("Its trust level is trusted."),
+        "{notices:?}"
+    );
+    assert!(!notices[0].contains("untrusted"), "{notices:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_operator_socket_manages_peers() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", None).await;
+    let agent_socket = AgentClient::new(alice.daemon.as_ref().unwrap().socket_path());
+    let create = AgentOp::CreateInvite {
+        token_sha256: "00".repeat(32),
+        ttl_secs: 3600,
+        alias: None,
+        bound_did: None,
+        peer_ttl_secs: None,
+        on_expiry: Default::default(),
+    };
+    let id = "inv-00000000".to_string();
+    for op in [
+        AgentOp::ListPeers,
+        AgentOp::ReloadPeers { disconnect: None },
+        create.clone(),
+        AgentOp::ListInvites,
+        AgentOp::RevokeInvite { id },
+    ] {
+        match agent_socket.call(&op).await.unwrap() {
+            AgentResponse::Error { code, .. } => assert_eq!(code, "operator_channel_required"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+    assert!(!alice.dir.path().join("invites.json").exists());
+
+    // No more than 16 can be open.
+    for _ in 0..16 {
+        let made = alice.call(create.clone()).await;
+        assert!(matches!(made, AgentResponse::Invites { .. }), "{made:?}");
+    }
+    assert!(matches!(
+        alice.call(create).await,
+        AgentResponse::Error { .. }
+    ));
+
+    let tools = layr0_mcp::tools::tool_list();
+    let tools = tools.as_array().unwrap();
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        for word in [
+            "invite", "pair", "lease", "renew", "peer_add", "peer_rm", "policy",
+        ] {
+            assert!(!name.contains(word), "{name}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_deny_lease_ends_the_session_until_it_is_renewed() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", None).await;
+    let bob = net.agent("bob", None).await;
+    alice
+        .add(&bob.did, &["--pin", "--as", "bob", "--ttl", "30d"])
+        .await;
+    alice.send(&bob, "hello", true).await;
+    assert!(alice.live_peer(&bob.did).await.unwrap().admitted);
+    assert!(alice.notices().await.is_empty());
+
+    alice.ahead.set(30 * DAY);
+    alice.audited("\"peer_evict\"", 1).await;
+    let peer = alice.live_peer(&bob.did).await.unwrap();
+    assert!(peer.pinned && !peer.admitted && !peer.session);
+    bob.send(&alice, "refused", true).await;
+    assert!(alice.wait("2").await.is_none());
+    let notices = alice.notices().await;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("bob") && notices[0].contains("layr0 peer renew"));
+    // Many ticks have passed. The expiry is on record once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let expiries = alice.read("audit.jsonl").matches("\"peer_lease\"").count();
+    assert_eq!(expiries, 1);
+
+    let renewed = alice.json(&["peer", "renew", "bob", "--ttl", "60d"]).await;
+    assert_eq!(renewed["status"], "renewed");
+    assert_eq!(renewed["lease"]["on_expiry"], "deny");
+    assert!(alice.notices().await.is_empty());
+    assert!(alice.live_peer(&bob.did).await.unwrap().admitted);
+    bob.send(&alice, "welcome back", true).await;
+    let got = alice.wait("20").await.unwrap();
+    assert_eq!(got["message"]["data"]["text"], "welcome back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_demote_lease_keeps_the_peer_but_not_its_trust() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    let trusted = json!([{
+        "did": bob.did, "name": null, "trust_tier": "trusted"
+    }]);
+    std::fs::write(alice.dir.path().join("allowlist.json"), trusted.to_string()).unwrap();
+    alice
+        .add(&bob.did, &["--ttl", "1h", "--on-expiry", "demote"])
+        .await;
+    bob.send(&alice, "before", true).await;
+    assert_eq!(alice.wait("20").await.unwrap()["trust_level"], "trusted");
+
+    // `layr0 wait` judges trust by its own clock, so move the lease instead of the clock.
+    let policy = alice.read("policy.toml");
+    let (head, tail) = policy.split_once("expires_at = \"").unwrap();
+    let past = format!("{head}expires_at = \"2026-01-01T00:00:00Z{}", &tail[20..]);
+    std::fs::write(alice.dir.path().join("policy.toml"), past).unwrap();
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(listed["drift"].as_array().unwrap().len(), 1, "{listed}");
+    alice.json(&["peer", "reload"]).await;
+
+    bob.send(&alice, "after", true).await;
+    let got = alice.wait("20").await.unwrap();
+    assert_eq!(got["message"]["data"]["text"], "after");
+    assert_eq!(got["trust_level"], "untrusted");
+    let listed = alice.json(&["peer", "list"]).await;
+    let row = &listed["peers"][0];
+    assert_eq!(
+        (&row["trust"], &row["admitted"], &row["lease"]["expired"]),
+        (&json!("untrusted"), &json!(true), &json!(true))
+    );
+    assert!(alice.notices().await[0].contains("it is untrusted"));
+
+    alice
+        .json(&["peer", "renew", &bob.did, "--clear-expiry"])
+        .await;
+    let listed = alice.json(&["peer", "list"]).await;
+    let row = &listed["peers"][0];
+    assert_eq!(
+        (&row["trust"], &row["lease"]),
+        (&json!("trusted"), &Value::Null)
+    );
+    assert!(alice.notices().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hand_edits_show_as_drift_until_they_are_applied() {
+    let net = Net::start().await;
+    let mut alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    let path = alice.dir.path().join("policy.toml");
+    let edited = format!(
+        "peer_mode = \"allowlist\"\nallowed_peers = [\"{}\"]\n",
+        bob.did
+    );
+    std::fs::write(&path, &edited).unwrap();
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(listed["drift"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["peers"][0]["pinned"], true);
+    assert_eq!(listed["peers"][0]["admitted"], false);
+
+    alice.json(&["peer", "reload"]).await;
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(listed["drift"], json!([]));
+    assert_eq!(listed["peers"][0]["admitted"], true);
+
+    // A broken or missing file leaves the peers in force alone.
+    std::fs::write(&path, "peer_mode = \"opne\"\n").unwrap();
+    alice.fails(&["peer", "reload"]).await;
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(listed["drift"].as_array().unwrap().len(), 1, "{listed}");
+    std::fs::remove_file(&path).unwrap();
+    let err = alice.fails(&["peer", "reload"]).await;
+    assert!(err.contains("is missing"), "{err}");
+    assert_eq!(alice.live().await.0, PeerMode::Allowlist);
+    assert!(alice.pinned_now(&bob.did).await);
+
+    // Without a daemon the file is edited all the same.
+    std::fs::write(&path, &edited).unwrap();
+    alice.stop().await;
+    let removed = alice.json(&["peer", "rm", &bob.did, "--yes"]).await;
+    assert_eq!(removed["applied"], "at_next_start");
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(
+        (&listed["running"], &listed["peers"]),
+        (&json!(false), &json!([]))
+    );
+    let err = alice.fails(&["peer", "invite"]).await;
+    assert!(err.contains("start `layr0 agent`"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsafe_or_unclear_requests_change_nothing() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", None).await;
+    let link = alice.invite(&[]).await["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let missing = bob.did.replace("agents:bob", "agents:nobody");
+    let cases: &[(&[&str], &str)] = &[
+        (&["peer", "add", &bob.did, LOCAL_DID], "pass --yes"),
+        (
+            &["peer", "add", &missing, "--yes", LOCAL_DID],
+            "cannot verify",
+        ),
+        (
+            &["peer", "add", &alice.did, "--yes", LOCAL_DID],
+            "this agent itself",
+        ),
+        (
+            &["peer", "add", &link, "--yes", LOCAL_DID],
+            "your own invite",
+        ),
+        (
+            &["peer", "add", &link[..link.len() - 2], "--yes", LOCAL_DID],
+            "cut off",
+        ),
+        (
+            &[
+                "peer",
+                "add",
+                &bob.did,
+                "--yes",
+                LOCAL_DID,
+                "--expires",
+                "2020-01-01T00:00:00Z",
+            ],
+            "in the past",
+        ),
+        (
+            &[
+                "peer",
+                "add",
+                &bob.did,
+                "--yes",
+                LOCAL_DID,
+                "--on-expiry",
+                "deny",
+            ],
+            "needs --ttl",
+        ),
+        (&["peer", "renew", &bob.did, "--ttl", "1d"], "is not a peer"),
+    ];
+    for (args, reason) in cases {
+        let err = alice.fails(args).await;
+        assert!(err.contains(reason), "{args:?}: {err}");
+        assert!(!err.contains(&token(&link)[..20]), "{err}");
+    }
+    let entry = json!([{ "did": bob.did, "name": null, "rejected_at": "2026-01-01T00:00:00Z", "reason": null }]);
+    std::fs::write(alice.dir.path().join("blocklist.json"), entry.to_string()).unwrap();
+    let err = alice
+        .fails(&["peer", "add", &bob.did, "--yes", LOCAL_DID])
+        .await;
+    assert!(err.contains("blocklist"), "{err}");
+    // An invite does not get past the blocklist either.
+    bob.add(&link, &[]).await;
+    assert!(alice.wait("1").await.is_none());
+    assert_eq!(alice.read("policy.toml"), EMPTY_ALLOWLIST);
+}
+
+/// `examples/orca-wake/test_orca_wake.py` runs the same cases with both of its parsers.
+#[test]
+fn policy_vectors_match_the_wake_script_and_the_mcp_server() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/orca-wake/policy_vectors.json");
+    let vectors: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let peer = vectors["peer"].as_str().unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() > 40);
+    for case in cases {
+        let text = case["toml"].as_str().unwrap().replace("PEER", peer);
+        let admitted = PolicyConfig::from_toml(&text).ok().map(|(policy, _)| {
+            let now = vectors["now"].as_i64().unwrap();
+            policy.evaluate_peer_at(peer, now) == PolicyDecision::Allowed
+        });
+        assert_eq!(json!(admitted), case["admitted"], "{}", case["name"]);
+        let trust_withheld = PolicyConfig::from_toml(&text).map_or(true, |(policy, _)| {
+            let now = vectors["now"].as_i64().unwrap();
+            let lease = policy.peer_leases.get(peer);
+            lease.is_some_and(|lease| lease.is_expired(now))
+        });
+        assert_eq!(
+            json!(trust_withheld),
+            case["trust_withheld"],
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+/// `layr0-mcp` and the wake script each have a list of the keys in `policy.toml`. A key that is
+/// added to `PolicyConfig` alone fails here.
+#[test]
+fn every_policy_key_is_type_checked_by_all_three_readers() {
+    let peer = "did:key:z6MkPeer";
+    let every_key = PolicyConfig {
+        bound_from: Some(String::new()),
+        multimail_service_did: Some(String::new()),
+        peer_leases: [(
+            peer.to_string(),
+            layr0_mcp::leases::PeerLease {
+                expires_at: layr0_mcp::leases::Timestamp(0),
+                on_expiry: Default::default(),
+            },
+        )]
+        .into(),
+        ..PolicyConfig::default()
+    };
+    let keys = serde_json::to_value(every_key).unwrap();
+    let script = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/orca-wake/layr0-orca-wake.py"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for key in keys.as_object().unwrap().keys() {
+        // No key holds a date-time.
+        let text = format!("{key} = 2030-01-01T00:00:00Z\n");
+        assert!(PolicyConfig::from_toml(&text).is_err(), "{key}");
+        std::fs::write(dir.path().join("policy.toml"), text).unwrap();
+        assert!(
+            layr0_mcp::leases::lease_withholds_trust(dir.path(), peer, 0),
+            "{key} is missing in mcp/src/leases.rs"
+        );
+        assert!(
+            script.contains(&format!("\"{key}\"")),
+            "{key} is missing in the wake script"
+        );
+    }
+}

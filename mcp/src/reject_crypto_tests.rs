@@ -1,5 +1,8 @@
 use super::*;
-use crate::tools::{handle_tool_call, AgentState, BlocklistEntry};
+use crate::tools::{
+    forget_trust_in, handle_invoke, handle_tool_call, AgentState, AllowlistEntry, BlocklistEntry,
+    TrustTier,
+};
 use layr0_core::types::OversightMode;
 use layr0_sdk::standalone::StandaloneAgent;
 use serde_json::json;
@@ -142,7 +145,7 @@ async fn assert_retires_sessions(tool: &str, status: &str) {
         assert!(state.peers.is_empty());
         assert!(state.session_tickets.is_empty());
         assert!(state.session_setup_responded.is_empty());
-        assert!(!state.notice_injected_peers.contains(&f.did));
+        assert!(!state.notice_injected_peers.contains_key(&f.did));
         assert!(state.inbox.is_empty());
     }
     let relabelled = "did:key:zUnblockedRelayEnvelope";
@@ -251,4 +254,115 @@ async fn failed_retirement_returns_error_and_retains_blocked_identity_metadata()
     );
     assert!(state.is_blocked(&f.did));
     assert!(state.peers.iter().any(|p| p.did == f.did));
+}
+
+/// Invoke through a loopback relay, answer as the peer, and return the result.
+async fn invoke(f: &Fixture, sent: &tokio::sync::Notify) -> serde_json::Value {
+    invoke_while(f, sent, || {}).await
+}
+
+/// Like `invoke`, and call `meanwhile` before the peer answers.
+async fn invoke_while(
+    f: &Fixture,
+    sent: &tokio::sync::Notify,
+    meanwhile: impl FnOnce(),
+) -> serde_json::Value {
+    let args = json!({ "peer_did": f.did, "command": "ping" });
+    let answer = async {
+        sent.notified().await;
+        meanwhile();
+        let reply = f.remote.prepare_outbound(f.peers[0], b"pong").unwrap();
+        f.deliver(reply.as_bytes(), &f.did).await;
+    };
+    let (result, ()) = tokio::join!(handle_invoke(args, &f.state), answer);
+    let result = result.unwrap();
+    assert_eq!(result["status"], "completed");
+    result
+}
+
+#[tokio::test]
+async fn invoke_sees_revoked_trust_and_warns_again() {
+    use axum::{routing::get, routing::post, Json, Router};
+
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let on_send = Arc::clone(&sent);
+    let app = Router::new().route("/health", get(|| async {})).route(
+        "/v2/send",
+        post(move || async move {
+            on_send.notify_one();
+            Json(json!({ "ok": true, "id": 1 }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    std::env::set_var("LAYR0_ALLOW_INSECURE", "1");
+    let relay = layr0_sdk::ws_relay::WsRelayClient::connect(&url, &SigningIdentity::generate())
+        .await
+        .unwrap();
+
+    let f = Fixture::new(1).await;
+    let dir = {
+        let mut state = f.state.agent_state.lock().await;
+        state.relay = Some(relay);
+        state.aliases_dir().unwrap()
+    };
+    let warned = |result: &serde_json::Value| {
+        let notice = result.get("system_notice").is_some();
+        assert_eq!(notice, result["untrusted_peer"] == true);
+        notice
+    };
+    assert!(warned(&invoke(&f, &sent).await));
+    assert!(!warned(&invoke(&f, &sent).await));
+
+    let trust = [AllowlistEntry {
+        did: f.did.clone(),
+        name: None,
+        graduated_at: None,
+        trust_tier: TrustTier::Trusted,
+        promoted_at: None,
+        demoted_at: None,
+    }];
+    std::fs::create_dir_all(&dir).unwrap();
+    let recorded = serde_json::to_string(&trust).unwrap();
+    let grant = || async {
+        std::fs::write(dir.join("allowlist.json"), &recorded).unwrap();
+        let mut state = f.state.agent_state.lock().await;
+        state.allowlist = trust.to_vec();
+        state.graduated_peers.insert(f.did.clone());
+    };
+    grant().await;
+    assert!(!warned(&invoke(&f, &sent).await));
+
+    // Each expiry of a demote lease warns once, also after a renewal.
+    for (expires_at, expired) in [
+        ("2020", true),
+        ("9999", false),
+        ("2020", true),
+        ("9999", false),
+    ] {
+        let text = format!(
+            "[peer_leases.\"{}\"]\nexpires_at = \"{expires_at}-01-01T00:00:00Z\"\non_expiry = \"demote\"\n",
+            f.did
+        );
+        std::fs::write(dir.join("policy.toml"), text).unwrap();
+        assert_eq!(warned(&invoke(&f, &sent).await), expired, "{expires_at}");
+        assert!(!warned(&invoke(&f, &sent).await));
+    }
+
+    let revoke = || assert_eq!(forget_trust_in(&dir, &f.did), Ok(true));
+    revoke();
+    assert!(warned(&invoke(&f, &sent).await));
+
+    grant().await;
+    assert!(!warned(&invoke(&f, &sent).await));
+    assert!(warned(&invoke_while(&f, &sent, revoke).await));
+
+    // An invoke that is not sent forgets revoked trust too.
+    grant().await;
+    revoke();
+    f.state.agent_state.lock().await.relay = None;
+    let args = json!({ "peer_did": f.did, "command": "ping" });
+    assert!(handle_invoke(args, &f.state).await.is_err());
+    assert!(f.state.agent_state.lock().await.graduated_peers.is_empty());
 }

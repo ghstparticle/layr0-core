@@ -1060,6 +1060,7 @@ async fn post_send_daemon_disconnect_still_reports_sent_with_receipt_error() {
                     trusted_owner_roots: vec![],
                     has_owner_delegation: false,
                     daemon_boot_id: Some("boot-1".to_string()),
+                    owner_notices: Vec::new(),
                 },
                 AgentOp::EnsurePeer { peer_did, .. } => AgentResponse::Connected {
                     peer_did,
@@ -1200,6 +1201,7 @@ async fn failed_send_with_json_preserves_drained_earlier_messages() {
                     trusted_owner_roots: vec![],
                     has_owner_delegation: false,
                     daemon_boot_id: Some("boot-1".to_string()),
+                    owner_notices: Vec::new(),
                 },
                 AgentOp::EnsurePeer { peer_did, .. } => AgentResponse::Connected {
                     peer_did,

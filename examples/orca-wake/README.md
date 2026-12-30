@@ -38,6 +38,7 @@ python3 layr0-orca-wake.py --to <bot-address> --state-dir ~/.config/layr0 --cool
 - **Zero peer text or DIDs in wakes:** The watcher calls `layr0 wait --peek --json` and sends only a message count and fixed instructions — never message text and never sender DIDs.
 - **Explicit reply routing:** The wake body instructs the bot **not** to call `orca orchestration reply` (which would reply to the local watcher) and instead to read with `layr0_receive` / `layr0 wait` and reply with `layr0_send` / `layr0 send`.
 - **Fail-closed `peer_mode` gate:** With `peer_mode = "allowlist"`, only DIDs in `allowed_peers` wake the bot, and an empty list wakes it for nobody. With `peer_mode = "open"`, nothing wakes it unless `LAYR0_WAKE_ALLOW_UNPINNED=1`. A malformed `policy.toml`, an unknown `peer_mode`, or `"open"` next to a non-empty `allowed_peers` is an error and never wakes it.
+- **Leases:** a peer whose lease in `peer_leases` ended with `on_expiry = "deny"` never wakes the bot. [`policy_vectors.json`](policy_vectors.json) holds cases that the daemon's tests and this script's tests both run.
 - **Restart-safe `seq` tracking:** Persists `daemon_id` (preferring `daemon_boot_id` from `layr0 wait --peek --json`, falling back to `agent.sock` `st_dev:st_ino:st_ctime_ns`) and resets `seq=0` on daemon restart or socket drop so a post-restart `seq=1` message is never missed.
 
 ## Test it

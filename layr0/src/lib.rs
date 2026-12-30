@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod init;
 pub mod mcp;
 pub mod messaging;
+pub mod peer;
 pub mod proxy;
 pub mod publish;
 pub mod report_bug;

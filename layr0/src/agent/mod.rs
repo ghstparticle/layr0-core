@@ -8,18 +8,22 @@
 //! - Serves TWO strictly separated Unix domain sockets bound safely under `umask`:
 //!   1. `<state_dir>/agent.sock` ([`SocketChannel::Agent`]): serves `Status` (with
 //!      `pending_approvals` stripped!), `Connect`, `EnsurePeer`, `Send`, `Recv`, `RecvFrom`,
-//!      `WaitInbox`, `SignHttpRequest`, `IssueDelegation`, and `SignCard`. **Rejects** `Approve`, `WebvhUpdate`
-//!      and the relay webhook ops with `operator_channel_required`!
+//!      `WaitInbox`, `SignHttpRequest`, `IssueDelegation`, and `SignCard`. **Rejects** `Approve`, `WebvhUpdate`,
+//!      the relay webhook ops, and the peer and invite ops with `operator_channel_required`!
 //!   2. `<state_dir>/operator.sock` ([`SocketChannel::Operator`], mode `0600`):
 //!      authorized exclusively for `operator_uids` (disjoint from `allowed_uids`),
-//!      serving `Status` (with full `pending_approvals`), `Approve`, `WebvhUpdate`, and the webhook ops.
+//!      serving `Status` (with full `pending_approvals`), `Approve`, `WebvhUpdate`, and the webhook, peer, and
+//!      invite ops.
 
 pub mod approval_nonce;
 pub mod audit;
 mod inbox;
+pub mod invites;
 pub mod ops;
 pub mod owner_auth;
+mod peers;
 pub mod policy;
+pub mod policy_edit;
 pub mod relay_http;
 mod relay_ws;
 pub mod sealed_replay;
@@ -97,7 +101,7 @@ use crate::agent::owner_auth::{
     parse_strict_approval_json, prefilter_approval_for_resolution,
     prefilter_delegation_chain_for_resolution, try_decode_authorized_message_v1,
 };
-use crate::agent::policy::{ApprovalId, ApprovalRegistry, PolicyConfig, PolicyDecision};
+use crate::agent::policy::{ApprovalId, ApprovalRegistry, PeerMode, PolicyConfig, PolicyDecision};
 use crate::agent::relay_http::{
     BatchAckResult, DaemonRelayClient, RelayClientError, WebhookRequest, MAX_RELAY_ACK_BATCH,
     MAX_RELAY_POLL_BATCH,
@@ -427,6 +431,35 @@ pub struct AgentDaemonConfig {
     /// Additional trusted human-owner root `did:webvh` DIDs merged into `policy.trusted_owner_roots`
     /// on startup (default empty = fail-closed when verifying delegations/approvals).
     pub trusted_owner_roots: Vec<String>,
+    /// Time source for peer leases and invites.
+    pub clock: Clock,
+}
+
+/// Time source for peer leases and invites, in Unix seconds. Tests replace it to pass an expiry
+/// without sleeping. Everything else in the daemon uses the system clock.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> i64 + Send + Sync>);
+
+impl Clock {
+    pub fn new(now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now))
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.0)()
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new(|| Utc::now().timestamp())
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock(..)")
+    }
 }
 
 impl AgentDaemonConfig {
@@ -455,6 +488,7 @@ impl AgentDaemonConfig {
             relay_ws_reconnect_max: DEFAULT_RELAY_WS_RECONNECT_MAX,
             relay_ws_ping_interval: DEFAULT_RELAY_WS_PING_INTERVAL,
             trusted_owner_roots: Vec::new(),
+            clock: Clock::default(),
         }
     }
 }
@@ -543,6 +577,28 @@ enum DidFetchFailure {
 enum WebvhApplyError {
     PinViolation(String),
     PersistenceFailed(String),
+}
+
+/// Audit reason for mail from a peer that is not admitted.
+const DENIED_SENDER: &str = "sender denied by allowed_peers";
+/// Audit reason for an answer to an invite that matches no open invite. The sender learns nothing.
+const REFUSED_ANSWER: &str = "invite answer refused";
+
+/// Why a `sealed_pq_v1` envelope is being opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SealedPurpose {
+    /// A receive: stage the message for the inbox.
+    Deliver,
+    /// The background look for answers to open invites. Ordinary mail is left on the relay.
+    InviteSweep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SealedOutcome {
+    /// Nothing more to do with this envelope for this purpose.
+    Settled,
+    /// Not acknowledged; look at it again later.
+    Deferred,
 }
 
 struct StagedSealedEnvelope {
@@ -1016,7 +1072,18 @@ pub struct AgentDaemon {
     cookies: CookieManager,
     udp: Arc<UdpSocket>,
     listen_addr: SocketAddr,
+    /// Settings fixed at startup. Its peer settings are emptied: `peer_policy` holds those.
     policy: PolicyConfig,
+    /// `peer_mode`, `allowed_peers`, and `peer_leases` in force. Use [`AgentDaemon::evaluate_peer`].
+    peer_policy: parking_lot::RwLock<PolicyConfig>,
+    /// Held while `peer_policy` is read from disk and installed, so that an older read can never
+    /// replace a newer one.
+    peer_reload_lock: Mutex<()>,
+    /// Expired leases already reported, by DID and expiry time.
+    reported_leases: Mutex<HashSet<(String, i64)>>,
+    invites: Mutex<invites::InviteStore>,
+    invite_sweep: Mutex<invites::InviteSweep>,
+    clock: Clock,
     approvals: ApprovalRegistry,
     audit: AuditLog,
     daemon_uid: u32,
@@ -1179,7 +1246,10 @@ impl AgentDaemon {
         for entry in restored_peers {
             // P1-4: Enforce current `policy.allowed_peers` when restoring persisted peers
             // from `peers.cbor` so revoking a peer + restarting blocks both UDP and relay paths.
-            if !matches!(policy.evaluate_peer(&entry.did), PolicyDecision::Allowed) {
+            if !matches!(
+                policy.evaluate_peer_at(&entry.did, config.clock.now()),
+                PolicyDecision::Allowed
+            ) {
                 let safe_did = sanitize_audit_token(&entry.did, 160);
                 tracing::warn!(
                     peer_did = %safe_did,
@@ -1327,6 +1397,13 @@ impl AgentDaemon {
             );
         }
 
+        let invites = invites::InviteStore::load(&config.state_dir);
+        let peer_policy = policy.clone();
+        // Code that consults the wrong copy denies everyone instead of using stale peers.
+        policy.peer_mode = PeerMode::Allowlist;
+        policy.allowed_peers.clear();
+        policy.peer_leases.clear();
+
         let (operator_relay_url, initial_relay_client) = match config.relay_url {
             Some(ref raw_url) => {
                 let (client, _status) =
@@ -1356,6 +1433,12 @@ impl AgentDaemon {
             udp: Arc::new(udp),
             listen_addr,
             policy,
+            peer_policy: parking_lot::RwLock::new(peer_policy),
+            peer_reload_lock: Mutex::new(()),
+            reported_leases: Mutex::default(),
+            invites: Mutex::new(invites),
+            invite_sweep: Mutex::default(),
+            clock: config.clock,
             approvals: ApprovalRegistry::new(),
             audit,
             daemon_uid,
@@ -1765,7 +1848,8 @@ impl AgentDaemon {
                     continue;
                 }
                 let has_work_interest = !relay_daemon.peers_by_did.lock().is_empty()
-                    || relay_daemon.wait_inbox_waiters.load(Ordering::Acquire) > 0;
+                    || relay_daemon.wait_inbox_waiters.load(Ordering::Acquire) > 0
+                    || relay_daemon.has_open_invites();
                 if relay_daemon.current_relay_client().is_some() && has_work_interest {
                     if woken_by_ws_push {
                         last_ws_push_poll_at = Some(Instant::now());
@@ -1775,6 +1859,10 @@ impl AgentDaemon {
                     // NEVER decrypt/record-replay/ACK `type=sealed_pq_v1` here — sealed envelopes
                     // use persisted custody keys and remain durable on the relay across daemon
                     // restarts until explicitly consumed by `AgentOp::Recv`!
+                    // The one exception is an answer to an open invite, handled by the sweep.
+                    if let Err(e) = relay_daemon.sweep_invites().await {
+                        tracing::debug!(error = %e, "invite sweep failed");
+                    }
                     match relay_daemon.poll_relay_inbox(true, None, None).await {
                         Ok(outcome) if outcome.rate_limited => {
                             relay_daemon.clear_complete_combined_poll();
@@ -2064,12 +2152,19 @@ impl AgentDaemon {
         Ok(())
     }
 
+    /// Apply the peer settings in force now, including leases.
+    pub(super) fn evaluate_peer(&self, peer_did: &str) -> PolicyDecision {
+        self.peer_policy
+            .read()
+            .evaluate_peer_at(peer_did, self.clock.now())
+    }
+
     /// Resolve the DID that owns an authenticated session and apply the
     /// per-peer policy. A session with no known DID, or whose DID is denied,
     /// is retired and `None` is returned: the caller must drop the packet.
     fn authorize_session_peer(&self, peer_id: PeerId, src: SocketAddr) -> Option<String> {
         let (reason, denied_did) = match self.peer_did_for_id(peer_id) {
-            Some(did) if matches!(self.policy.evaluate_peer(&did), PolicyDecision::Allowed) => {
+            Some(did) if matches!(self.evaluate_peer(&did), PolicyDecision::Allowed) => {
                 return Some(did);
             }
             Some(did) => ("peer denied by allowed_peers", Some(did)),
@@ -2148,6 +2243,8 @@ impl AgentDaemon {
     }
 
     async fn run_session_tick(&self) {
+        self.finish_pairings();
+        self.enforce_leases();
         let actions = self.session_manager.tick();
         for (peer_id, action) in actions {
             match action {
@@ -2230,6 +2327,10 @@ impl AgentDaemon {
         }
         match PacketType::try_from(raw[0]) {
             Ok(PacketType::HandshakeInitPQ) => {
+                // The next tick would end these registrations; do not answer until then.
+                if self.has_registered_peer_to_deny() {
+                    self.enforce_leases();
+                }
                 match self.v2_peer_dir.dispatch_inbound_init(
                     &self.session_manager,
                     &self.cookies,
@@ -2520,7 +2621,7 @@ impl AgentDaemon {
                     pending_approvals,
                     protocol_version: crate::agent::ops::SOCKET_PROTOCOL_VERSION,
                     session_id,
-                    peer_mode: Some(self.policy.peer_mode),
+                    peer_mode: Some(self.peer_policy.read().peer_mode),
                     allowed_mailboxes: self.policy.allowed_mailboxes.clone(),
                     multimail_service_did: self.policy.multimail_service_did.clone(),
                     relay_url: self.current_relay_url(),
@@ -2528,6 +2629,7 @@ impl AgentDaemon {
                     trusted_owner_roots: self.policy.trusted_owner_roots.clone(),
                     has_owner_delegation: has_local_owner_delegation(self.state_dir()),
                     daemon_boot_id: Some(self.boot_id.clone()),
+                    owner_notices: self.owner_notices(channel),
                 };
                 let _ = self
                     .audit
@@ -3034,6 +3136,29 @@ impl AgentDaemon {
                     .await
             }
 
+            AgentOp::ListPeers => self.op_list_peers(creds),
+            AgentOp::ReloadPeers { disconnect } => self.op_reload_peers(creds, disconnect),
+            AgentOp::CreateInvite {
+                token_sha256,
+                ttl_secs,
+                alias,
+                bound_did,
+                peer_ttl_secs,
+                on_expiry,
+            } => {
+                let new = invites::NewInvite {
+                    token_sha256,
+                    ttl_secs,
+                    alias,
+                    bound_did,
+                    peer_ttl_secs,
+                    on_expiry,
+                };
+                self.op_create_invite(creds, new).await
+            }
+            AgentOp::ListInvites => self.op_list_invites(creds),
+            AgentOp::RevokeInvite { id } => self.op_revoke_invite(creds, &id),
+
             AgentOp::WebvhUpdate {
                 action,
                 operator_secret,
@@ -3370,10 +3495,7 @@ impl AgentDaemon {
             for m in q.drain(..) {
                 // Defense-in-depth: never deliver a queued message from a peer denied by
                 // policy.allowed_peers.
-                if !matches!(
-                    self.policy.evaluate_peer(&m.from_did),
-                    PolicyDecision::Allowed
-                ) {
+                if !matches!(self.evaluate_peer(&m.from_did), PolicyDecision::Allowed) {
                     let _ = self.audit.record(
                         creds.pid,
                         creds.uid,
@@ -3423,7 +3545,7 @@ impl AgentDaemon {
         peer_mldsa65_pub_b64: Option<String>,
         peer_webvh_log: Option<WebvhLogBundle>,
     ) -> AgentResponse {
-        match self.policy.evaluate_peer(&peer_did) {
+        match self.evaluate_peer(&peer_did) {
             PolicyDecision::Allowed => {}
             PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } => {
                 let _ = self.audit.record(
@@ -4149,7 +4271,7 @@ impl AgentDaemon {
         payload: Vec<u8>,
         sealed: Option<bool>,
     ) -> AgentResponse {
-        match self.policy.evaluate_peer(&peer_did) {
+        match self.evaluate_peer(&peer_did) {
             PolicyDecision::Allowed => {}
             PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } => {
                 let _ =
@@ -5050,6 +5172,7 @@ impl AgentDaemon {
                             &mut page_acks,
                             &mut staged_sealed,
                             &mut sealed_fetch_state,
+                            SealedPurpose::Deliver,
                         )
                         .await;
                         if page_acks.len() + staged_sealed.len() >= MAX_RELAY_ACK_BATCH {
@@ -5596,6 +5719,7 @@ impl AgentDaemon {
                             &mut page_acks,
                             &mut staged_sealed,
                             did_fetch_state,
+                            SealedPurpose::Deliver,
                         )
                         .await;
                     }
@@ -5790,10 +5914,7 @@ impl AgentDaemon {
             }
         };
 
-        if !matches!(
-            self.policy.evaluate_peer(&env.from),
-            PolicyDecision::Allowed
-        ) {
+        if !matches!(self.evaluate_peer(&env.from), PolicyDecision::Allowed) {
             self.record_relay_poison(&env.id, &env.from, "sender denied by allowed_peers");
             Self::push_pending_ack(pending_acks, env.id.clone());
             return false;
@@ -6039,10 +6160,7 @@ impl AgentDaemon {
         env: &crate::agent::relay_http::RelayInboxEnvelope,
         pending_acks: &mut Vec<String>,
     ) -> bool {
-        if !matches!(
-            self.policy.evaluate_peer(&env.from),
-            PolicyDecision::Allowed
-        ) {
+        if !matches!(self.evaluate_peer(&env.from), PolicyDecision::Allowed) {
             self.record_relay_poison(&env.id, &env.from, "sender denied by allowed_peers");
             Self::push_pending_ack(pending_acks, env.id.clone());
             return false;
@@ -6160,21 +6278,102 @@ impl AgentDaemon {
         }
     }
 
+    /// Durably record an authenticated unpinned `did:webvh` sender's verified log tip in
+    /// `webvh_tips.cbor`. Called ONLY AFTER signature verification succeeds — on BOTH cache misses
+    /// AND cache hits — and serialized under `peers_persist_lock` with an inside-lock quarantine
+    /// recheck (P2 #5), so a retry after a transient tip-write failure can NEVER deliver without
+    /// first committing the sender's rollback floor to disk!
+    fn record_sender_tip(
+        &self,
+        env: &crate::agent::relay_http::RelayInboxEnvelope,
+        version_ids: &[String],
+        pending_acks: &mut Vec<String>,
+    ) -> Result<(), SealedOutcome> {
+        let persist_res = {
+            let _persist_guard = self.peers_persist_lock.lock();
+            if self.persistence_quarantined.load(Ordering::SeqCst) {
+                Err(WebvhTipError::PersistenceFailed(
+                    "daemon persistence state is quarantined after post-rename sync failure"
+                        .to_string(),
+                ))
+            } else {
+                let protected_dids: HashSet<String> =
+                    self.peers_by_did.lock().keys().cloned().collect();
+                let res = self.webvh_tips.check_and_persist(
+                    self.state_dir(),
+                    &env.from,
+                    version_ids,
+                    TipUpdateOptions::default(),
+                    &protected_dids,
+                );
+                if matches!(res, Err(WebvhTipError::PostRenameSyncFailed(_))) {
+                    self.persistence_quarantined.store(true, Ordering::SeqCst);
+                }
+                res
+            }
+        };
+        match persist_res {
+            Ok(_) => Ok(()),
+            Err(WebvhTipError::PinViolation(_)) => {
+                self.sender_key_cache.lock().remove(&env.from);
+                self.record_relay_poison(
+                    &env.id,
+                    &env.from,
+                    "sealed_pq_v1 sender did:webvh rollback or forked history rejected",
+                );
+                Self::push_pending_ack(pending_acks, env.id.clone());
+                Err(SealedOutcome::Settled)
+            }
+            Err(WebvhTipError::PersistenceFailed(e)) => {
+                tracing::error!(
+                    from = %sanitize_audit_token(&env.from, 160),
+                    error = %sanitize_audit_token(&e, 200),
+                    "failed to persist authenticated did:webvh tip; leaving sealed envelope unacked for retry"
+                );
+                Err(SealedOutcome::Deferred)
+            }
+            Err(WebvhTipError::PostRenameSyncFailed(e)) => {
+                tracing::error!(
+                    from = %sanitize_audit_token(&env.from, 160),
+                    error = %sanitize_audit_token(&e, 200),
+                    "post-rename fsync failed for webvh_tips.cbor; quarantining persistence and leaving sealed envelope unacked"
+                );
+                Err(SealedOutcome::Deferred)
+            }
+        }
+    }
+
     async fn process_relay_sealed_envelope(
         &self,
         env: &crate::agent::relay_http::RelayInboxEnvelope,
         pending_acks: &mut Vec<String>,
         staged_sealed: &mut Vec<StagedSealedEnvelope>,
         did_fetch_state: &mut PollDidFetchState,
-    ) -> bool {
-        // 1. Enforce allowed_peers policy before touching payload or network.
-        if !matches!(
-            self.policy.evaluate_peer(&env.from),
-            PolicyDecision::Allowed
-        ) {
-            self.record_relay_poison(&env.id, &env.from, "sender denied by allowed_peers");
-            Self::push_pending_ack(pending_acks, env.id.clone());
-            return false;
+        purpose: SealedPurpose,
+    ) -> SealedOutcome {
+        // 1. Enforce allowed_peers policy before touching payload or network. The only way past
+        //    it is an open invite that this sender could redeem, and only the rate-limited sweep
+        //    looks into such an envelope. A receive leaves it on the relay for the sweep.
+        let admitted = matches!(self.evaluate_peer(&env.from), PolicyDecision::Allowed);
+        if !admitted {
+            if !self.may_redeem_invite(&env.from) {
+                self.record_relay_poison(&env.id, &env.from, DENIED_SENDER);
+                Self::push_pending_ack(pending_acks, env.id.clone());
+                return SealedOutcome::Settled;
+            }
+            if purpose == SealedPurpose::Deliver {
+                return SealedOutcome::Deferred;
+            }
+        }
+        if purpose == SealedPurpose::InviteSweep
+            && env.payload.len() > invites::MAX_PAIR_ACCEPT_B64_LEN
+        {
+            // Too large to be an answer to an invite.
+            if !admitted {
+                self.record_relay_poison(&env.id, &env.from, DENIED_SENDER);
+                Self::push_pending_ack(pending_acks, env.id.clone());
+            }
+            return SealedOutcome::Settled;
         }
 
         // 2. Bounded base64 + CBOR decode (never reflect untrusted relay/sender bytes).
@@ -6183,14 +6382,14 @@ impl AgentDaemon {
         if trimmed.is_empty() || trimmed.len() > max_b64_len {
             self.record_relay_poison(&env.id, &env.from, "sealed_pq_v1 payload out of bounds");
             Self::push_pending_ack(pending_acks, env.id.clone());
-            return false;
+            return SealedOutcome::Settled;
         }
         let raw = match BASE64_STANDARD.decode(trimmed) {
             Ok(b) if !b.is_empty() => b,
             _ => {
                 self.record_relay_poison(&env.id, &env.from, "invalid base64 sealed_pq_v1");
                 Self::push_pending_ack(pending_acks, env.id.clone());
-                return false;
+                return SealedOutcome::Settled;
             }
         };
         let sealed = match SealedEnvelopeV1::from_cbor(&raw) {
@@ -6198,7 +6397,7 @@ impl AgentDaemon {
             Err(_) => {
                 self.record_relay_poison(&env.id, &env.from, "malformed sealed_pq_v1 envelope");
                 Self::push_pending_ack(pending_acks, env.id.clone());
-                return false;
+                return SealedOutcome::Settled;
             }
         };
 
@@ -6210,7 +6409,7 @@ impl AgentDaemon {
                 "sealed_pq_v1 inner sender_did does not match relay sender",
             );
             Self::push_pending_ack(pending_acks, env.id.clone());
-            return false;
+            return SealedOutcome::Settled;
         }
         let self_did = self.identity.read().await.did().to_string();
         if sealed.recipient_did != self_did {
@@ -6220,7 +6419,28 @@ impl AgentDaemon {
                 "sealed_pq_v1 recipient_did does not match local identity",
             );
             Self::push_pending_ack(pending_acks, env.id.clone());
-            return false;
+            return SealedOutcome::Settled;
+        }
+
+        // Strangers cost a DID fetch and a decryption each, so they share a small budget. Only
+        // the sweep gets here with one.
+        if !admitted {
+            match self.claim_invite_check(&env.from) {
+                invites::Claim::Granted => {}
+                invites::Claim::Exhausted => return SealedOutcome::Deferred,
+                // Its earlier envelopes used up its share. One that is waiting for the sender's
+                // DID host to answer keeps waiting.
+                invites::Claim::SenderExhausted
+                    if self.sealed_transient_strikes.lock().contains_key(&env.id) =>
+                {
+                    return SealedOutcome::Deferred;
+                }
+                invites::Claim::SenderExhausted => {
+                    self.record_relay_poison(&env.id, &env.from, DENIED_SENDER);
+                    Self::push_pending_ack(pending_acks, env.id.clone());
+                    return SealedOutcome::Settled;
+                }
+            }
         }
 
         // 4. Obtain sender's trusted ML-DSA-65 public key(s): pinned peer key first,
@@ -6253,12 +6473,17 @@ impl AgentDaemon {
                         self.sealed_transient_strikes.lock().remove(&env.id);
                         self.record_relay_poison(&env.id, &env.from, reason);
                         Self::push_pending_ack(pending_acks, env.id.clone());
-                        return false;
+                        return SealedOutcome::Settled;
                     }
                     SenderKeyResolution::DeferredBudget => {
                         // Per-poll remote DID fetch budget exhausted; leave un-acked without
                         // burning strikes so other peers and handshakes are never starved (P1-2).
-                        return false;
+                        // The queue reserves fetches for the next receive, so the sweep, which
+                        // also sees strangers, stays out of it.
+                        if purpose == SealedPurpose::Deliver {
+                            self.deferred_did_fetches.lock().push_back(env.from.clone());
+                        }
+                        return SealedOutcome::Deferred;
                     }
                     SenderKeyResolution::TransientUnavailable
                     | SenderKeyResolution::TransientCached
@@ -6343,7 +6568,7 @@ impl AgentDaemon {
                                 "transient did:webvh resolution failure for sealed_pq_v1 sender; leaving un-acked"
                             );
                         }
-                        return false;
+                        return SealedOutcome::Deferred;
                     }
                 }
             }
@@ -6380,65 +6605,16 @@ impl AgentDaemon {
         if !verified {
             self.record_relay_poison(&env.id, &env.from, last_reason);
             Self::push_pending_ack(pending_acks, env.id.clone());
-            return false;
+            return SealedOutcome::Settled;
         }
 
-        // 5b. Durably record the authenticated unpinned `did:webvh` sender's verified log tip
-        //     into `webvh_tips.cbor` ONLY AFTER signature verification succeeds — on BOTH cache
-        //     misses AND cache hits — serialized under `peers_persist_lock` with an inside-lock
-        //     quarantine recheck (P2 #5) so a retry after a transient tip-write failure can NEVER
-        //     deliver without first committing the sender's rollback floor to disk!
-        if let Some(version_ids) = pending_tip_version_ids {
-            let persist_res = {
-                let _persist_guard = self.peers_persist_lock.lock();
-                if self.persistence_quarantined.load(Ordering::SeqCst) {
-                    Err(WebvhTipError::PersistenceFailed(
-                        "daemon persistence state is quarantined after post-rename sync failure"
-                            .to_string(),
-                    ))
-                } else {
-                    let protected_dids: HashSet<String> =
-                        self.peers_by_did.lock().keys().cloned().collect();
-                    let res = self.webvh_tips.check_and_persist(
-                        self.state_dir(),
-                        &env.from,
-                        &version_ids,
-                        TipUpdateOptions::default(),
-                        &protected_dids,
-                    );
-                    if matches!(res, Err(WebvhTipError::PostRenameSyncFailed(_))) {
-                        self.persistence_quarantined.store(true, Ordering::SeqCst);
-                    }
-                    res
-                }
-            };
-            match persist_res {
-                Ok(_) => {}
-                Err(WebvhTipError::PinViolation(_)) => {
-                    self.sender_key_cache.lock().remove(&env.from);
-                    self.record_relay_poison(
-                        &env.id,
-                        &env.from,
-                        "sealed_pq_v1 sender did:webvh rollback or forked history rejected",
-                    );
-                    Self::push_pending_ack(pending_acks, env.id.clone());
-                    return false;
-                }
-                Err(WebvhTipError::PersistenceFailed(e)) => {
-                    tracing::error!(
-                        from = %sanitize_audit_token(&env.from, 160),
-                        error = %sanitize_audit_token(&e, 200),
-                        "failed to persist authenticated did:webvh tip; leaving sealed envelope unacked for retry"
-                    );
-                    return false;
-                }
-                Err(WebvhTipError::PostRenameSyncFailed(e)) => {
-                    tracing::error!(
-                        from = %sanitize_audit_token(&env.from, 160),
-                        error = %sanitize_audit_token(&e, 200),
-                        "post-rename fsync failed for webvh_tips.cbor; quarantining persistence and leaving sealed envelope unacked"
-                    );
-                    return false;
+        // 5b. Durably record the sender's log tip. For a stranger this waits until the token has
+        //     matched, so that strangers cannot fill `webvh_tips.cbor`.
+        let mut unrecorded_tip = pending_tip_version_ids;
+        if admitted {
+            if let Some(version_ids) = unrecorded_tip.take() {
+                if let Err(outcome) = self.record_sender_tip(env, &version_ids, pending_acks) {
+                    return outcome;
                 }
             }
         }
@@ -6455,7 +6631,7 @@ impl AgentDaemon {
         if is_replay {
             self.record_relay_sealed_replay(&env.id, &env.from, &sealed.msg_id);
             Self::push_pending_ack(pending_acks, env.id.clone());
-            return false;
+            return SealedOutcome::Settled;
         }
 
         // 7. Decrypt using persisted custody X25519 + ML-KEM-768 private keys.
@@ -6470,10 +6646,43 @@ impl AgentDaemon {
                         "sealed_pq_v1 hybrid PQ decryption failed",
                     );
                     Self::push_pending_ack(pending_acks, env.id.clone());
-                    return false;
+                    return SealedOutcome::Settled;
                 }
             }
         };
+
+        // 7b. The answer to an invite is for the daemon. It carries a secret, so it never reaches
+        //     the inbox, whoever sent it and whether or not it is accepted.
+        let settled = |daemon: &Self, reason: &str, acks: &mut Vec<String>| {
+            daemon.record_relay_poison(&env.id, &env.from, reason);
+            Self::push_pending_ack(acks, env.id.clone());
+            SealedOutcome::Settled
+        };
+        if let Some(token) = invites::pair_accept_token(&plaintext) {
+            if !self.invite_matches(&token, &env.from) {
+                return settled(self, REFUSED_ANSWER, pending_acks);
+            }
+            if let Some(version_ids) = unrecorded_tip {
+                if let Err(outcome) = self.record_sender_tip(env, &version_ids, pending_acks) {
+                    return outcome;
+                }
+            }
+            return match self.redeem_invite(&token, &env.from) {
+                invites::Redemption::Paired => {
+                    Self::push_pending_ack(pending_acks, env.id.clone());
+                    SealedOutcome::Settled
+                }
+                invites::Redemption::Rejected => settled(self, REFUSED_ANSWER, pending_acks),
+                invites::Redemption::Retry => SealedOutcome::Deferred,
+            };
+        }
+        if !admitted {
+            return settled(self, DENIED_SENDER, pending_acks);
+        }
+        if purpose == SealedPurpose::InviteSweep {
+            // Ordinary mail stays on the relay until a receive asks for it.
+            return SealedOutcome::Settled;
+        }
 
         // 8. Stage decrypted envelope for synchronous, TOCTOU-free batch commit into
         //    `sealed_replay.cbor` + `inbound_queue` BEFORE ACKing (P2-3 + P3-4).
@@ -6492,7 +6701,7 @@ impl AgentDaemon {
                 owner_auth_json: None,
             },
         });
-        true
+        SealedOutcome::Settled
     }
 
     fn insert_sender_key_cache(&self, sender_did: &str, entry: SenderKeyCacheEntry) {
@@ -6575,9 +6784,6 @@ impl AgentDaemon {
         //    attacker-flooded or failing uncached domains can never monopolize
         //    `relay_poll_lock` or starve other first-contact senders (P1-2, P2-2).
         if !fetch_state.try_claim_fetch(sender_did) {
-            self.deferred_did_fetches
-                .lock()
-                .push_back(sender_did.to_string());
             return SenderKeyResolution::DeferredBudget;
         }
         self.deferred_did_fetches.lock().remove(sender_did);
@@ -8726,7 +8932,7 @@ impl AgentDaemon {
         bundle: WebvhLogBundle,
     ) -> AgentResponse {
         if let PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } =
-            self.policy.evaluate_peer(&peer_did)
+            self.evaluate_peer(&peer_did)
         {
             let _ = self.audit.record(
                 creds.pid,
@@ -9655,6 +9861,130 @@ mod tests {
 
         assert_eq!(drain(&daemon), vec![(ALICE.to_string(), b"hello".to_vec())]);
         assert!(has_session(&daemon, peer_id));
+    }
+
+    /// Nothing ticks here, so only the handler itself can notice that the lease has expired.
+    #[tokio::test]
+    async fn udp_handshake_of_a_peer_with_an_expired_deny_lease_gets_no_answer() {
+        use layr0_mcp::leases::{OnExpiry, PeerLease, Timestamp};
+
+        let (_dir, daemon) = test_daemon().await;
+        let remote = RemotePeer::new().await;
+        let peer_id = register(&daemon, ALICE, &remote.public).await;
+        let bob = RemotePeer::new().await;
+        register(&daemon, BOB, &bob.public).await;
+        let lease = |on_expiry| PeerLease {
+            expires_at: Timestamp(daemon.clock.now()),
+            on_expiry,
+        };
+        let set = |did: &str, on_expiry| {
+            let mut policy = daemon.peer_policy.write();
+            policy.peer_leases.insert(did.to_string(), lease(on_expiry));
+        };
+        set(BOB, OnExpiry::Demote);
+        bob.handshake(&daemon).await;
+
+        set(ALICE, OnExpiry::Deny);
+        daemon
+            .handle_udp_packet(&remote.init(&daemon), remote.addr())
+            .await;
+        // An answer would have been sent before the handler returned.
+        let mut buf = [0u8; 65_536];
+        let answer = remote.socket.recv(&mut buf);
+        let answer = tokio::time::timeout(Duration::from_millis(300), answer).await;
+        assert!(answer.is_err(), "the daemon answered");
+        assert!(!has_session(&daemon, peer_id));
+        assert!(!daemon.peers_by_did.lock().contains_key(ALICE));
+        assert!(daemon.peers_by_did.lock().contains_key(BOB));
+    }
+
+    /// A sealed envelope from `sender` that is well formed up to its signature.
+    async fn unsigned_sealed_envelope(
+        daemon: &AgentDaemon,
+        sender: &str,
+        id: usize,
+    ) -> relay_http::RelayInboxEnvelope {
+        let now = Utc::now().timestamp() as u64;
+        let sealed = SealedEnvelopeV1 {
+            version: 1,
+            sender_did: sender.to_string(),
+            recipient_did: daemon.identity.read().await.did().to_string(),
+            msg_id: [id as u8; 16],
+            iat: now,
+            exp: now + 600,
+            ephemeral_x25519_pk: [1; 32],
+            mlkem_ct: vec![0; layr0_core::crypto::pq::ML_KEM_768_CT_LEN],
+            ciphertext: vec![0; 32],
+            signature: vec![0; layr0_core::identity::mldsa::ML_DSA_65_SIG_LEN],
+        };
+        relay_http::RelayInboxEnvelope {
+            id: format!("sealed-{id}"),
+            from: sender.to_string(),
+            to: String::new(),
+            payload: BASE64_STANDARD.encode(sealed.to_cbor().unwrap()),
+            msg_type: SEALED_PQ_V1_RELAY_TYPE.to_string(),
+            receiver_index: None,
+            setup_mac: None,
+            created_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invite_sweep_leaves_receives_and_admitted_peers_alone() {
+        const SCID: &str = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+        let (_dir, daemon) = test_daemon().await;
+        let creds = PeerCredentials {
+            pid: 0,
+            uid: daemon.daemon_uid,
+            gid: 0,
+        };
+        let invite = invites::NewInvite {
+            token_sha256: invites::token_hash("abc"),
+            ttl_secs: 600,
+            alias: None,
+            bound_did: None,
+            peer_ttl_secs: None,
+            on_expiry: Default::default(),
+        };
+        let response = daemon.op_create_invite(creds, invite).await;
+        assert!(matches!(response, AgentResponse::Invites { .. }));
+
+        // Every fetch of this pass is spent, so no key is looked up.
+        let mut spent = PollDidFetchState {
+            fetches_used: MAX_SENDER_DID_FETCHES_PER_POLL,
+            ..PollDidFetchState::default()
+        };
+        let mut acks = Vec::new();
+        for (mode, purpose, claims, queued) in [
+            (PeerMode::Allowlist, SealedPurpose::InviteSweep, 5, 0),
+            (PeerMode::Open, SealedPurpose::InviteSweep, 0, 0),
+            (PeerMode::Open, SealedPurpose::Deliver, 0, 5),
+        ] {
+            {
+                let mut policy = daemon.peer_policy.write();
+                policy.peer_mode = mode;
+                policy.allowed_peers.clear();
+            }
+            *daemon.invite_sweep.lock() = Default::default();
+            for i in 0..5 {
+                let sender = format!("did:webvh:{SCID}:example.test:agents:s{i}");
+                let env = unsigned_sealed_envelope(&daemon, &sender, i).await;
+                let outcome = daemon
+                    .process_relay_sealed_envelope(
+                        &env,
+                        &mut acks,
+                        &mut Vec::new(),
+                        &mut spent,
+                        purpose,
+                    )
+                    .await;
+                assert_eq!(outcome, SealedOutcome::Deferred, "{mode} {purpose:?}");
+            }
+            assert_eq!(daemon.invite_sweep.lock().claims(), claims, "{mode}");
+            let waiting = daemon.deferred_did_fetches.lock().order.len();
+            assert_eq!(waiting, queued, "{mode} {purpose:?}");
+        }
+        assert!(acks.is_empty());
     }
 
     #[tokio::test]

@@ -443,7 +443,7 @@ impl AgentDaemon {
         saw_unknown: bool,
     ) -> bool {
         let is_allowed = |did: &str| {
-            matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed)
+            matches!(self.evaluate_peer(did), PolicyDecision::Allowed)
                 && ValidatedPeerDid::parse(did).is_ok()
         };
         let any_new = self.inbox_tracker.lock().record_combined_sealed(
@@ -581,7 +581,7 @@ impl AgentDaemon {
         peer_webvh_log: Option<WebvhLogBundle>,
     ) -> AgentResponse {
         if let PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } =
-            self.policy.evaluate_peer(&peer_did)
+            self.evaluate_peer(&peer_did)
         {
             let _ = self.audit.record(
                 creds.pid,
@@ -1078,7 +1078,7 @@ impl AgentDaemon {
         }
         counts.retain(|did, _| {
             from_did.is_none_or(|want| want == did)
-                && matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed)
+                && matches!(self.evaluate_peer(did), PolicyDecision::Allowed)
         });
         let mut pending: Vec<PendingSender> = counts
             .into_iter()
@@ -1132,7 +1132,7 @@ impl AgentDaemon {
         let seen_push_seq = self.ws_push_seq.load(Ordering::Acquire);
         // The clients drop senders whose name is not a DID, so such names need no tracking.
         let is_allowed = |did: &str| {
-            matches!(self.policy.evaluate_peer(did), PolicyDecision::Allowed)
+            matches!(self.evaluate_peer(did), PolicyDecision::Allowed)
                 && ValidatedPeerDid::parse(did).is_ok()
         };
         let started = Instant::now();
@@ -1553,16 +1553,15 @@ mod tests {
             setup_mac: None,
             created_at: None,
         };
-        assert!(
-            !daemon
-                .process_relay_sealed_envelope(
-                    &denied_sealed,
-                    &mut acks,
-                    &mut staged,
-                    &mut did_fetch_state,
-                )
-                .await
-        );
+        daemon
+            .process_relay_sealed_envelope(
+                &denied_sealed,
+                &mut acks,
+                &mut staged,
+                &mut did_fetch_state,
+                crate::agent::SealedPurpose::Deliver,
+            )
+            .await;
 
         assert_eq!(acks, vec!["env-setup-1", "env-msg-1", "env-sealed-1"]);
         assert!(staged.is_empty());

@@ -4,6 +4,7 @@
 pub mod aliases;
 pub mod idempotency;
 pub mod inbox;
+pub mod leases;
 pub mod ownership;
 pub mod persistence;
 pub mod protocol;

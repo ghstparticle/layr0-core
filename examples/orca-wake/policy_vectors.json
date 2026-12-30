@@ -1,0 +1,487 @@
+{
+  "about": "policy.toml texts. `admitted`: whether the peer may write (and wake the agent) at `now`; null: the file is refused. `trust_withheld`: whether the MCP server treats the peer as untrusted. PEER stands for `peer`. Read by layr0/tests/peer_cli.rs, mcp/src/leases.rs and test_orca_wake.py.",
+  "now": 1893456000,
+  "peer": "did:webvh:QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG:example.com:agents:alice",
+  "cases": [
+    {
+      "name": "no lease",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "deny, one second left",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2030-01-01T00:00:01Z\"\non_expiry = \"deny\"\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "deny, expires exactly now",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2030-01-01T00:00:00Z\"\non_expiry = \"deny\"\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "deny is the default",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2029-12-31T23:59:59Z\"\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "demote still admits",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2029-12-31T23:59:59Z\"\non_expiry = \"demote\"\n",
+      "admitted": true,
+      "trust_withheld": true
+    },
+    {
+      "name": "positive offset, expired",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2030-01-01T02:00:00+02:00\"\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "negative offset, still valid",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2029-12-31T23:00:00-01:01\"\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "literal strings",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.'PEER']\nexpires_at = '2029-01-01T00:00:00Z'\non_expiry = 'deny'\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "inline table",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\npeer_leases = { \"PEER\" = { expires_at = \"2029-01-01T00:00:00Z\", on_expiry = \"deny\" } }\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "dotted key",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\npeer_leases.\"PEER\".expires_at = \"2029-01-01T00:00:00Z\"\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "CRLF and comments",
+      "toml": "peer_mode = \"allowlist\"\r\nallowed_peers = [\"PEER\"]\r\n# lease\r\n[peer_leases.\"PEER\"] # who\r\nexpires_at = \"2029-01-01T00:00:00Z\" # when\r\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "denied in open mode",
+      "toml": "peer_mode = \"open\"\n[peer_leases.\"PEER\"]\nexpires_at = \"2029-01-01T00:00:00Z\"\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "lease without a pin admits nobody",
+      "toml": "peer_mode = \"allowlist\"\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\n",
+      "admitted": false,
+      "trust_withheld": false
+    },
+    {
+      "name": "lease of another peer",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"did:key:z6MkOther\"]\nexpires_at = \"2029-01-01T00:00:00Z\"\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "empty lease table",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases]\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "leap day",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2028-02-29T00:00:00Z\"\n",
+      "admitted": false,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: TOML date-time instead of a string",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = 2031-01-01T00:00:00Z\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: integer",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = 1924992000\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: fractional seconds",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00.5Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: no offset",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: space separator",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01 00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: lowercase",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01t00:00:00z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: leap second",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2030-12-31T23:59:60Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: hour 24",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T24:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: minute 60",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:60:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: offset hour 24",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00+24:00\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: offset minute 60",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00+01:60\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: impossible date",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-02-30T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: 29 February in a common year",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-02-29T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: month 0",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-00-01T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: before 1970",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"1969-12-31T23:59:59Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: trailing newline",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\\n\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: fullwidth digits",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"\uff12\uff1031-01-01T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: empty",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: unknown on_expiry",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\non_expiry = \"Deny\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: on_expiry is not a string",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\non_expiry = true\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: on_expiry is a list",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\non_expiry = [\"deny\"]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: misspelt key",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\nonexpiry = \"demote\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: no expires_at",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\non_expiry = \"deny\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: key is not a DID",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.alice]\nexpires_at = \"2031-01-01T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: unquoted DID splits into other keys",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.did]\nexpires_at = \"2031-01-01T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: lease is not a table",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases]\n\"PEER\" = \"2031-01-01T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: peer_leases is not a table",
+      "toml": "peer_leases = []\npeer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: duplicate lease",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\n[peer_leases.\"PEER\"]\nexpires_at = \"2032-01-01T00:00:00Z\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "every key with its right type",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_uids = [501]\nallowed_gids = [20]\noperator_uids = [0, 4294967295]\nallowed_cmd_prefixes = [\"/email/\"]\nallowed_audiences = []\nmax_ttl_secs = 60\nbound_from = \"a@example.com\"\nallowed_mailboxes = [\"a@example.com\"]\nmultimail_service_did = \"did:key:z6MkOther\"\nallowed_http_hosts = [\"*\"]\nallowed_relay_urls = []\napproval_timeout_secs = 30\nallow_sealed_fallback = false\ntrusted_owner_roots = []\nallow_inline_did_logs = false\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "unknown keys are ignored",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\ncolour = 1\n[more]\npeer_mode = 1\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "no peer_mode, a list is an allowlist",
+      "toml": "allowed_peers = [\"did:key:z6MkOther\"]\n",
+      "admitted": false,
+      "trust_withheld": false
+    },
+    {
+      "name": "other tables between two leases",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\n[more]\nx = 1\n[peer_leases.\"did:key:z6MkOther\"]\nexpires_at = \"2029-01-01T00:00:00Z\"\n",
+      "admitted": true,
+      "trust_withheld": false
+    },
+    {
+      "name": "two dotted keys in one lease",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\npeer_leases.\"PEER\".expires_at = \"2029-01-01T00:00:00Z\"\npeer_leases.\"PEER\".on_expiry = \"demote\"\n",
+      "admitted": true,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: table header after a dotted key",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\npeer_leases.\"PEER\".expires_at = \"2031-01-01T00:00:00Z\"\n[peer_leases.\"PEER\"]\non_expiry = \"demote\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: parent table header after a dotted key",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\npeer_leases.\"PEER\".expires_at = \"2031-01-01T00:00:00Z\"\n[peer_leases]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: dotted key after a table header",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\n[peer_leases.\"PEER\"]\nexpires_at = \"2031-01-01T00:00:00Z\"\n[peer_leases]\n\"PEER\".on_expiry = \"demote\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: array of tables extends an array",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmore = [{}]\n[[more]]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: table inside an array",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmore = [{}]\n[more.x]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: unknown peer_mode",
+      "toml": "peer_mode = \"bogus\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: peer_mode in capitals",
+      "toml": "peer_mode = \"Open\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: peer_mode is not a string",
+      "toml": "peer_mode = true\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: open with a list",
+      "toml": "peer_mode = \"open\"\nallowed_peers = [\"PEER\"]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_peers is not a list",
+      "toml": "allowed_peers = \"PEER\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_peers holds a number",
+      "toml": "allowed_peers = [\"PEER\", 1]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_peers has an empty entry",
+      "toml": "allowed_peers = [\"PEER\", \" \"]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: max_ttl_secs = \"60\"",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmax_ttl_secs = \"60\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: max_ttl_secs = -1",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmax_ttl_secs = -1\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: max_ttl_secs = 1.5",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmax_ttl_secs = 1.5\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: max_ttl_secs = true",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmax_ttl_secs = true\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: approval_timeout_secs = \"30\"",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\napproval_timeout_secs = \"30\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_uids = 501",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_uids = 501\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_uids = [-1]",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_uids = [-1]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_gids = [4294967296]",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_gids = [4294967296]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: operator_uids = [\"0\"]",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\noperator_uids = [\"0\"]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_cmd_prefixes = \"/email/\"",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_cmd_prefixes = \"/email/\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_audiences = [1]",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_audiences = [1]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: bound_from = 1",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nbound_from = 1\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_mailboxes = [true]",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_mailboxes = [true]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: multimail_service_did = []",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nmultimail_service_did = []\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_http_hosts = \"*\"",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_http_hosts = \"*\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allowed_relay_urls = {}",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_relay_urls = {}\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allow_sealed_fallback = \"no\"",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallow_sealed_fallback = \"no\"\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: trusted_owner_roots = [1]",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\ntrusted_owner_roots = [1]\n",
+      "admitted": null,
+      "trust_withheld": true
+    },
+    {
+      "name": "refused: allow_inline_did_logs = 0",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallow_inline_did_logs = 0\n",
+      "admitted": null,
+      "trust_withheld": true
+    }
+  ]
+}

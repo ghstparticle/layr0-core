@@ -79,6 +79,7 @@ class ScopeTests(unittest.TestCase):
             (["stress/harness/teeth.sh"], (True, False, True, True, False, False, True)),
             (["examples/exec-wake/test_wake.py"], (False, False, False, False, False, True, False)),
             (["examples/systemd/layr0-agent@.service"], (True, False, False, False, False, True, False)),
+            (["examples/orca-wake/policy_vectors.json"], (True, False, False, False, False, True, False)),
             (["examples/systemd/README.md"], (False, False, False, False, False, True, False)),
             (["examples/attestation_demo.rs"], (True, False, False, False, False, True, False)),
             (["tests/xruntime/worker.js"], (False, False, False, False, True, False, False)),

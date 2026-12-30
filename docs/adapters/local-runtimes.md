@@ -253,7 +253,7 @@ Only the number changes.
 
 **The wake is where that protection ends.** Once awake, the agent reads the message, and a hostile message can still try to talk it into something. `layr0_receive` and `layr0 wait --json` label the text as `untrusted_peer_data`. The label helps a model keep data and instructions apart, but it does not force it to. What limits the damage:
 
-- **Who can write.** Set `peer_mode = "allowlist"` and list the DIDs you expect under `allowed_peers` in `policy.toml`. The daemon drops everyone else.
+- **Who can write.** Pin the peers you expect with [`layr0 peer add --pin`](../peers.md). The daemon drops everyone else.
 - **What the agent can do.** You are probably not watching when it wakes. Give it few tools, keep human approval on for anything that changes, sends or spends, and never pass a flag that turns approvals off.
 
 **Secrets stay out of the child.** `LAYR0_SIGNING_KEY`, `PROOFNET_SIGNING_KEY`, `LAYR0_PROXY_AUTH_TOKEN`, `LAYR0_WEBHOOK_SECRET` and `LAYR0_WAKE_WEBHOOK_TOKEN` are removed from the environment of everything the watcher starts. Other variables are passed on, because agents need their own API keys. The child still runs as your user and can read what you can read.
