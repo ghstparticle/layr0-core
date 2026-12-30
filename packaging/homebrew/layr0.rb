@@ -13,16 +13,16 @@ class Layr0 < Formula
 
   on_macos do
     url "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v#{version}/layr0-#{version}-universal-apple-darwin.tar.gz"
-    sha256 "REPLACE_WITH_MACOS_UNIVERSAL_SHA256"
+    sha256 "6e9880b1e1fa0af757622cd49ff9e159f1421d8e9136d3e704e31efd1e746fae"
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v#{version}/layr0-#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
+      sha256 "b85daff8bbddaaf718c814b9157c41f1bcaf37d6fd29f2524e282398a76619b1"
     else
       url "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v#{version}/layr0-#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_X86_64_SHA256"
+      sha256 "a01aa2a563409eb985400e9280eb42dae508dedc4d30821d36f5ed08ad92ccd4"
     end
   end
 

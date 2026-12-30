@@ -13,7 +13,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.5.0/layr0-0.5.0-universal-apple-darwin.mcpb",
-      "fileSha256": "REPLACE_WITH_MACOS_UNIVERSAL_MCPB_SHA256",
+      "fileSha256": "c7b6d010179771f6ea5d5cf64067670a9365c4425d16f65026b7eaf5c51d7744",
       "transport": {
         "type": "stdio"
       },
@@ -35,7 +35,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.5.0/layr0-0.5.0-x86_64-unknown-linux-musl.mcpb",
-      "fileSha256": "REPLACE_WITH_LINUX_X86_64_MCPB_SHA256",
+      "fileSha256": "e44e87d75182f8bda64550335296ff9b34fcbad42bd3333c7e8bc7e19153f78e",
       "transport": {
         "type": "stdio"
       },
@@ -57,7 +57,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.5.0/layr0-0.5.0-aarch64-unknown-linux-musl.mcpb",
-      "fileSha256": "REPLACE_WITH_LINUX_ARM64_MCPB_SHA256",
+      "fileSha256": "c000bb410be60e2a4815262d6d0f4fb217664f48c15057cadf87590649bae4d6",
       "transport": {
         "type": "stdio"
       },
