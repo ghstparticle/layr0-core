@@ -109,6 +109,75 @@ fn weak_custody_refused_without_explicit_consent() {
     );
 }
 
+/// `layr0 init` states the mode, `layr0 status` reports it, and a policy that contradicts itself
+/// stops the daemon.
+#[tokio::test]
+async fn peer_mode_is_written_by_init_reported_by_status_and_checked_at_startup() {
+    let dir = TempDir::new().unwrap();
+    let init = Command::new(LAYR0_BIN)
+        .env("LAYR0_SKIP_KEYCHAIN", "1")
+        .args(["init", "--state-dir"])
+        .arg(dir.path())
+        .args(["--host", "example.test", "--accept-weak-custody"])
+        .output()
+        .expect("run layr0 init");
+    assert!(init.status.success(), "{init:?}");
+    let policy_path = dir.path().join("policy.toml");
+    let written = fs::read_to_string(&policy_path).unwrap();
+    assert!(written.contains("\npeer_mode = \"open\"\n"), "{written}");
+
+    let start = || {
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        AgentDaemon::start(cfg)
+    };
+    for (policy, mode) in [
+        (written.as_str(), "open"),
+        (
+            "peer_mode = \"allowlist\"\nallowed_peers = []\n",
+            "allowlist",
+        ),
+        (
+            "allowed_peers = [\"did:webvh:abc:example.test\"]\n",
+            "allowlist",
+        ),
+    ] {
+        fs::write(&policy_path, policy).unwrap();
+        let daemon = start().await.expect("daemon starts");
+        let handle = daemon.spawn_serving().await.expect("daemon serves");
+        for as_json in [true, false] {
+            let mut cmd = tokio::process::Command::new(LAYR0_BIN);
+            cmd.args(["status", "--state-dir"]).arg(dir.path());
+            if as_json {
+                cmd.arg("--json");
+            }
+            let out = cmd.output().await.expect("run layr0 status");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            if as_json {
+                let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                assert_eq!(status["running"], true, "{status}");
+                assert_eq!(status["peer_mode"], mode, "{status}");
+            } else {
+                assert!(stdout.contains(&format!("peer_mode={mode}\n")), "{stdout}");
+            }
+        }
+        drop(daemon);
+        handle.shutdown().await;
+    }
+
+    for (policy, expected) in [
+        (
+            "peer_mode = \"open\"\nallowed_peers = [\"did:webvh:abc:example.test\"]\n",
+            "allowed_peers is not empty",
+        ),
+        ("peer_mode = \"closed\"\n", "unknown variant"),
+    ] {
+        fs::write(&policy_path, policy).unwrap();
+        let err = start().await.err().expect("daemon must refuse this policy");
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
 #[tokio::test]
 async fn second_daemon_and_concurrent_init_fail_on_state_dir_flock() {
     let dir = TempDir::new().unwrap();

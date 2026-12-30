@@ -789,7 +789,7 @@ fn reconnect_never_aliases_a_trusted_peer_to_a_new_one() {
 }
 
 /// W2 (GHST-1165 follow-up): a message larger than one relay frame budget
-/// (256 KiB of packet bytes) round-trips over the relay path — the sender's
+/// (45 KiB of packet bytes) round-trips over the relay path — the sender's
 /// `layr0_send` fragments via `prepare_outbound_fragmented`, the mock relay
 /// forwards each opaque ciphertext frame, and the receiver's assembling
 /// inbound bridge delivers ONE intact message. Before the fix the relay
@@ -812,7 +812,7 @@ fn relay_path_large_message_fragments_and_reassembles() {
         let did_b = bring_online(&agent_b, &net_url).await;
         establish_session(&agent_a, &did_b).await;
 
-        // ~600 KiB plaintext → 3 fragments at the 256 KiB relay budget.
+        // ~600 KB plaintext → 14 fragments at the 45 KiB relay budget.
         // Deterministic non-repeating-block content so a splice/reorder bug
         // cannot produce an accidentally-equal payload.
         let big: String = (0..600_000 / 8)
@@ -827,7 +827,7 @@ fn relay_path_large_message_fragments_and_reassembles() {
         // message, none exceeding the frame budget, none containing plaintext.
         let frames = net.message_frames(&did_b);
         assert!(
-            frames.len() >= 3,
+            frames.len() >= 14,
             "large message must be fragmented into multiple relay frames, got {}",
             frames.len()
         );
@@ -836,8 +836,8 @@ fn relay_path_large_message_fragments_and_reassembles() {
                 .decode(frame["payload"].as_str().expect("payload"))
                 .expect("payload is base64");
             assert!(
-                bytes.len() <= 256 * 1024,
-                "each relay frame must fit the 256 KiB budget, got {}",
+                bytes.len() <= layr0_sdk::standalone::RELAY_FRAGMENT_BUDGET,
+                "each relay frame must fit the relay budget, got {}",
                 bytes.len()
             );
             assert!(

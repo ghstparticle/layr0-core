@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use layr0_sdk::agent_card::{Capability, WakeMode};
 
+use crate::agent::policy::PeerMode;
 use crate::custody::CustodyLevel;
 
 /// Wire protocol version byte prefixed before every socket frame.
@@ -148,6 +149,12 @@ pub enum AgentOp {
         report_id: String,
         status_url: String,
     },
+
+    /// Sign a strictly scoped `GET <directory_origin>/search[?<query>]` request with pure
+    /// ML-DSA-65 RFC 9421 `sig2` covering ONLY `@method`, `@target-uri`, `content-digest`,
+    /// `date`, `layr0-did`, and `x-layr0-did`. Never signs non-`/search` paths, non-GET
+    /// methods, or non-empty bodies.
+    SignDirectorySearch { target_uri: String },
 
     /// Issue a policy-checked v2 COSE delegation (`COSE_Sign1` or overlap `COSE_Sign`).
     IssueDelegation {
@@ -352,6 +359,7 @@ impl AgentOp {
             Self::WaitInbox { .. } => "wait_inbox",
             Self::SignHttpRequest { .. } => "sign_http_request",
             Self::SignBugStatusRequest { .. } => "sign_bug_status_request",
+            Self::SignDirectorySearch { .. } => "sign_directory_search",
             Self::IssueDelegation { .. } => "issue_delegation",
             Self::IssueEmailDelegation { .. } => "issue_email_delegation",
             Self::SignCard { .. } => "sign_card",
@@ -452,6 +460,9 @@ pub enum AgentResponse {
         /// Daemon-owned 26-char Crockford Base32 ULID session ID assigned to the caller.
         #[serde(default)]
         session_id: String,
+        /// Peer admission mode the daemon enforces. `None` from daemons that predate `peer_mode`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_mode: Option<PeerMode>,
         /// Bound mailboxes configured in `policy.toml` (`allowed_mailboxes`).
         #[serde(default)]
         allowed_mailboxes: Vec<String>,

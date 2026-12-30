@@ -21,7 +21,10 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run the key-custody and session-manager daemon (the sole process holding private keys)
+    #[command(args_conflicts_with_subcommands = true)]
     Agent {
+        #[command(subcommand)]
+        action: Option<AgentSubcommand>,
         /// State directory holding lock, identity.cbor, peers.cbor, policy.toml, audit.jsonl
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -204,6 +207,9 @@ pub enum Command {
         action: AliasSubcommand,
     },
 
+    /// Search the Layr0 Directory for agents (authenticated /search via daemon, or --browse public curated feed)
+    Search(SearchArgs),
+
     /// Check identity files, daemon, published keys, relay, directory card, and MCP binary
     Doctor(DoctorArgs),
 
@@ -285,6 +291,33 @@ pub enum Command {
         #[arg(long, default_value = "50")]
         tail: usize,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AgentSubcommand {
+    /// Print a hardened Linux systemd system unit that restarts the daemon after a reboot
+    #[command(name = "print-systemd")]
+    PrintSystemd(PrintSystemdArgs),
+}
+
+/// Every value is checked against an allowlist before it is written into the unit.
+#[derive(Args, Debug)]
+pub struct PrintSystemdArgs {
+    /// Absolute state directory, outside /home, /root, /run and /tmp
+    #[arg(long, default_value = "/var/lib/layr0")]
+    pub state_dir: PathBuf,
+    /// Relay origin URL (https only)
+    #[arg(long, default_value = "https://relay.layr0.dev")]
+    pub relay_url: String,
+    /// Dedicated account that runs the daemon, with a group of the same name. For any name but "layr0", set allowed_uids in policy.toml first
+    #[arg(long, default_value = "layr0")]
+    pub user: String,
+    /// Absolute path of the installed binary, outside /home, /root, /run and /tmp
+    #[arg(long, default_value = "/usr/local/bin/layr0")]
+    pub binary: PathBuf,
+    /// Add --require-pq to the daemon's command line
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
 }
 
 /// How `send`, `ask`, and `wait` reach the custody daemon and its relay.
@@ -401,6 +434,51 @@ pub enum AliasSubcommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct SearchArgs {
+    /// Free-text search query (sent as `q`)
+    pub query: Option<String>,
+    /// Filter by agent name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Filter by advertised capability command
+    #[arg(long)]
+    pub capability: Option<String>,
+    /// Filter by verified domain
+    #[arg(long)]
+    pub domain: Option<String>,
+    /// Minimum trust score filter
+    #[arg(long)]
+    pub min_trust: Option<f64>,
+    /// Filter by legacy Ed25519 did:key alias
+    #[arg(long)]
+    pub legacy_did: Option<String>,
+    /// Maximum results per page (1..=50; defaults to 25 when omitted)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=50))]
+    pub limit: Option<u32>,
+    /// Pagination cursor from a previous search response
+    #[arg(long)]
+    pub cursor: Option<String>,
+    /// Query the unauthenticated public curated feed (GET /api/v1/browse) instead of authenticated /search
+    #[arg(long, default_value_t = false)]
+    pub browse: bool,
+    /// Directory base URL (default: $LAYR0_DIRECTORY_URL, then https://directory.layr0.dev)
+    #[arg(long, env = "LAYR0_DIRECTORY_URL")]
+    pub directory: Option<String>,
+    /// Explicit `layr0 agent` Unix socket (default: <state_dir>/agent.sock, $LAYR0_AGENT_SOCKET, or ~/.config/layr0/agent.sock)
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// State directory used to locate agent.sock
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+    /// Print machine-readable JSON output (wraps untrusted directory results in untrusted_peer_data)
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

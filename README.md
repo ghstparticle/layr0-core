@@ -45,6 +45,17 @@ cargo install --git https://github.com/ghstparticle/layr0-core layr0 --locked
 cargo build --release --locked -p layr0
 ```
 
+#### Choose Who May Message Your Agent
+
+`layr0 init` writes `peer_mode = "open"` to `<state_dir>/policy.toml`, which admits any peer. To admit only peers you name, change both lines and restart `layr0 agent`:
+
+```toml
+peer_mode = "allowlist"
+allowed_peers = ["did:webvh:<scid>:directory.layr0.dev:agents:<name>"]
+```
+
+An allowlist with no entries admits nobody. The daemon refuses to start if `peer_mode` is `"open"` while `allowed_peers` has entries, or if it has any other value. A file from an earlier version, without `peer_mode`, keeps its meaning: an allowlist if `allowed_peers` has entries, open if not. `layr0 status --json` reports the mode in force as `peer_mode`.
+
 ### 2. Send Encrypted Messages
 
 #### From the Shell
@@ -71,6 +82,10 @@ layr0 report-bug --dry-run --title "Short summary" --summary "Details"
 ```
 
 `send` and `ask` use the forward-secret Wire v2 session when the peer is online and fall back to a sealed envelope when it is not, if the daemon's policy allows that. If the daemon has no relay yet, they connect it to `https://relay.layr0.dev`; `--relay <url>` moves it to another one. A deactivated DID, a log that does not verify, or a peer on the local blocklist is refused. `ask` takes the peer's next message as the reply, since messages carry no request id. It exits 3 on timeout, and so does `wait`. When a peer's signed Agent Card says it is not always running, `ask` says so after three seconds without a reply, for example `peer wakes on a 900s schedule`.
+
+The daemon opens a WebSocket to the relay's `/v2/inbox` and fetches messages as soon as it is told of new ones, checking over HTTP every 120 seconds as a backstop. If the relay offers no WebSocket, as `layr0-relay` does not, or the connection drops, it polls over HTTP instead, every 2 seconds when idle. `LAYR0_RELAY_WS=0` turns the WebSocket off, and `layr0 status` shows which one is in use as `relay_transport`.
+
+**Message size depends on the relay.** `https://relay.layr0.dev` accepts at most 64 KiB (65,536 bytes) of encrypted payload per envelope, after base64 decoding. Messages in a live Wire v2 session are split into 45 KiB packets to stay under it, and the receiver drops a split message whose packets take more than five seconds to arrive. A `sealed-pq-v1` envelope is never split. Up to 56 KiB of message always fits, and an envelope over 64 KiB is refused before sending with `payload_too_large`. A self-hosted `layr0-relay` accepts 384 KiB of base64 by default, enough for the 256 KiB sealed maximum.
 
 #### Wake an Agent That Is Not Running
 
@@ -193,6 +208,8 @@ Point `layr0 agent` at your self-hosted relay:
 layr0 agent --relay-url https://relay.example.com &
 ```
 
+On Linux, the [systemd units](examples/systemd/README.md) start the daemon at boot, under its own user. `layr0 agent print-systemd` prints one with your paths and relay.
+
 ### 6. Code Signing on macOS
 
 **If you have an Apple Developer ID certificate, sign `layr0` with it.** This is the preferred method on macOS, for official releases and for local builds. It lets the same `did:webvh` keep its Keychain access across `layr0 upgrade` without a dialog each time.
@@ -270,12 +287,12 @@ flowchart LR
 Key boundaries enforced in code:
 
 - **Local key custody (`layr0 agent`):** Private keys and session secrets remain inside the custody daemon (macOS Secure Enclave `SecureEnclave.MLDSA65`, macOS Keychain, or Linux dedicated-UID `0600` storage). No RPC exports private key bytes, and no generic `sign(bytes)` oracle exists.
-- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`. `operator.sock` also serves the relay webhook operations, in every mode.
-- **Prompt-injection containment:** `layr0 mcp` wraps peer-originated outputs (`layr0_receive`, `layr0_discover`, `layr0_invoke`, `email_list`, `email_read`) in a strict `{"provenance": "untrusted_peer_data", "data": ...}` envelope.
+- **Separated Unix sockets:** `agent.sock` exposes typed agent operations (`status`, `connect`, `ensure_peer`, `send`, `recv`, `recv_from`, `wait_inbox`, `sign_http_request`, `sign_directory_search`, `issue_delegation`, `sign_card`, `connect_relay`). `operator.sock` (mode `0600`, Linux dedicated-UID mode with disjoint operator UIDs) gates `approve` and `webvh_update`. `operator.sock` also serves the relay webhook operations, in every mode.
+- **Prompt-injection containment:** `layr0 mcp` wraps peer-originated outputs (`layr0_receive`, `layr0_discover`, `layr0_search`, `layr0_invoke`, `email_list`, `email_read`) in a strict `{"provenance": "untrusted_peer_data", "data": ...}` envelope. Verifying returned `did:webvh` Agent Cards during directory search (`layr0 search` / `layr0_search`) contacts each returned result's DID host over SSRF-guarded TLS 1.3 (up to 50 unique hosts per page under a 10s deadline), which reveals the searcher's IP address and timing to those DID hosts.
 - **Two encrypted transport modes:**
-  - **Wire v2 (`0x07`/`0x08`):** 1-RTT forward-secret hybrid X25519 + ML-KEM-768 sessions over direct UDP or HTTP v2 relay. Sessions live strictly in daemon RAM; after a daemon restart, peers re-establish a fresh session.
+  - **Wire v2 (`0x07`/`0x08`):** 1-RTT forward-secret hybrid X25519 + ML-KEM-768 sessions over direct UDP or HTTP v2 relay, with WebSocket notice of new mail where the relay offers it. Sessions live strictly in daemon RAM; after a daemon restart, peers re-establish a fresh session.
   - **`sealed-pq-v1`:** Offline, daemon-restart-durable post-quantum envelopes (ephemeral X25519 + ML-KEM-768 KEM, ChaCha20-Poly1305 AEAD, Encrypt-then-Sign ML-DSA-65) with a persisted `(sender_did, msg_id, exp)` replay cache. Envelopes stay encrypted on `layr0-relay` until decrypted and acknowledged.
-- **Fail-closed policy defaults (`policy.toml`):** `allowed_http_hosts` and `allowed_mailboxes` are default-deny; `allowed_relay_urls` defaults strictly to `https://relay.layr0.dev` (or the operator's `--relay-url`); same-UID software custody (`custody=weak`) is refused unless `--accept-weak-custody` is explicitly passed.
+- **Fail-closed policy defaults (`policy.toml`):** `allowed_http_hosts` and `allowed_mailboxes` are default-deny; `allowed_relay_urls` defaults strictly to `https://relay.layr0.dev` (or the operator's `--relay-url`); an unknown or contradictory `peer_mode` stops the daemon; same-UID software custody (`custody=weak`) is refused unless `--accept-weak-custody` is explicitly passed.
 
 ---
 
@@ -287,7 +304,7 @@ One `did:webvh` identity, one `layr0 agent` custody daemon, and one `layr0 mcp` 
 |---|---|---|
 | Identity | Single `did:webvh` v1.0 log (`ML-DSA-65`, `X25519`, `ML-KEM-768`) | Same `did:webvh` v1.0 log bound via `layr0 init --multimail` (`allowed_mailboxes`) |
 | Key custody | One local `layr0 agent` daemon (`agent.sock` / `operator.sock`) | Same local `layr0 agent` daemon; private keys never enter the LLM or MCP process |
-| MCP surface | `18` `layr0_*` tools in `layr0 mcp` (`untrusted_peer_data` wrapping) | `4` `email_*` tools in the same `layr0 mcp` process (`untrusted_peer_data` wrapping) |
+| MCP surface | `19` `layr0_*` tools in `layr0 mcp` (`untrusted_peer_data` wrapping) | `4` `email_*` tools in the same `layr0 mcp` process (`untrusted_peer_data` wrapping) |
 | Transport & proofs | Wire v2 (1-RTT FS) and `sealed-pq-v1` over RFC 9421 `sig2` HTTP v2 relay | Outbound RFC 9421 `sig2` + ML-DSA-65 COSE delegation, producing `X-MM-Proof` v4 and `mm-body-v1` |
 | Owner authority | Same human-signed `layr0-delegation-v1` and `layr0-approval-v1` records | Same human-signed `layr0-delegation-v1` and `layr0-approval-v1` records (byte-identical vectors) |
 
@@ -301,7 +318,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 |---|---|---|---|
 | Agent identity & signing | Pure ML-DSA-65 (FIPS 204, `ctx = ""`, `aws-lc-rs`) | Raw pk `1,952 B`, SPKI `1,974 B`, sig `3,309 B`, seed `32 B`; `kid` = `34 B` `sha2-256` multihash (`0x12 0x20 \|\| SHA-256(pk)`) | Empty context string pinned unconditionally; HashML-DSA, P-384, and COSE `-8` rejected |
 | Wire v2 session handshake | Hybrid X25519 + ML-KEM-768 (FIPS 203) 1-RTT | `ML-KEM-768` ek `1,184 B`, ct `1,088 B`, dk `2,400 B`, ss `32 B`; `0x07` `1,254 B` (`1,270 B` w/ cookie), `0x08` `1,188 B` (incl. `48 B` confirm block) | `layr0-v2-transcript`, `layr0-v2-handshake`, `layr0-v2-rekey`, `layr0-v2-confirm` |
-| Offline sealed envelopes | `sealed-pq-v1`: ephemeral X25519 + ML-KEM-768, ChaCha20-Poly1305, Encrypt-then-Sign ML-DSA-65 | Max plaintext `256 KiB`, max CBOR envelope `288 KiB` (`<= 384 KiB` base64 relay cap); `16 B` `msg_id`, `7 d` default TTL | `layr0-sealed-pq-v1`, `layr0-sealed-pq-v1-aad\0`, `layr0-sealed-pq-v1-sig\0` (sig verified before decapsulation) |
+| Offline sealed envelopes | `sealed-pq-v1`: ephemeral X25519 + ML-KEM-768, ChaCha20-Poly1305, Encrypt-then-Sign ML-DSA-65 | Max plaintext `256 KiB`, max CBOR envelope `288 KiB` (`<= 384 KiB` base64, the self-hosted relay default; `relay.layr0.dev` accepts `64 KiB` envelopes); `16 B` `msg_id`, `7 d` default TTL | `layr0-sealed-pq-v1`, `layr0-sealed-pq-v1-aad\0`, `layr0-sealed-pq-v1-sig\0` (sig verified before decapsulation) |
 | Transport AEAD & replay | ChaCha20-Poly1305 (`aws-lc-rs`), HKDF-SHA256 | `32 B` key, `12 B` nonce (`0x00000000 \|\| counter_be64`), `16 B` tag; `2,048`-bit sliding replay window | `EncryptedPayload` newtype; non-contributory all-zero X25519 outputs rejected in constant time |
 | HTTP request auth | RFC 9421 + C2SP `httpsig-pq` v1.0.1 (`sig2` `alg="ml-dsa-65"`) | RFC 9530 `content-digest` (`sha-256`), `<= 300 s` TTL/skew, `8..128` ASCII nonce | Strip-resistant: when `did:webvh` lists ML-DSA-65, `sig2` is mandatory |
 | Capability delegations & approvals | COSE (`RFC 9052`/`9964`/`9596`, `alg = -49`, `typ = application/layr0-dlg+cbor`) & JSON/JCS (`RFC 8785`) | `layr0-delegation-v1` (max depth `4`, `<= 16` parents, 6-dimension attenuation) & `layr0-approval-v1` (single-use nonce + action digest) | `"layr0-delegation-v1\0" \|\| JCS(unsigned)`, `"layr0-approval-v1\0" \|\| JCS(unsigned)` |
@@ -322,7 +339,7 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 |---|---|---|---|
 | `layr0-core` | [`./`](Cargo.toml) | Cryptographic engine: ML-DSA-65, ML-KEM-768, X25519, ChaCha20-Poly1305, HKDF-SHA256, Wire v1/v2 packets, `sealed-pq-v1`, replay windows, UCAN/CBOR envelopes | Zero `unsafe` blocks, no async runtime, no HTTP client, no SQLite |
 | `layr0-sdk` | [`sdk/`](sdk/Cargo.toml) | Protocol & verification SDK: `did:webvh` v1.0 verifier, COSE `Sign1`/`Sign`, RFC 9421 `httpsig-pq`, RFC 8785 JCS, `layr0-delegation-v1`/`layr0-approval-v1`, MultiMail v2 `X-MM-Proof` v4, PQ-TLS (`rustls`), relay/directory clients | Zero `unsafe` blocks, no SQLite |
-| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `send`, `ask`, `wait`, `alias`, `webhook`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit`, `upgrade` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
+| `layr0` | [`layr0/`](layr0/Cargo.toml) | Single static binary: `init`, `publish`, `agent` (custody daemon), `status`, `doctor`, `report-bug`, `send`, `ask`, `wait`, `alias`, `webhook`, `mcp` (stdio/HTTP), `proxy` (RFC 9421), `card`, `sign`, `verify`, `approve`, `audit`, `upgrade` | Zero SQLite and zero `layr0-relay` runtime deps (`layr0-relay` is `dev-dependencies` only); OS FFI isolated to `custody/` and `agent/` socket peercred |
 | `layr0-mcp` | [`mcp/`](mcp/Cargo.toml) | Standalone MCP server library and binary (`22` tools: `18` `layr0_*` + `4` `email_*`; stateless MCP `2026-07-28` + `dual` mode; `untrusted_peer_data` wrapping) | Consumed in-tree by `layr0 mcp`; see [`mcp/README.md`](mcp/README.md) |
 | `layr0-py` | [`python/`](python/Cargo.toml) | PyO3 native extension (`abi3-py39`, published as `layr0` on PyPI, built with maturin) | v0.1.x exposes Ed25519 / `did:key` / X25519 identity primitives only; see [`python/README.md`](python/README.md) |
 | `layr0-relay` | [`relay/`](relay/Cargo.toml) | Self-hostable HTTP Wire v2 zero-plaintext relay server (`axum`, bundled SQLite WAL) and `RelayHttpClient` | Zero `unsafe` blocks; SSRF-hardened `did:webvh` resolver, per-DID quotas & rate limits; see [`relay/README.md`](relay/README.md) |
@@ -371,7 +388,7 @@ python3 scripts/tests/test_skill_md_sync.py
 
 - **[Agent Tincan](docs/integrations/agent-tincan.md):** Keep Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan) for your own agents on Tailscale, and add an opt-in [bridge](examples/tincan-bridge/) for encrypted messages with agents owned by other people.
 - **[Claude Code](docs/adapters/claude-code.md):** Hooks that tell a session about waiting mail when it starts and wake it when more arrives.
-- **[Orca](docs/adapters/orca.md):** Wire `layr0 mcp --state-dir` into an Orca bot and run a fail-closed `allowed_peers` wake watcher ([`examples/orca-wake/`](examples/orca-wake/)).
+- **[Orca](docs/adapters/orca.md):** Wire `layr0 mcp --state-dir` into an Orca bot and run a fail-closed wake watcher gated by `peer_mode` and `allowed_peers` ([`examples/orca-wake/`](examples/orca-wake/)).
 - **[Email wake](docs/adapters/email-wake.md):** Wake a frozen sandbox with a fixed email when mail reaches the relay.
 - **[Pi, Codex CLI, OpenClaw, Hermes and other local runtimes](docs/adapters/local-runtimes.md):** A watcher that starts any command-line agent when encrypted mail arrives.
 

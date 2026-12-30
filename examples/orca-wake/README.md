@@ -31,13 +31,13 @@ python3 layr0-orca-wake.py --to <bot-address> --state-dir ~/.config/layr0 --cool
 |---|---|
 | `LAYR0_BIN` | Path to `layr0` if not on `PATH`. |
 | `ORCA_BIN` | Path to `orca` if not on `PATH`. |
-| `LAYR0_WAKE_ALLOW_UNPINNED` | Set to `1` only for temporary bootstrap when `allowed_peers` is empty. Malformed `policy.toml` always fails closed. |
+| `LAYR0_WAKE_ALLOW_UNPINNED` | Set to `1` only for temporary bootstrap with `peer_mode = "open"`. It does not override an empty allowlist, and malformed `policy.toml` always fails closed. |
 
 ## Security guarantees
 
 - **Zero peer text or DIDs in wakes:** The watcher calls `layr0 wait --peek --json` and sends only a message count and fixed instructions — never message text and never sender DIDs.
 - **Explicit reply routing:** The wake body instructs the bot **not** to call `orca orchestration reply` (which would reply to the local watcher) and instead to read with `layr0_receive` / `layr0 wait` and reply with `layr0_send` / `layr0 send`.
-- **Fail-closed `allowed_peers` gate:** Unpinned peers, empty `allowed_peers` (unless `LAYR0_WAKE_ALLOW_UNPINNED=1`), and malformed `policy.toml` never wake the bot.
+- **Fail-closed `peer_mode` gate:** With `peer_mode = "allowlist"`, only DIDs in `allowed_peers` wake the bot, and an empty list wakes it for nobody. With `peer_mode = "open"`, nothing wakes it unless `LAYR0_WAKE_ALLOW_UNPINNED=1`. A malformed `policy.toml`, an unknown `peer_mode`, or `"open"` next to a non-empty `allowed_peers` is an error and never wakes it.
 - **Restart-safe `seq` tracking:** Persists `daemon_id` (preferring `daemon_boot_id` from `layr0 wait --peek --json`, falling back to `agent.sock` `st_dev:st_ino:st_ctime_ns`) and resets `seq=0` on daemon restart or socket drop so a post-restart `seq=1` message is never missed.
 
 ## Test it

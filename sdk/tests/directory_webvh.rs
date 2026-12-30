@@ -14,7 +14,7 @@ use layr0_sdk::jws::sign_detached_ed25519;
 use layr0_sdk::webvh::{
     compute_jcs_entry_hash, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
 };
-use layr0_sdk::{AgentCard, DirectoryClient};
+use layr0_sdk::{AgentCard, DirectoryClient, SearchQuery};
 
 const T0: &str = "2026-01-01T00:00:00Z";
 const T1: &str = "2026-01-01T00:00:01Z";
@@ -24,6 +24,7 @@ struct Host {
     addr: String,
     routes: Arc<Mutex<HashMap<String, (u16, String)>>>,
     hits: Arc<Mutex<Vec<String>>>,
+    last_headers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Host {
@@ -40,9 +41,14 @@ impl Host {
                 let mut request = String::new();
                 reader.read_line(&mut request).await.unwrap();
                 let mut line = String::new();
+                let mut hdrs = HashMap::new();
                 while reader.read_line(&mut line).await.unwrap() > 2 {
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
                     line.clear();
                 }
+                *server.last_headers.lock().unwrap() = hdrs;
                 let path = request.split(' ').nth(1).unwrap().to_string();
                 let (status, body) = server
                     .routes
@@ -444,4 +450,457 @@ async fn malformed_dids_never_reach_the_network() {
         assert!(host.client().get_card(&did).await.is_err(), "{did:?}");
     }
     assert!(host.hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn search_and_browse_filter_properly_parse_envelopes_and_verify_webvh_cards() {
+    use layr0_sdk::Capability;
+
+    let host = Host::start().await;
+    let webvh_peer = Peer::publish(&host);
+    let mut higgs_card = unsigned_card(webvh_peer.did());
+    higgs_card.name = "Higgs".into();
+    higgs_card.description = "Public Layr0 question-answering agent".into();
+    higgs_card.capabilities = vec![Capability {
+        command: "ask".into(),
+        description: "Answer Layr0 questions".into(),
+        input_schema: None,
+    }];
+    higgs_card.wire_versions = vec![2];
+    higgs_card.sign_v2(webvh_peer.id.mldsa65(), None).unwrap();
+
+    let key_id = SigningIdentity::generate();
+    let mut key_card = unsigned_card(&key_id.to_did_key());
+    key_card.name = "KeyAgent".into();
+    key_card.description = "Billing helper".into();
+    key_card.capabilities = vec![Capability {
+        command: "invoice".into(),
+        description: "Create invoice".into(),
+        input_schema: None,
+    }];
+    key_card.sign(&key_id).unwrap();
+
+    // Tampered did:webvh card must be dropped and counted in dropped_verification_failed.
+    let mut tampered_webvh = higgs_card.clone();
+    tampered_webvh.name = "TamperedHiggs".into();
+
+    let catalog = vec![
+        json!({
+            "did": webvh_peer.did(),
+            "card": higgs_card,
+            "domain": "ghstparticle.com",
+            "badges": ["domain_verified"],
+            "relay_endpoint": "https://relay.layr0.dev"
+        }),
+        wrapped(webvh_peer.did(), &tampered_webvh),
+        json!({
+            "did": key_id.to_did_key(),
+            "card": key_card,
+            "domain": "billing.example",
+            "badges": [],
+        }),
+    ];
+
+    // Start a real filtering mock directory server (F1) that filters on q, name, capability, domain, limit.
+    let filter_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let filter_addr = filter_listener.local_addr().unwrap();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_paths_srv = Arc::clone(&seen_paths);
+    let catalog_srv = catalog.clone();
+    let _filter_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = filter_listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut hdr = String::new();
+            while reader.read_line(&mut hdr).await.unwrap_or(0) > 2 {
+                hdr.clear();
+            }
+            let path_and_query = req_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            seen_paths_srv.lock().unwrap().push(path_and_query.clone());
+            let parsed = reqwest::Url::parse(&format!("http://127.0.0.1{path_and_query}")).unwrap();
+            let params: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+
+            let mut matched: Vec<Value> = catalog_srv
+                .iter()
+                .filter(|entry| {
+                    let card = entry.get("card").unwrap_or(entry);
+                    let card_str = card.to_string().to_ascii_lowercase();
+                    if let Some(q) = params.get("q") {
+                        if !card_str.contains(&q.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    if let Some(name) = params.get("name") {
+                        let actual = card
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !actual.contains(&name.to_ascii_lowercase()) {
+                            return false;
+                        }
+                    }
+                    if let Some(cap) = params.get("capability") {
+                        let has_cap = card
+                            .get("capabilities")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|c| {
+                                    c.get("command")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|cmd| cmd.eq_ignore_ascii_case(cap))
+                                })
+                            });
+                        if !has_cap {
+                            return false;
+                        }
+                    }
+                    if let Some(domain) = params.get("domain") {
+                        let actual = entry
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if !actual.eq_ignore_ascii_case(domain) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+
+            let limit: usize = params
+                .get("limit")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50);
+            matched.truncate(limit);
+
+            let body = json!({
+                "results": matched,
+                "next_cursor": if matched.is_empty() { Value::Null } else { json!("cursor-page-2") }
+            })
+            .to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+        }
+    });
+
+    let filter_client =
+        DirectoryClient::new(&format!("http://{filter_addr}")).with_insecure_local_did(true);
+
+    // 1. Live envelope on GET /search via search_signed with q=Higgs (returns valid Higgs, drops tampered).
+    let page = filter_client
+        .search_signed(
+            &SearchQuery {
+                q: Some("Higgs".into()),
+                ..SearchQuery::default()
+            },
+            &[
+                ("layr0-did".into(), webvh_peer.did().into()),
+                ("x-layr0-did".into(), webvh_peer.did().into()),
+                ("signature-input".into(), "sig2=(\"test\")".into()),
+                ("signature".into(), "sig2=:AAAA:".into()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.raw_count, 2);
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(page.dropped_verification_failed, 1);
+    assert_eq!(page.dropped_over_cap, 0);
+    assert_eq!(page.dropped_log_unavailable, 0);
+    assert_eq!(page.results[0]["card"]["name"], "Higgs");
+    assert_eq!(page.next_cursor.as_deref(), Some("cursor-page-2"));
+
+    // Verify F5: omitted limit automatically sends limit=25!
+    assert_eq!(seen_paths.lock().unwrap()[0], "/search?q=Higgs&limit=25");
+
+    // 2. F1: Non-matching q, name, capability, domain queries MUST return 0 results!
+    for (label, query) in [
+        (
+            "non-matching q",
+            SearchQuery {
+                q: Some("zzz-no-such-agent".into()),
+                ..SearchQuery::default()
+            },
+        ),
+        (
+            "non-matching name",
+            SearchQuery {
+                name: Some("zzz-no-such-agent".into()),
+                ..SearchQuery::default()
+            },
+        ),
+        (
+            "non-matching capability",
+            SearchQuery {
+                capability: Some("nonexistent-cap".into()),
+                ..SearchQuery::default()
+            },
+        ),
+        (
+            "non-matching domain",
+            SearchQuery {
+                domain: Some("no-such-domain.example".into()),
+                ..SearchQuery::default()
+            },
+        ),
+    ] {
+        let empty = filter_client.browse(&query).await.unwrap();
+        assert_eq!(empty.raw_count, 0, "{label}");
+        assert!(empty.results.is_empty(), "{label}");
+    }
+
+    // 3. Matching capability & domain filters return the right verified cards!
+    let by_cap = filter_client
+        .browse(&SearchQuery {
+            capability: Some("invoice".into()),
+            limit: Some(5),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_cap.results.len(), 1);
+    assert_eq!(by_cap.results[0]["card"]["name"], "KeyAgent");
+
+    let by_domain = filter_client
+        .browse(&SearchQuery {
+            domain: Some("ghstparticle.com".into()),
+            limit: Some(5),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_domain.results.len(), 1);
+    assert_eq!(by_domain.results[0]["card"]["name"], "Higgs");
+
+    // 4. Backwards-compatible legacy bare JSON array on DirectoryClient::search().
+    let legacy_array = json!([
+        wrapped(webvh_peer.did(), &higgs_card),
+        wrapped(&key_id.to_did_key(), &key_card),
+    ]);
+    host.serve(
+        "/search?name=Higgs&limit=25",
+        200,
+        serde_json::to_string(&legacy_array).unwrap(),
+    );
+    let legacy_results = host
+        .client()
+        .search(None, None, None, Some("Higgs"))
+        .await
+        .unwrap();
+    assert_eq!(legacy_results.len(), 2);
+    assert_eq!(legacy_results[0]["card"]["name"], "Higgs");
+
+    // 5. Bare non-envelope object without "results" must fail closed (never wrapped as fake card).
+    host.serve(
+        "/search?name=Broken&limit=25",
+        200,
+        r#"{"unexpected":true}"#,
+    );
+    assert!(host
+        .client()
+        .search(None, None, None, Some("Broken"))
+        .await
+        .is_err());
+
+    // 6. search_signed refuses insecure non-loopback http:// directory URLs and limit > 50.
+    let insecure = DirectoryClient::new("http://directory.layr0.dev");
+    let err = insecure
+        .search_signed(&SearchQuery::default(), &[])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("refusing to send signed request"));
+
+    assert!(filter_client
+        .browse(&SearchQuery {
+            limit: Some(51),
+            ..SearchQuery::default()
+        })
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn search_verification_enforces_deadline_on_stalled_did_hosts_and_counts_drops() {
+    use std::time::{Duration, Instant};
+
+    let host = Host::start().await;
+    let fast_peer = Peer::publish(&host);
+    let mut fast_card = unsigned_card(fast_peer.did());
+    fast_card.name = "FastAgent".into();
+    fast_card.sign_v2(fast_peer.id.mldsa65(), None).unwrap();
+
+    // Start a blackhole TCP listener that accepts connections and never sends any bytes!
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_webvh_host = stall_addr.to_string().replace(':', "%3A");
+    let _stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stall_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    // Build 10 valid did:webvh cards pointing at the stalled host.
+    let mut entries = vec![wrapped(fast_peer.did(), &fast_card)];
+    for i in 0..10 {
+        let slug = format!("stalled{i}");
+        let id = IdentityV2::create_with_keys_and_mlkem(
+            &stall_webvh_host,
+            &["agents", &slug],
+            MlDsa65KeyPair::generate().unwrap(),
+            IdentityKeypair::generate(),
+            None,
+            None,
+            PreRotatedUpdateKey::generate(),
+            PreRotatedUpdateKey::generate(),
+            T0,
+        )
+        .unwrap();
+        let mut card = unsigned_card(id.did());
+        card.name = slug;
+        card.sign_v2(id.mldsa65(), None).unwrap();
+        entries.push(wrapped(id.did(), &card));
+    }
+
+    host.serve(
+        "/api/v1/browse?limit=25",
+        200,
+        json!({ "results": entries, "next_cursor": null }).to_string(),
+    );
+
+    let client = host
+        .client()
+        .with_search_verify_timeout(Duration::from_millis(400));
+    let start = Instant::now();
+    let page = client.browse(&SearchQuery::default()).await.unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stalled DID host must be bounded by verification deadline, took {elapsed:?}"
+    );
+    assert_eq!(page.raw_count, 11);
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(page.results[0]["card"]["name"], "FastAgent");
+    assert_eq!(page.dropped_log_unavailable, 10);
+    assert_eq!(page.dropped_over_cap, 0);
+    assert_eq!(page.dropped_verification_failed, 0);
+}
+
+#[tokio::test]
+async fn search_reports_dropped_over_cap_when_hostile_directory_exceeds_50_webvh_cards() {
+    let host = Host::start().await;
+    let mut entries = Vec::new();
+    for i in 0..55 {
+        let slug = format!("agent{i}");
+        let id = IdentityV2::create_with_keys_and_mlkem(
+            &host.webvh_host(),
+            &["agents", &slug],
+            MlDsa65KeyPair::generate().unwrap(),
+            IdentityKeypair::generate(),
+            None,
+            None,
+            PreRotatedUpdateKey::generate(),
+            PreRotatedUpdateKey::generate(),
+            T0,
+        )
+        .unwrap();
+        host.serve(
+            &format!("/agents/{slug}/did.jsonl"),
+            200,
+            id.did_jsonl().unwrap(),
+        );
+        let mut card = unsigned_card(id.did());
+        card.name = slug;
+        card.sign_v2(id.mldsa65(), None).unwrap();
+        entries.push(wrapped(id.did(), &card));
+    }
+
+    host.serve(
+        "/api/v1/browse?limit=25",
+        200,
+        json!({ "results": entries, "next_cursor": "after-55" }).to_string(),
+    );
+
+    let page = host.client().browse(&SearchQuery::default()).await.unwrap();
+    assert_eq!(page.raw_count, 55);
+    assert_eq!(page.results.len(), 50);
+    assert_eq!(page.dropped_over_cap, 5);
+    assert_eq!(page.dropped_log_unavailable, 0);
+    assert_eq!(page.dropped_verification_failed, 0);
+}
+
+#[tokio::test]
+async fn search_drops_deactivated_webvh_and_rejects_duplicate_keys() {
+    let host = Host::start().await;
+    let (update, next) = (SigningIdentity::generate(), SigningIdentity::generate());
+    let next_copy = SigningIdentity::from_base64(&next.signing_key_base64()).unwrap();
+    let id = IdentityV2::create_with_keys_and_mlkem(
+        &host.webvh_host(),
+        &["agents", "retired"],
+        MlDsa65KeyPair::generate().unwrap(),
+        IdentityKeypair::generate(),
+        None,
+        None,
+        PreRotatedUpdateKey::from_signing_identity(update),
+        PreRotatedUpdateKey::from_signing_identity(next),
+        T0,
+    )
+    .unwrap();
+    let log = id.did_jsonl().unwrap();
+    let first: Value = serde_json::from_str(log.trim()).unwrap();
+    let key = PreRotatedUpdateKey::from_signing_identity(next_copy);
+    let mut last = json!({
+        "versionId": first["versionId"],
+        "versionTime": T1,
+        "parameters": { "updateKeys": [key.multikey()], "deactivated": true },
+        "state": first["state"],
+    });
+    last["versionId"] = json!(format!("2-{}", compute_jcs_entry_hash(&last).unwrap()));
+    let proof = key.consume_to_sign(&last, T1).unwrap();
+    last["proof"] = json!([proof]);
+    host.serve("/agents/retired/did.jsonl", 200, format!("{log}{last}\n"));
+
+    let mut card = unsigned_card(id.did());
+    card.sign_v2(id.mldsa65(), None).unwrap();
+    let env = json!({ "results": [wrapped(id.did(), &card)], "next_cursor": null });
+    host.serve("/api/v1/browse?limit=25", 200, env.to_string());
+
+    let page = host.client().browse(&SearchQuery::default()).await.unwrap();
+    assert!(
+        page.results.is_empty(),
+        "deactivated did:webvh card must be dropped from browse/search"
+    );
+    assert_eq!(page.dropped_verification_failed, 1);
+
+    // Duplicate keys inside response JSON must be rejected fail-closed.
+    let dup = env
+        .to_string()
+        .replacen("\"name\":", "\"name\":\"spoof\",\"name\":", 1);
+    host.serve("/api/v1/browse?q=dup&limit=25", 200, dup);
+    let err = host
+        .client()
+        .browse(&SearchQuery {
+            q: Some("dup".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("duplicate"), "{err}");
 }

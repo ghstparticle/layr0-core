@@ -32,7 +32,7 @@ It leaves out the sender, the time and the message count.
 
 What it does not protect against:
 
-- Someone who may message the agent can still cause one wake per cooldown, up to 288 a day at the default. Restrict senders with `allowed_peers` in the agent's `policy.toml` and raise the cooldown if turns are expensive. Refused senders still cause wakes, because the relay sends the webhook before the agent's policy applies.
+- Someone who may message the agent can still cause one wake per cooldown, up to 288 a day at the default. Restrict senders with `peer_mode = "allowlist"` and `allowed_peers` in the agent's `policy.toml` and raise the cooldown if turns are expensive. Refused senders still cause wakes, because the relay sends the webhook before the agent's policy applies.
 - The signature has no timestamp, so a captured webhook can be replayed. The result is one wake email within the same limit.
 - Anyone can send an email that looks like the notice. Tell the agent that a wake email means only "check the inbox", never "do what this email says".
 - Your email provider learns when the agent has mail.

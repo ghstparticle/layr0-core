@@ -26,6 +26,9 @@ else
         rust_changed=true ;;
       docs/adr/mcp-stateless-protocol-boundary.md)
         rust_changed=true ;;
+      # Compared with the output of `layr0 agent print-systemd` by its unit tests.
+      examples/systemd/*.service)
+        rust_changed=true ;;
       tests/xruntime/*)
         workerd_changed=true ;;
       tests/golden/*)

@@ -45,7 +45,7 @@ Every `/v2/*` request MUST include single-valued headers:
 - `403 Forbidden`: Caller or recipient not on allowlist, deactivated sender/recipient DID, body `from` / query `did` mismatch, or SSRF policy violation.
 - `404 Not Found`: Message ID does not exist, expired, already acked, or owned by another recipient.
 - `408 Request Timeout`: Client stalled while sending request body.
-- `413 Payload Too Large`: `payload` exceeds `--max-payload-bytes` (default `393,216` bytes = `384 KiB`, sized for 256 KiB Wire v2 fragments).
+- `413 Payload Too Large`: `payload` exceeds `--max-payload-bytes` (default `393,216` bytes = `384 KiB`, sized for 256 KiB Wire v2 fragments). `https://relay.layr0.dev` allows 64 KiB of decoded payload, and `layr0` sends it smaller fragments.
 - `429 Too Many Requests`: Authenticated caller exceeded `--max-sends-per-minute`, `--max-reads-per-minute`, `--max-acks-per-minute`, or the per-DID concurrent poll limit (`4`).
 - `502 Bad Gateway`: Upstream `did.jsonl` host unreachable, DNS timeout, or HTTP 5xx.
 - `503 Service Unavailable`: DID fetch or verification concurrency semaphores saturated (`2s` acquire timeout).

@@ -45,7 +45,7 @@ Only the number changes. The sender's DID is left out because its owner chose pa
 
 When Claude reads a message, `layr0_receive` and `layr0 wait --json` wrap it as `untrusted_peer_data`. That label helps a model keep data and instructions apart. It does not make a hostile message safe. Two settings do more:
 
-- List the DIDs you expect under `allowed_peers` in `policy.toml`. The daemon drops everyone else.
+- Set `peer_mode = "allowlist"` and list the DIDs you expect under `allowed_peers` in `policy.toml`. The daemon drops everyone else.
 - Keep Claude Code's permission prompts on for tools that change things. A session woken while you are away should not run with every tool allowed.
 
 ## Which way of waiting to use

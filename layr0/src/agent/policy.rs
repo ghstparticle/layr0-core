@@ -8,6 +8,7 @@
 //!   - `allowed_audiences` (out-of-policy audience parks as `PendingApproval(id)` and fails closed on timeout)
 //!   - `max_ttl_secs` (`<= 86_400` s / 24h for `/email/*`)
 //!   - `bound_from` (`pol` MUST contain a single `["==", ".from", bound_from]`; duplicate `.from` rejected)
+//! - Peer admission: explicit `peer_mode` (`"open"` or `"allowlist"`) plus `allowed_peers`
 //! - `SignHttpRequest`: **default-deny** `allowed_http_hosts` allowlist (empty = deny all;
 //!   explicit hostnames or explicit `"*"` opt-in required).
 
@@ -54,10 +55,55 @@ pub enum PolicyDecision {
     Denied(String),
 }
 
+/// Who may exchange messages with this daemon (`peer_mode` in `policy.toml`).
+///
+/// Any other string fails to parse, so a typo stops the daemon instead of opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerMode {
+    /// Every peer DID is admitted. `allowed_peers` must be empty.
+    Open,
+    /// Only DIDs in `allowed_peers` are admitted. An empty list admits nobody.
+    Allowlist,
+}
+
+impl PeerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Allowlist => "allowlist",
+        }
+    }
+}
+
+impl fmt::Display for PeerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Comment block written above `peer_mode` in a new `policy.toml`.
+const POLICY_TOML_HEADER: &str = r#"# Layr0 daemon policy. Restart `layr0 agent` after editing.
+#
+# peer_mode decides who may exchange messages with this agent:
+#   "open"       Any peer DID. allowed_peers must stay empty.
+#   "allowlist"  Only the DIDs in allowed_peers. An empty list admits nobody.
+#
+# To admit only peers you name, change both lines together:
+#   peer_mode = "allowlist"
+#   allowed_peers = ["did:webvh:<scid>:directory.layr0.dev:agents:<name>"]
+"#;
+
 /// Daemon policy loaded from `<state_dir>/policy.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyConfig {
+    /// Whether any peer is admitted or only those in `allowed_peers`. A file that omits it
+    /// gets a mode inferred by [`PolicyConfig::from_toml`].
+    pub peer_mode: PeerMode,
+    /// Peer DIDs admitted when `peer_mode` is `"allowlist"`, enforced on direct UDP and relay
+    /// paths (`Connect`, `Send`, and inbound packets). Must be empty when it is `"open"`.
+    pub allowed_peers: Vec<String>,
     /// Authorized Unix UIDs permitted to connect to the agent socket (`agent.sock`).
     /// Empty means only the daemon's own effective UID is allowed.
     pub allowed_uids: Vec<u32>,
@@ -94,9 +140,6 @@ pub struct PolicyConfig {
     /// passed to `layr0 agent`. When populated, enforces a strict allowlist (plus any
     /// explicit operator `--relay-url`). Never permits arbitrary untrusted URLs.
     pub allowed_relay_urls: Vec<String>,
-    /// Optional peer DID allowlist enforced consistently across both direct UDP and HTTP
-    /// relay paths (`Connect`, `Send`, and inbound relay packets). Empty permits any peer.
-    pub allowed_peers: Vec<String>,
     /// Seconds a parked out-of-policy request waits for `layr0 approve` before failing closed.
     pub approval_timeout_secs: u64,
     /// Whether `AgentOp::Send` with `sealed: None` may automatically fall back to non-FS
@@ -118,6 +161,8 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            peer_mode: PeerMode::Open,
+            allowed_peers: Vec::new(),
             allowed_uids: Vec::new(),
             allowed_gids: Vec::new(),
             operator_uids: Vec::new(),
@@ -129,7 +174,6 @@ impl Default for PolicyConfig {
             multimail_service_did: None,
             allowed_http_hosts: Vec::new(),
             allowed_relay_urls: Vec::new(),
-            allowed_peers: Vec::new(),
             approval_timeout_secs: 30,
             allow_sealed_fallback: true,
             trusted_owner_roots: Vec::new(),
@@ -147,7 +191,49 @@ impl PolicyConfig {
         }
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
+        let (policy, mode_was_set) =
+            Self::from_toml(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        if !mode_was_set && policy.peer_mode == PeerMode::Open {
+            tracing::warn!(
+                path = %path.display(),
+                "policy.toml has no peer_mode and allowed_peers is empty, so every peer is \
+                 admitted; set peer_mode = \"open\" to keep this, or peer_mode = \"allowlist\" \
+                 to admit only allowed_peers"
+            );
+        }
+        Ok(policy)
+    }
+
+    /// Parse and validate `policy.toml` text. The flag says whether the file set `peer_mode`.
+    ///
+    /// Files written before `peer_mode` existed keep their meaning: a non-empty
+    /// `allowed_peers` is an allowlist, an empty one is open.
+    pub fn from_toml(text: &str) -> Result<(Self, bool), String> {
+        #[derive(Deserialize)]
+        struct ExplicitMode {
+            peer_mode: Option<PeerMode>,
+        }
+
+        let mut policy: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let explicit: ExplicitMode = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mode_was_set = explicit.peer_mode.is_some();
+        if !mode_was_set && !policy.allowed_peers.is_empty() {
+            policy.peer_mode = PeerMode::Allowlist;
+        }
+        policy.validate_peer_mode()?;
+        Ok((policy, mode_was_set))
+    }
+
+    /// Refuse `peer_mode = "open"` next to a list of peers that it would silently ignore.
+    fn validate_peer_mode(&self) -> Result<(), String> {
+        if self.peer_mode == PeerMode::Open && !self.allowed_peers.is_empty() {
+            return Err(
+                "peer_mode = \"open\" admits every peer, but allowed_peers is not empty; set \
+                 peer_mode = \"allowlist\" to enforce the list, or empty allowed_peers"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Write `policy.toml` to `state_dir` if it does not yet exist.
@@ -156,8 +242,10 @@ impl PolicyConfig {
         if path.exists() {
             return Ok(());
         }
-        let rendered = toml::to_string_pretty(self)
+        self.validate_peer_mode()?;
+        let body = toml::to_string_pretty(self)
             .map_err(|e| format!("serialize default policy.toml: {e}"))?;
+        let rendered = format!("{POLICY_TOML_HEADER}{body}");
         crate::custody::atomic_write_bytes(&path, rendered.as_bytes(), 0o600)
             .map_err(|e| e.to_string())
     }
@@ -541,10 +629,21 @@ impl PolicyConfig {
         }
     }
 
-    /// Evaluate a peer DID against `allowed_peers` consistently across UDP and relay paths.
-    /// Empty `allowed_peers` permits any peer DID; populated `allowed_peers` enforces a strict allowlist.
+    /// Evaluate a peer DID against `peer_mode` and `allowed_peers`, for UDP and relay paths alike.
+    ///
+    /// A non-empty `allowed_peers` is always enforced. [`Self::from_toml`] refuses it next to
+    /// `peer_mode = "open"`; a policy built in code that way is treated as an allowlist.
     pub fn evaluate_peer(&self, peer_did: &str) -> PolicyDecision {
-        if self.allowed_peers.is_empty() || self.allowed_peers.iter().any(|p| p == peer_did) {
+        if self.allowed_peers.is_empty() {
+            return match self.peer_mode {
+                PeerMode::Open => PolicyDecision::Allowed,
+                PeerMode::Allowlist => PolicyDecision::Denied(format!(
+                    "peer DID '{peer_did}' is not permitted: peer_mode is \"allowlist\" and \
+                     allowed_peers is empty"
+                )),
+            };
+        }
+        if self.allowed_peers.iter().any(|p| p == peer_did) {
             PolicyDecision::Allowed
         } else {
             PolicyDecision::Denied(format!(
@@ -722,5 +821,104 @@ mod tests {
             strict.evaluate_peer("did:webvh:xyz:example.com:agents:mallory"),
             PolicyDecision::Denied(_)
         ));
+    }
+
+    const BOB: &str = "did:webvh:abc:example.com:agents:bob";
+    const MALLORY: &str = "did:webvh:xyz:example.com:agents:mallory";
+
+    fn admits(policy: &PolicyConfig, did: &str) -> bool {
+        policy.evaluate_peer(did) == PolicyDecision::Allowed
+    }
+
+    #[test]
+    fn explicit_allowlist_with_no_peers_denies_everyone() {
+        for text in [
+            "peer_mode = \"allowlist\"\nallowed_peers = []\n",
+            "peer_mode = \"allowlist\"\n",
+        ] {
+            let (policy, mode_was_set) = PolicyConfig::from_toml(text).unwrap();
+            assert!(mode_was_set);
+            assert_eq!(policy.peer_mode, PeerMode::Allowlist);
+            assert!(!admits(&policy, BOB), "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_modes_admit_who_they_say() {
+        let (open, _) = PolicyConfig::from_toml("peer_mode = \"open\"\n").unwrap();
+        assert!(admits(&open, BOB) && admits(&open, MALLORY));
+
+        let text = format!("peer_mode = \"allowlist\"\nallowed_peers = [\"{BOB}\"]\n");
+        let (strict, _) = PolicyConfig::from_toml(&text).unwrap();
+        assert!(admits(&strict, BOB) && !admits(&strict, MALLORY));
+    }
+
+    #[test]
+    fn open_mode_with_peers_is_a_configuration_error() {
+        let text = format!("peer_mode = \"open\"\nallowed_peers = [\"{BOB}\"]\n");
+        let err = PolicyConfig::from_toml(&text).unwrap_err();
+        assert!(err.contains("allowed_peers is not empty"), "{err}");
+
+        // The same contradiction built in code still enforces the list and is never written.
+        let policy = PolicyConfig {
+            peer_mode: PeerMode::Open,
+            allowed_peers: vec![BOB.to_string()],
+            ..PolicyConfig::default()
+        };
+        assert!(admits(&policy, BOB) && !admits(&policy, MALLORY));
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(policy.write_default_if_missing(dir.path()).is_err());
+        assert!(!dir.path().join("policy.toml").exists());
+    }
+
+    #[test]
+    fn unknown_peer_mode_is_a_parse_error() {
+        for value in ["\"closed\"", "\"Allowlist\"", "\"\"", "true", "[\"open\"]"] {
+            let text = format!("peer_mode = {value}\n");
+            assert!(PolicyConfig::from_toml(&text).is_err(), "{value}");
+        }
+        let err = PolicyConfig::from_toml("peer_mode = \"closed\"\n").unwrap_err();
+        assert!(err.contains("open") && err.contains("allowlist"), "{err}");
+    }
+
+    #[test]
+    fn omitted_peer_mode_keeps_its_old_meaning() {
+        for text in ["", "allowed_peers = []\n", "max_ttl_secs = 60\n"] {
+            let (policy, mode_was_set) = PolicyConfig::from_toml(text).unwrap();
+            assert!(!mode_was_set);
+            assert_eq!(policy.peer_mode, PeerMode::Open);
+            assert!(admits(&policy, BOB), "{text}");
+        }
+        let text = format!("allowed_peers = [\"{BOB}\"]\n");
+        let (policy, mode_was_set) = PolicyConfig::from_toml(&text).unwrap();
+        assert!(!mode_was_set);
+        assert_eq!(policy.peer_mode, PeerMode::Allowlist);
+        assert!(admits(&policy, BOB) && !admits(&policy, MALLORY));
+    }
+
+    #[test]
+    fn written_policy_states_its_mode_and_loads_back() {
+        for (peer_mode, allowed_peers) in [
+            (PeerMode::Open, vec![]),
+            (PeerMode::Allowlist, vec![]),
+            (PeerMode::Allowlist, vec![BOB.to_string()]),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let policy = PolicyConfig {
+                peer_mode,
+                allowed_peers: allowed_peers.clone(),
+                ..PolicyConfig::default()
+            };
+            policy.write_default_if_missing(dir.path()).unwrap();
+            let text = fs::read_to_string(dir.path().join("policy.toml")).unwrap();
+            assert!(
+                text.contains(&format!("\npeer_mode = \"{peer_mode}\"\n")),
+                "{text}"
+            );
+            let (loaded, mode_was_set) = PolicyConfig::from_toml(&text).unwrap();
+            assert!(mode_was_set);
+            assert_eq!(loaded.peer_mode, peer_mode);
+            assert_eq!(loaded.allowed_peers, allowed_peers);
+        }
     }
 }

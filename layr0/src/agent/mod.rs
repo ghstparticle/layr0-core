@@ -76,7 +76,7 @@ use layr0_sdk::delegation_v1::{
 use layr0_sdk::delegation_v2::{parse_proof_multihash, DelegationV2Payload, PolicyPredicate};
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HEADER_LAYR0_SESSION, HTTPSIG_MAX_REQUEST_TTL_SECS};
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
-use layr0_sdk::standalone::{RELAY_FRAGMENT_BUDGET, UDP_FRAGMENT_BUDGET};
+use layr0_sdk::standalone::UDP_FRAGMENT_BUDGET;
 use layr0_sdk::webvh::resolve::MAX_LOG_ENTRIES as MAX_WEBVH_LOG_ENTRIES;
 use layr0_sdk::webvh::scid::validate_sha256_multihash_b58;
 use layr0_sdk::webvh::{
@@ -2520,6 +2520,7 @@ impl AgentDaemon {
                     pending_approvals,
                     protocol_version: crate::agent::ops::SOCKET_PROTOCOL_VERSION,
                     session_id,
+                    peer_mode: Some(self.policy.peer_mode),
                     allowed_mailboxes: self.policy.allowed_mailboxes.clone(),
                     multimail_service_did: self.policy.multimail_service_did.clone(),
                     relay_url: self.current_relay_url(),
@@ -2796,6 +2797,110 @@ impl AgentDaemon {
                 let id = self.identity.read().await;
                 let did = id.did().to_string();
                 match id.sign_relay_http_request("GET", &target_uri, b"", created, ttl, &nonce) {
+                    Ok(headers) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "allowed",
+                            Some(&format!("GET {target_uri}")),
+                        );
+                        AgentResponse::SignedHttpRequest {
+                            did,
+                            session_id: String::new(),
+                            content_digest: headers.content_digest,
+                            date: headers.date,
+                            signature_input: headers.signature_input,
+                            signature: headers.signature,
+                            signature_agent: None,
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "error",
+                            Some(&e.to_string()),
+                        );
+                        AgentResponse::Error {
+                            code: "sign_failed".to_string(),
+                            message: e.to_string(),
+                        }
+                    }
+                }
+            }
+
+            AgentOp::SignDirectorySearch { target_uri } => {
+                const DEFAULT_DIRECTORY_ORIGIN: &str = "https://directory.layr0.dev";
+                let (parsed, origin) =
+                    match crate::custody::validate_directory_search_uri(&target_uri) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = self.audit.record(
+                                creds.pid,
+                                creds.uid,
+                                op_name,
+                                "denied_invalid",
+                                Some(&e),
+                            );
+                            return AgentResponse::Error {
+                                code: "invalid_search_url".to_string(),
+                                message: e,
+                            };
+                        }
+                    };
+
+                let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                let is_loopback_ip = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+
+                let allowed = match parsed.scheme() {
+                    "http" => self.allow_insecure_local_relay && is_loopback_ip,
+                    "https" => {
+                        origin == DEFAULT_DIRECTORY_ORIGIN
+                            || (self.allow_insecure_local_relay && is_loopback_ip)
+                            || matches!(
+                                self.policy.evaluate_http_sign(&target_uri),
+                                PolicyDecision::Allowed
+                            )
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    let msg = if parsed.scheme() == "http" {
+                        format!(
+                            "host_not_allowed: refusing plaintext http:// directory search URL '{origin}' \
+                             without daemon --allow-insecure-local-relay on loopback"
+                        )
+                    } else {
+                        format!(
+                            "host_not_allowed: directory host '{host}' is not '{DEFAULT_DIRECTORY_ORIGIN}' \
+                             and not in policy.toml allowed_http_hosts"
+                        )
+                    };
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        op_name,
+                        "denied_policy",
+                        Some(&msg),
+                    );
+                    return AgentResponse::Error {
+                        code: "host_not_allowed".to_string(),
+                        message: msg,
+                    };
+                }
+
+                let created = Utc::now().timestamp().max(0) as u64;
+                let ttl = DEFAULT_HTTP_SIG_TTL_SECS.clamp(1, HTTPSIG_MAX_REQUEST_TTL_SECS);
+                let nonce = uuid::Uuid::new_v4().to_string();
+                let id = self.identity.read().await;
+                let did = id.did().to_string();
+                match id.sign_directory_search_request(&target_uri, created, ttl, &nonce) {
                     Ok(headers) => {
                         let _ = self.audit.record(
                             creds.pid,
@@ -4372,7 +4477,7 @@ impl AgentDaemon {
         let packets = match self.session_manager.prepare_outbound_fragmented(
             peer_id,
             &payload,
-            RELAY_FRAGMENT_BUDGET,
+            relay.fragment_budget(),
         ) {
             Ok(pkts) => pkts,
             Err(e) => {
@@ -4468,8 +4573,12 @@ impl AgentDaemon {
             let _ = self
                 .audit
                 .record(creds.pid, creds.uid, "send", "error", Some(&e.to_string()));
+            let code = match e {
+                RelayClientError::PayloadTooLarge { .. } => e.daemon_error_code(),
+                _ => "relay_send_failed",
+            };
             return AgentResponse::Error {
-                code: "relay_send_failed".to_string(),
+                code: code.to_string(),
                 message: format!("relay sealed_pq_v1 send failed: {e}"),
             };
         }
@@ -9440,7 +9549,11 @@ mod tests {
 
         fn encrypt(&self, payload: &[u8]) -> Vec<Vec<u8>> {
             self.sm
-                .prepare_outbound_fragmented(self.daemon_id, payload, RELAY_FRAGMENT_BUDGET)
+                .prepare_outbound_fragmented(
+                    self.daemon_id,
+                    payload,
+                    layr0_sdk::standalone::RELAY_FRAGMENT_BUDGET,
+                )
                 .unwrap()
                 .iter()
                 .map(|p| p.as_bytes().to_vec())
@@ -10664,7 +10777,11 @@ mod tests {
         // Relay budget still fits 3,000 B in a single packet.
         let relay_pkts = daemon
             .session_manager
-            .prepare_outbound_fragmented(peer_id, &payload, RELAY_FRAGMENT_BUDGET)
+            .prepare_outbound_fragmented(
+                peer_id,
+                &payload,
+                layr0_sdk::standalone::RELAY_FRAGMENT_BUDGET,
+            )
             .unwrap();
         assert_eq!(
             relay_pkts.len(),

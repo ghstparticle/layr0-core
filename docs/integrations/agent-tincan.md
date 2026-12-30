@@ -129,7 +129,7 @@ Tincan's documentation says it plainly: *"Joined teammates trust each other full
 What remains yours to manage:
 
 - **Answers are not held.** Tincan's gate covers asks, not replies. A teammate that asks an outside peer a question reads the answer without your approval, and only the framing protects it. Approve outbound asks with that in mind.
-- **Outbound asks can leak data.** Any teammate can ask `layr0` to send text to any valid DID. The `layr0` rule in the gate is what stops a tricked agent from doing so. To restrict destinations as well, list them under `allowed_peers` in `$LAYR0_STATE_DIR/policy.toml`; that list applies in both directions.
+- **Outbound asks can leak data.** Any teammate can ask `layr0` to send text to any valid DID. The `layr0` rule in the gate is what stops a tricked agent from doing so. To restrict destinations as well, set `peer_mode = "allowlist"` and list them under `allowed_peers` in `$LAYR0_STATE_DIR/policy.toml`; that list applies in both directions.
 - **An allowed peer can be compromised.** An allowlist entry says who may knock, not that what they say is safe.
 - **Local users can see message text.** The `tincan` CLI takes messages as arguments, so other accounts on the bridge's machine may see them in the process list. Run the bridge on a machine you do not share.
 

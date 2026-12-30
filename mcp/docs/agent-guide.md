@@ -268,6 +268,7 @@ external effect or repeats a non-convergent transition), **consuming**
 | `layr0_publish` | naturally idempotent | No — directory registration is an upsert of the same signed card | Safe to retry |
 | `layr0_add_peer` | naturally idempotent | No — an existing ready peer answers `already_added`; a stale one re-drives setup | Safe to retry |
 | `layr0_discover` | read-only (plus idempotent auto-add) | No | Safe to retry |
+| `layr0_search` | read-only | No | Safe to retry |
 | `layr0_send` | mutating — key advised | **Yes** — a retry is a second encrypted message to the peer | Without a key, a retry duplicates the message; the peer sees it twice |
 | `layr0_receive` | **consuming** | **Yes** — see below | Without a key, a lost response loses the drained batch permanently |
 | `layr0_invoke` | mutating — key advised | **Yes** — a retry re-runs the command on the peer | Without a key, a retry duplicates the remote command execution |

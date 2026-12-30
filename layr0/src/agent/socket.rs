@@ -140,6 +140,28 @@ pub struct AgentClient {
     socket_path: PathBuf,
 }
 
+/// Classified error from [`AgentClient::call_classified`] separating "daemon not running"
+/// (`NotFound` / `ConnectionRefused` on connect) from permission, I/O, or protocol errors.
+#[derive(Debug)]
+pub enum AgentCallError {
+    /// Socket path does not exist or nothing is listening on it.
+    NotRunning(String),
+    /// Socket connect/read/write failed for another reason (e.g. `PermissionDenied`, timeout, broken pipe).
+    Transport(String),
+    /// CBOR framing or encode/decode error.
+    Protocol(String),
+}
+
+impl std::fmt::Display for AgentCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning(m) | Self::Transport(m) | Self::Protocol(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for AgentCallError {}
+
 impl AgentClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
@@ -197,12 +219,35 @@ impl AgentClient {
 
     /// Send one typed [`AgentOp`] over a fresh Unix socket connection and return [`AgentResponse`].
     pub async fn call(&self, op: &AgentOp) -> Result<AgentResponse, String> {
+        self.call_classified(op).await.map_err(|e| e.to_string())
+    }
+
+    /// Send one typed [`AgentOp`] and classify connection failures so callers can distinguish
+    /// a stopped daemon from permission, I/O, or protocol errors.
+    pub async fn call_classified(&self, op: &AgentOp) -> Result<AgentResponse, AgentCallError> {
         let mut req_bytes = Vec::new();
         ciborium::into_writer(op, &mut req_bytes)
-            .map_err(|e| format!("encode AgentOp CBOR: {e}"))?;
-        let resp_bytes = self.call_raw_cbor(&req_bytes).await?;
+            .map_err(|e| AgentCallError::Protocol(format!("encode AgentOp CBOR: {e}")))?;
+        let mut stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
+            let msg = format!(
+                "failed to connect to layr0 agent socket {}: {e}",
+                self.socket_path.display()
+            );
+            match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                    AgentCallError::NotRunning(msg)
+                }
+                _ => AgentCallError::Transport(msg),
+            }
+        })?;
+        write_cbor_frame(&mut stream, &req_bytes)
+            .await
+            .map_err(|e| AgentCallError::Transport(format!("write socket frame: {e}")))?;
+        let resp_bytes = read_cbor_frame(&mut stream)
+            .await
+            .map_err(|e| AgentCallError::Transport(format!("read socket frame: {e}")))?;
         ciborium::from_reader(resp_bytes.as_slice())
-            .map_err(|e| format!("decode AgentResponse CBOR: {e}"))
+            .map_err(|e| AgentCallError::Protocol(format!("decode AgentResponse CBOR: {e}")))
     }
 
     /// Low-level helper sending raw CBOR bytes (also used by fuzz/property tests).

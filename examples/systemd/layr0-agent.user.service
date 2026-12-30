@@ -1,0 +1,28 @@
+# layr0 custody daemon in a rootless `systemd --user` session.
+# Every program you run can read the keys (custody=weak). Use only on a single-user machine.
+# Install as ~/.config/systemd/user/layr0-agent.service.
+# Setup: https://github.com/ghstparticle/layr0-core/blob/main/examples/systemd/README.md
+
+[Unit]
+Description=layr0 custody daemon (same-user keys)
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/layr0/agent.env
+ExecStart=%h/.local/bin/layr0 agent --state-dir %h/.config/layr0 --relay-url https://relay.layr0.dev --accept-weak-custody
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Only options that an unprivileged service manager can apply.
+UMask=0077
+NoNewPrivileges=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=default.target

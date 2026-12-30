@@ -172,6 +172,11 @@ async fn call_tool(state: &Arc<AppState>, tool_name: &str, args: Value) -> Resul
         // invoke manages its own locking so the relay bridge can deliver
         // the reply during the wait (GHST-712).
         tools::handle_invoke(args, state).await
+    } else if tool_name == "layr0_search" {
+        // layr0_search is strictly read-only and performs outbound directory + did:webvh
+        // log fetches; snapshot read-only handles under the lock and release it before
+        // any network I/O so concurrent tools and the relay bridge are never stalled.
+        tools::handle_search(args, state).await
     } else {
         let mut agent_state = state.agent_state.lock().await;
         tools::handle_tool_call(tool_name, args, &mut agent_state).await
@@ -711,5 +716,107 @@ mod idempotency_dispatch_tests {
         let response = handle_jsonrpc_request(state, request, era).await.unwrap();
         assert_eq!(response["error"]["code"], ERR_INVALID_REQUEST);
         assert_eq!(response["id"], Value::Null);
+    }
+
+    /// F3: `layr0_search` releases `state.agent_state` lock before any network I/O, so
+    /// concurrent MCP tool calls (and the relay bridge) are never blocked while a slow
+    /// directory or DID host responds.
+    #[tokio::test]
+    async fn layr0_search_does_not_block_concurrent_tool_calls_on_agent_state_lock() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let arrived_srv = Arc::clone(&arrived);
+        let release_srv = Arc::clone(&release);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            arrived_srv.notify_one();
+            release_srv.notified().await;
+            let body = r#"{"results":[],"next_cursor":null}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+        });
+
+        let state = app_state_with_inbox(&[]);
+        let peer_did = layr0_core::identity::SigningIdentity::generate().to_did_key();
+        {
+            let mut guard = state.agent_state.lock().await;
+            guard.directory_url = Some(format!("http://{addr}"));
+            guard
+                .peers
+                .push(tools::PeerEntry::new(peer_did.clone(), None, None));
+        }
+
+        let search_state = Arc::clone(&state);
+        let search_req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "layr0_search",
+                "arguments": { "browse": true, "q": "slow" }
+            }
+        });
+        let search_task = tokio::spawn(async move {
+            handle_jsonrpc_request(search_state, search_req, RequestEra::Legacy)
+                .await
+                .unwrap()
+        });
+
+        // Wait until the slow directory has received the search request and is stalled.
+        arrived.notified().await;
+
+        // A concurrent tool call that DOES acquire `agent_state.lock()` MUST complete promptly!
+        let concurrent_req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "layr0_request_notice",
+                "arguments": { "peer_did": peer_did }
+            }
+        });
+        let concurrent_resp = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            handle_jsonrpc_request(Arc::clone(&state), concurrent_req, RequestEra::Legacy),
+        )
+        .await
+        .expect("concurrent tool call must not stall behind layr0_search network I/O")
+        .unwrap();
+        assert!(
+            concurrent_resp.get("result").is_some(),
+            "concurrent tool succeeded: {concurrent_resp}"
+        );
+
+        // Unblock the slow directory and confirm layr0_search finishes cleanly.
+        release.notify_one();
+        let search_resp = search_task.await.unwrap();
+        assert!(
+            search_resp.get("result").is_some(),
+            "layr0_search succeeded: {search_resp}"
+        );
+        let text = search_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text");
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["provenance"], "untrusted_peer_data");
+        assert_eq!(parsed["data"]["mode"], "browse");
+        assert_eq!(parsed["data"]["request_signed"], false);
+        server.await.unwrap();
     }
 }

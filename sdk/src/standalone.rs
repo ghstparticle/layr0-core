@@ -52,22 +52,50 @@ const MAX_UDP_DATAGRAM: usize = 65_507;
 /// with `MessageTooLarge`.
 pub const UDP_FRAGMENT_BUDGET: usize = 1400;
 
-/// Per-packet budget the relay send path fragments to (W2 follow-up to B3,
-/// GHST-1165). The relay is a stream transport, but not an unbounded one: the
-/// production relay is a Cloudflare Worker, and Cloudflare caps a single
-/// WebSocket message at 1 MiB. Relay frames carry the ciphertext
-/// base64-encoded (4/3 expansion) inside a JSON envelope, so 256 KiB of
-/// packet bytes ≈ 342 KiB of base64 — comfortably under the 1 MiB frame cap
-/// with headroom for the envelope. The per-message size contract is symmetric
-/// end-to-end (GHST-1166 B3): payloads above the core's `MAX_MESSAGE_BYTES`
-/// (16 MiB) fail cleanly with `MessageTooLarge` at send time — the same cap
-/// the receiver's `FragmentAssembler` enforces — so a send that succeeds fits
-/// the receiver's per-message cap (the old `MAX_FRAGMENTS × 256 KiB ≈ 256 MiB`
-/// bound let "successful" sends exceed it outright). Not an unconditional
-/// delivery guarantee, though: the receiver's assembler also enforces a
-/// 64 MiB *global* retained-bytes budget, so more than four concurrent
-/// max-size (16 MiB) assemblies can still be rejected under memory pressure.
-pub const RELAY_FRAGMENT_BUDGET: usize = 256 * 1024;
+/// Largest payload `relay.layr0.dev` accepts in one envelope, after base64 decoding.
+/// Anything larger is refused with HTTP 413.
+pub const MANAGED_RELAY_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Room kept for the JSON around the payload: two DIDs of up to 1,024 bytes, the message type
+/// and the field names.
+const RELAY_ENVELOPE_JSON_RESERVE: usize = 4 * 1024;
+
+/// Per-packet budget for sending through a relay: 46,080 bytes (45 KiB).
+///
+/// The budget covers the 26-byte Type 0x06 header, the ciphertext and the 16-byte AEAD tag.
+/// The packet is then base64-encoded (4 bytes for every 3) into a JSON body:
+///
+/// ```text
+/// (65,536 - 4,096) / 4 * 3 = 46,080 packet bytes
+///  46,080 / 3 * 4 + 4,096  = 65,536 body bytes at most
+/// ```
+///
+/// So the whole request body, not only the decoded payload, stays within the managed relay's
+/// 64 KiB. A message may still be up to the core's `MAX_MESSAGE_BYTES` (16 MiB), the cap the
+/// receiver's `FragmentAssembler` enforces too. The receiver also holds at most 64 MiB of
+/// unfinished messages in total, so several very large ones at once can still be refused.
+pub const RELAY_FRAGMENT_BUDGET: usize =
+    (MANAGED_RELAY_MAX_PAYLOAD_BYTES - RELAY_ENVELOPE_JSON_RESERVE) / 4 * 3;
+
+/// Largest Type 0x06 packet a relay may carry: the budget for a self-hosted `layr0-relay`, whose
+/// default payload cap is 384 KiB of base64, and the size receivers must accept. Earlier
+/// releases sent packets this large to every relay.
+pub const SELF_HOSTED_RELAY_FRAGMENT_BUDGET: usize = 256 * 1024;
+
+// Keep the arithmetic above true by construction.
+const _: () = {
+    use layr0_core::message::fragment::{MAX_FRAGMENTS, MAX_MESSAGE_BYTES};
+    use layr0_core::protocol::wire::TYPE_SIX_MIN_SIZE;
+
+    assert!(
+        RELAY_FRAGMENT_BUDGET.div_ceil(3) * 4 + RELAY_ENVELOPE_JSON_RESERVE
+            <= MANAGED_RELAY_MAX_PAYLOAD_BYTES
+    );
+    // Smaller fragments must not lower the largest message that can be sent.
+    assert!(
+        (RELAY_FRAGMENT_BUDGET - TYPE_SIX_MIN_SIZE) * MAX_FRAGMENTS as usize >= MAX_MESSAGE_BYTES
+    );
+};
 
 /// An inbound message received from a peer.
 #[derive(Debug)]
@@ -1309,7 +1337,7 @@ mod tests {
         // 26-byte Type 0x06 header + 16-byte AEAD tag per packet.
         let chunk = RELAY_FRAGMENT_BUDGET - 42;
 
-        // Boundary: exactly one chunk is a single packet; +1 fragments.
+        // Boundary: exactly one chunk is a single packet.
         let boundary = vec![0x11u8; chunk];
         let packets = alice
             .prepare_outbound_fragmented(PeerId(1), &boundary, RELAY_FRAGMENT_BUDGET)
@@ -1335,6 +1363,23 @@ mod tests {
             }
         }
         assert_eq!(complete.expect("message completed"), payload);
+
+        // A full fragment between two DIDs of the maximum length is within the managed relay's
+        // limit as a complete request body, not only as a decoded payload.
+        assert_eq!(packets[0].as_bytes().len(), RELAY_FRAGMENT_BUDGET);
+        let did = "d".repeat(1024);
+        let body = serde_json::json!({
+            "from": did,
+            "to": did,
+            "type": "message",
+            "payload": BASE64_STANDARD.encode(packets[0].as_bytes()),
+        })
+        .to_string();
+        assert!(
+            body.len() <= MANAGED_RELAY_MAX_PAYLOAD_BYTES,
+            "relay request body is {} bytes",
+            body.len()
+        );
     }
 
     /// Establish a full bidirectional session between two fresh agents over UDP

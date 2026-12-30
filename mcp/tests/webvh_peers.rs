@@ -816,3 +816,54 @@ async fn default_daemon_bridge_rejects_unsupported_webvh_history_instead_of_drop
         "default bridge observe_webvh_log must fail closed instead of returning Ok: {obs_err}"
     );
 }
+
+#[tokio::test]
+async fn search_verifies_webvh_cards_wraps_untrusted_and_leaves_peers_empty() {
+    let host = Host::start().await;
+    let peer = Peer::publish(&host, "higgs", true);
+    let (mut state, _) = host.state();
+    host.serve_card(&peer.id);
+    let card_path = format!("/cards/{}", peer.id.did().replace('%', "%25"));
+    let (_, raw_entry) = host.routes.lock().unwrap()[&card_path].clone();
+    let valid_entry: Value = serde_json::from_str(&raw_entry).unwrap();
+    let mut tampered_entry = valid_entry.clone();
+    tampered_entry["card"]["name"] = json!("Tampered");
+
+    let envelope = json!({
+        "results": [valid_entry, tampered_entry],
+        "next_cursor": "cursor-2"
+    });
+    host.serve("/api/v1/browse", 200, envelope.to_string());
+
+    let out = call(
+        &mut state,
+        "layr0_search",
+        json!({ "q": "higgs", "browse": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["provenance"], "untrusted_peer_data");
+    assert_eq!(out["data"]["mode"], "browse");
+    assert_eq!(out["data"]["request_signed"], false);
+    assert!(out["data"].get("authenticated").is_none());
+    assert_eq!(out["data"]["count"], 1);
+    assert_eq!(out["data"]["dropped_over_cap"], 0);
+    assert_eq!(out["data"]["dropped_log_unavailable"], 0);
+    assert_eq!(out["data"]["dropped_verification_failed"], 1);
+    assert_eq!(out["data"]["next_cursor"], "cursor-2");
+    assert_eq!(out["data"]["results"][0]["card"]["identity"], peer.id.did());
+    assert!(
+        state.peers.is_empty(),
+        "layr0_search must be strictly read-only and never remember peers locally"
+    );
+
+    // F2: MCP layr0_search rejects limit > 50 fail-closed.
+    let err = call(
+        &mut state,
+        "layr0_search",
+        json!({ "browse": true, "limit": 51 }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("50"), "expected cap error, got: {err}");
+}

@@ -1,0 +1,40 @@
+# layr0 custody daemon under its own Linux user, started at boot.
+# Install as /etc/systemd/system/layr0-agent.service.
+# Setup: https://github.com/ghstparticle/layr0-core/blob/main/examples/systemd/README.md
+
+[Unit]
+Description=layr0 custody daemon
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=layr0
+Group=layr0
+EnvironmentFile=-/etc/layr0/agent.env
+# The daemon keeps its state directory at 0700, so clients get a socket outside it.
+RuntimeDirectory=layr0
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/layr0 agent --state-dir /var/lib/layr0 --socket /run/layr0/agent.sock --relay-url https://relay.layr0.dev
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/layr0
+
+[Install]
+WantedBy=multi-user.target

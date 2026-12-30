@@ -46,7 +46,7 @@ pub const DEFAULT_MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 /// (four) concurrent max-size assemblies fit under the global ceiling. The
 /// end-to-end maximum message size is therefore
 /// `min(MAX_MESSAGE_BYTES, MAX_FRAGMENTS × per-fragment payload)` — for the
-/// relay budget (256 KiB packets) `MAX_MESSAGE_BYTES` is the binding limit;
+/// relay budgets (45 KiB and 256 KiB packets) `MAX_MESSAGE_BYTES` is the binding limit;
 /// for the 1400-byte UDP budget the `MAX_FRAGMENTS` bound (~1.3 MiB) still
 /// binds first.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;

@@ -49,7 +49,7 @@ use layr0_relay::config::RelayConfig;
 use layr0_relay::store::RelayStore;
 use layr0_relay::RelayServer;
 use layr0_sdk::identity_v2::IdentityV2;
-use layr0_sdk::standalone::RELAY_FRAGMENT_BUDGET;
+use layr0_sdk::standalone::SELF_HOSTED_RELAY_FRAGMENT_BUDGET;
 
 const LAYR0_BIN: &str = env!("CARGO_BIN_EXE_layr0");
 
@@ -1677,10 +1677,14 @@ async fn p2_2_multi_fragment_envelopes_stay_unacked_until_full_reassembly() {
     }
     assert!(completed, "Alice <-> Bob Wire v2 handshake must complete");
 
-    // Prepare a 2-fragment Wire v2 payload (~300 KiB > RELAY_FRAGMENT_BUDGET).
+    // Prepare a 2-fragment Wire v2 payload (~300 KiB > SELF_HOSTED_RELAY_FRAGMENT_BUDGET).
     let large_payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
     let fragments = alice_sm
-        .prepare_outbound_fragmented(alice_peer_bob, &large_payload, RELAY_FRAGMENT_BUDGET)
+        .prepare_outbound_fragmented(
+            alice_peer_bob,
+            &large_payload,
+            SELF_HOSTED_RELAY_FRAGMENT_BUDGET,
+        )
         .unwrap();
     assert_eq!(
         fragments.len(),

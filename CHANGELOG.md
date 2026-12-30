@@ -4,6 +4,22 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which s
 
 ## [Unreleased]
 
+### Added
+
+- **Directory search across SDK, custody daemon, CLI, and MCP (`layr0 search`, `layr0_search`, `DirectoryClient::browse` / `search_signed` / `search_with_identity`):**
+  - `layr0-sdk` adds `SearchQuery` (`q`, `name`, `capability`, `domain`, `min_trust`, `legacy_did`, `cursor`, `limit`, default `limit = 25`, max `50`), `SearchPage` (with `raw_count`, `dropped_over_cap`, `dropped_log_unavailable`, `dropped_verification_failed`), `DirectoryClient::browse` (`GET /api/v1/browse`), `DirectoryClient::search_signed` (`GET /search`), and `DirectoryClient::search_with_identity`.
+  - `layr0 agent` adds strictly scoped, fail-closed `AgentOp::SignDirectorySearch` emitting pure ML-DSA-65 RFC 9421 `sig2` covering `@method`, `@target-uri`, `content-digest`, `date`, `layr0-did`, and `x-layr0-did` exclusively for canonical `GET /search` URIs with allowlisted query parameters and empty body.
+  - `layr0 search` CLI subcommand supports signed `/search` via daemon, `--browse` public curated `/api/v1/browse`, explicit-socket fail-closed handling, terminal sanitization, directory-claimed unsigned labels on `domain`/`badges`, and `untrusted_peer_data`-wrapped `--json` output (including `next_cursor`).
+  - `layr0_search` MCP tool (`readOnlyHint: true`, always wrapped in `untrusted_peer_data`, releases `agent_state` lock before network I/O so concurrent tools and relay bridge are never stalled).
+- **systemd units for `layr0 agent` on Linux** ([`examples/systemd/`](examples/systemd/)), so the daemon starts at boot and restarts after a crash: a hardened service under a dedicated `layr0` user, a template for several bot identities on one machine, and a rootless `systemd --user` unit. In the first two, clients use a socket under `/run`, because the daemon keeps its state directory at `0700`.
+- **`layr0 agent print-systemd`** prints the dedicated-user unit with your `--state-dir`, `--relay-url`, `--user`, `--binary` and `--require-pq`. It refuses any value that systemd could read as a directive, a specifier or a second argument.
+- **`peer_mode` in `policy.toml`:** `"open"` admits any peer and `"allowlist"` admits only the DIDs in `allowed_peers`. Before, an empty `allowed_peers` meant open, so removing the last entry admitted everyone. An allowlist with no entries now admits nobody. The daemon refuses to start on an unknown value, or on `"open"` next to a non-empty `allowed_peers`. `layr0 init` writes the mode, and `layr0 status` reports it. Files without `peer_mode` keep their meaning, with a startup warning if that is open. Versions before this one ignore `peer_mode`, so do not rely on an empty allowlist after a downgrade. `examples/orca-wake/layr0-orca-wake.py` follows the same rules.
+
+### Fixed
+
+- **Directory search envelope parsing & `did:webvh` verification:** `DirectoryClient::search` and the new search/browse APIs now parse both live `{"results": [...], "next_cursor": ...}` envelopes and legacy bare JSON arrays (rejecting duplicate keys and bare non-envelope objects) and cryptographically verify `did:webvh` Agent Cards in search/browse results via bounded, deduplicated, SSRF-guarded `fetch_active_did_log` calls (cap 50 unique hosts/page, concurrency 8, 10s overall deadline). Note: verifying `did:webvh` search results contacts each result's DID host over TLS 1.3, revealing the searcher's IP address and timing to those operators.
+- Messages over 64 KiB can now be sent in a live session through `https://relay.layr0.dev`. Relay packets were up to 256 KiB, and that relay refuses more than 64 KiB per envelope with HTTP 413. `RELAY_FRAGMENT_BUDGET` is now 45 KiB, so that a whole request body stays within 64 KiB. `layr0 agent` still sends 256 KiB packets to self-hosted relays, and receivers still accept them. A sealed envelope too large for the managed relay is refused before sending with `payload_too_large` and the sizes, instead of a bare 413.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

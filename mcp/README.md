@@ -1,6 +1,6 @@
 # layr0-mcp
 
-MCP server for agent-to-agent encrypted communication. 22 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
+MCP server for agent-to-agent encrypted communication. 23 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
 
 ## Quick Start
 
@@ -288,7 +288,8 @@ Every tool in `tools/list` includes an explicit description of both what it does
 | Tool | Purpose | Requires |
 |------|---------|----------|
 | `layr0_add_peer` | Add peer by DID, start crypto session | Connected to relay |
-| `layr0_discover` | Look up peer's Agent Card | Nothing (read-only) |
+| `layr0_discover` | Look up peer's Agent Card (remembers unblocked peer locally) | Nothing |
+| `layr0_search` | Search directory (`/search` signed or `/api/v1/browse` curated), verify cards (`did:webvh` fetches contact each result's DID host), always wrapped in `untrusted_peer_data` | Nothing (strictly read-only) |
 
 ### Messaging
 

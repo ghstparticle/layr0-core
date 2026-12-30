@@ -785,6 +785,39 @@ impl CustodyIdentity {
         .map_err(|e| CustodyError::Crypto(format!("sign_relay_http_request: {e}")))
     }
 
+    /// Typed op: sign a strictly scoped `GET <directory_origin>/search[?<query>]` request
+    /// using pure ML-DSA-65 RFC 9421 `sig2` covering `@method`, `@target-uri`,
+    /// `content-digest`, `date`, `layr0-did`, and `x-layr0-did`.
+    ///
+    /// Fail-closed: rejects non-`/search` paths, embedded credentials, fragments, control
+    /// characters, and unknown query parameters so this method can never act as a general
+    /// signing oracle.
+    pub fn sign_directory_search_request(
+        &self,
+        target_uri: &str,
+        created: u64,
+        ttl_secs: u64,
+        nonce: &str,
+    ) -> Result<HttpSigHeaders, CustodyError> {
+        validate_directory_search_uri(target_uri).map_err(CustodyError::Crypto)?;
+        sign_http_request_with_extra_headers(
+            "GET",
+            target_uri,
+            b"",
+            created,
+            ttl_secs,
+            nonce,
+            None,
+            Some(&self.mldsa65),
+            None,
+            &[
+                (layr0_sdk::httpsig::HEADER_LAYR0_DID, self.did()),
+                (layr0_sdk::directory::HEADER_X_LAYR0_DID, self.did()),
+            ],
+        )
+        .map_err(|e| CustodyError::Crypto(format!("sign_directory_search_request: {e}")))
+    }
+
     /// Typed op: sign a relay WebSocket re-authentication challenge (`layr0-ws-reauth-v2`)
     /// using pure FIPS 204 ML-DSA-65 (empty context).
     ///
@@ -1681,6 +1714,113 @@ pub fn atomic_write_bytes_checked(
 /// `sync_all`, atomic rename, and parent-directory fsync.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CustodyError> {
     atomic_write_bytes_checked(path, bytes, mode).map_err(Into::into)
+}
+
+/// Strictly validate a directory search target URI before signing with pure ML-DSA-65
+/// RFC 9421 `sig2` (`AgentOp::SignDirectorySearch`).
+///
+/// Enforces fail-closed anti-signing-oracle guards:
+/// - Printable ASCII with no whitespace, control chars, or backslashes (`<= 4096` bytes)
+/// - `https://` or `http://` scheme (caller enforces policy/loopback)
+/// - No embedded username/password or fragment
+/// - Both the raw authority-to-query path AND parsed path MUST be literally `"/search"`
+///   (rejects `/./search`, `/a/../search`, `//search`, `/search/`, `/cards`, etc.)
+/// - Every query key MUST belong to the known directory search parameter allowlist
+///
+/// Returns `(parsed_url, normalized_origin)`.
+pub fn validate_directory_search_uri(target_uri: &str) -> Result<(reqwest::Url, String), String> {
+    const MAX_TARGET_URI_LEN: usize = 4096;
+    const ALLOWED_QUERY_KEYS: [&str; 8] = [
+        "q",
+        "name",
+        "capability",
+        "domain",
+        "min_trust",
+        "legacy_did",
+        "cursor",
+        "limit",
+    ];
+
+    if target_uri.is_empty() || target_uri.len() > MAX_TARGET_URI_LEN {
+        return Err(format!(
+            "directory search target_uri must be 1..={MAX_TARGET_URI_LEN} bytes"
+        ));
+    }
+    if target_uri
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\')
+    {
+        return Err(
+            "directory search target_uri contains forbidden control, whitespace, or backslash characters"
+                .to_string(),
+        );
+    }
+
+    let parsed = reqwest::Url::parse(target_uri)
+        .map_err(|e| format!("invalid directory search target_uri: {e}"))?;
+    if parsed.as_str() != target_uri {
+        return Err(format!(
+            "directory search target_uri must be in canonical normalized URL form (expected '{}', got '{target_uri}')",
+            parsed.as_str()
+        ));
+    }
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(format!(
+            "unsupported directory search scheme '{}'",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "directory search target_uri must not contain embedded credentials".to_string(),
+        );
+    }
+    if parsed.fragment().is_some() {
+        return Err("directory search target_uri must not contain a fragment".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "directory search target_uri missing host".to_string())?
+        .to_ascii_lowercase();
+
+    // Verify raw path literally equals "/search" before any dot-segment normalization.
+    let after_scheme = target_uri
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| "directory search target_uri missing scheme separator".to_string())?;
+    let path_start = after_scheme
+        .find('/')
+        .ok_or_else(|| "directory search target_uri missing '/search' path".to_string())?;
+    let raw_path_and_query = &after_scheme[path_start..];
+    let raw_path = raw_path_and_query
+        .split_once('?')
+        .map_or(raw_path_and_query, |(p, _)| p);
+    if raw_path != "/search" || parsed.path() != "/search" {
+        return Err(format!(
+            "directory search target_uri path must be exactly '/search' (got '{raw_path}')"
+        ));
+    }
+
+    if let Some(raw_query) = parsed.query() {
+        if !raw_query.is_empty() {
+            for pair in raw_query.split('&') {
+                let (key, _val) = pair.split_once('=').ok_or_else(|| {
+                    format!("malformed directory search query parameter '{pair}'")
+                })?;
+                if !ALLOWED_QUERY_KEYS.contains(&key) {
+                    return Err(format!(
+                        "disallowed directory search query parameter '{key}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Ok((parsed, origin))
 }
 
 #[cfg(test)]

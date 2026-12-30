@@ -78,6 +78,8 @@ class ScopeTests(unittest.TestCase):
             (["scripts/tests/test_teeth_dirty_guard.sh"], (False, False, False, False, False, False, True)),
             (["stress/harness/teeth.sh"], (True, False, True, True, False, False, True)),
             (["examples/exec-wake/test_wake.py"], (False, False, False, False, False, True, False)),
+            (["examples/systemd/layr0-agent@.service"], (True, False, False, False, False, True, False)),
+            (["examples/systemd/README.md"], (False, False, False, False, False, True, False)),
             (["examples/attestation_demo.rs"], (True, False, False, False, False, True, False)),
             (["tests/xruntime/worker.js"], (False, False, False, False, True, False, False)),
             (["tests/golden/wire_v2_and_sealed_vectors.json"], (True, False, False, False, True, False, False)),

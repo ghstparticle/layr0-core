@@ -36,6 +36,9 @@ use tokio::sync::RwLock;
 use layr0_core::crypto::sealed::{SealedEnvelopeV1, SEALED_PQ_V1_RELAY_TYPE};
 use layr0_core::types::EncryptedPayload;
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HTTPSIG_MAX_REQUEST_TTL_SECS};
+use layr0_sdk::standalone::{
+    MANAGED_RELAY_MAX_PAYLOAD_BYTES, RELAY_FRAGMENT_BUDGET, SELF_HOSTED_RELAY_FRAGMENT_BUDGET,
+};
 
 use crate::agent::ops::WebhookSecret;
 use crate::custody::CustodyIdentity;
@@ -86,6 +89,12 @@ pub enum RelayClientError {
     #[error("invalid relay response: {0}")]
     Deserialization(String),
 
+    #[error(
+        "the encrypted message is {size} bytes and this relay accepts at most {max}; a sealed \
+         envelope cannot be split, so shorten the message or use a live session, which splits it"
+    )]
+    PayloadTooLarge { size: usize, max: usize },
+
     #[error("invalid webhook: {0}")]
     InvalidWebhook(String),
 
@@ -102,6 +111,7 @@ impl RelayClientError {
             Self::InvalidUrl(_) => "invalid_relay_url",
             Self::SsrfBlocked(_) => "ssrf_blocked",
             Self::Signing(_) => "sign_failed",
+            Self::PayloadTooLarge { .. } => "payload_too_large",
             Self::InvalidWebhook(_) => "invalid_webhook",
             Self::WebhooksUnsupported { .. } => "webhooks_unsupported",
             Self::Transport(_) | Self::HttpStatus { .. } | Self::Deserialization(_) => {
@@ -268,6 +278,22 @@ pub enum BatchAckResult {
     /// Relay returned HTTP 404/405 for `/v2/messages/ack-batch`; caller should fall back
     /// to single-message `POST /v2/messages/{id}/ack`.
     Unsupported,
+}
+
+/// JSON body of `POST /v2/send` for an encrypted payload.
+fn send_body(
+    from_did: &str,
+    to_did: &str,
+    msg_type: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, RelayClientError> {
+    serde_json::to_vec(&json!({
+        "from": from_did,
+        "to": to_did,
+        "type": msg_type,
+        "payload": BASE64_STANDARD.encode(payload),
+    }))
+    .map_err(|e| RelayClientError::Deserialization(format!("serialize send body: {e}")))
 }
 
 fn default_true() -> bool {
@@ -575,6 +601,29 @@ impl DaemonRelayClient {
         &self.base_url
     }
 
+    fn is_managed(&self) -> bool {
+        self.base_url == DEFAULT_MANAGED_RELAY_URL
+    }
+
+    /// Largest Type 0x06 packet to send through this relay in one envelope.
+    pub fn fragment_budget(&self) -> usize {
+        if self.is_managed() {
+            RELAY_FRAGMENT_BUDGET
+        } else {
+            SELF_HOSTED_RELAY_FRAGMENT_BUDGET
+        }
+    }
+
+    /// Refuse what the managed relay would answer with a bare HTTP 413. A self-hosted relay
+    /// sets its own limit, so it decides for itself.
+    fn check_payload_size(&self, size: usize) -> Result<(), RelayClientError> {
+        let max = MANAGED_RELAY_MAX_PAYLOAD_BYTES;
+        if self.is_managed() && size > max {
+            return Err(RelayClientError::PayloadTooLarge { size, max });
+        }
+        Ok(())
+    }
+
     /// Whether the connected relay has not yet rejected `POST /v2/messages/ack-batch` with 404/405.
     pub fn supports_batch_ack(&self) -> bool {
         self.supports_batch_ack.load(Ordering::Relaxed)
@@ -678,13 +727,9 @@ impl DaemonRelayClient {
         encrypted: &EncryptedPayload,
     ) -> Result<RelaySendReceipt, RelayClientError> {
         let from_did = identity.read().await.did().to_string();
-        let body = serde_json::to_vec(&json!({
-            "from": from_did,
-            "to": to_did,
-            "type": "message",
-            "payload": BASE64_STANDARD.encode(encrypted.as_bytes()),
-        }))
-        .map_err(|e| RelayClientError::Deserialization(format!("serialize send body: {e}")))?;
+        let packet = encrypted.as_bytes();
+        self.check_payload_size(packet.len())?;
+        let body = send_body(&from_did, to_did, "message", packet)?;
 
         let resp = self.send_signed(identity, "POST", "/v2/send", body).await?;
         let receipt: RelaySendReceipt =
@@ -712,13 +757,8 @@ impl DaemonRelayClient {
             RelayClientError::Deserialization(format!("encode sealed_pq_v1 envelope: {e}"))
         })?;
         let from_did = identity.read().await.did().to_string();
-        let body = serde_json::to_vec(&json!({
-            "from": from_did,
-            "to": to_did,
-            "type": SEALED_PQ_V1_RELAY_TYPE,
-            "payload": BASE64_STANDARD.encode(&cbor),
-        }))
-        .map_err(|e| RelayClientError::Deserialization(format!("serialize send body: {e}")))?;
+        self.check_payload_size(cbor.len())?;
+        let body = send_body(&from_did, to_did, SEALED_PQ_V1_RELAY_TYPE, &cbor)?;
 
         let resp = self.send_signed(identity, "POST", "/v2/send", body).await?;
         let receipt: RelaySendReceipt =
@@ -1077,6 +1117,66 @@ mod tests {
         assert!(normalize_relay_origin("https://relay.layr0.dev/#frag").is_err());
         assert!(normalize_relay_origin("https://user:pass@relay.layr0.dev").is_err());
         assert!(normalize_relay_origin("ftp://relay.layr0.dev").is_err());
+    }
+
+    fn client_for(base_url: &str) -> DaemonRelayClient {
+        layr0_sdk::install_pq_tls_provider();
+        DaemonRelayClient {
+            base_url: normalize_relay_origin(base_url).unwrap(),
+            http: reqwest::Client::new(),
+            supports_batch_ack: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    #[test]
+    fn full_fragment_for_the_managed_relay_fits_64_kib_on_the_wire() {
+        let managed = client_for("https://RELAY.layr0.dev:443/");
+        let budget = managed.fragment_budget();
+        let did = "d".repeat(1024);
+        let body = send_body(&did, &did, "message", &vec![0xa5; budget]).unwrap();
+        assert!(body.len() <= 65_536, "body is {} bytes", body.len());
+        managed.check_payload_size(budget).unwrap();
+
+        // The default cap of a self-hosted relay is 393,216 bytes of base64.
+        let self_hosted = client_for("https://relay.example.com");
+        assert!(self_hosted.fragment_budget().div_ceil(3) * 4 <= 393_216);
+        assert!(self_hosted.fragment_budget() > budget);
+    }
+
+    #[test]
+    fn managed_relay_refuses_an_oversized_envelope_before_sending() {
+        let managed = client_for(DEFAULT_MANAGED_RELAY_URL);
+        managed.check_payload_size(65_536).unwrap();
+        let err = managed.check_payload_size(65_537).unwrap_err();
+        assert_eq!(err.daemon_error_code(), "payload_too_large");
+        assert!(err.to_string().contains("65537"), "{err}");
+
+        client_for("https://relay.example.com")
+            .check_payload_size(300 * 1024)
+            .unwrap();
+    }
+
+    /// README.md and SKILL.md say that a 56 KiB sealed message fits whatever the DIDs are.
+    #[test]
+    fn sealed_message_of_56_kib_fits_the_managed_relay() {
+        let did = "d".repeat(1024);
+        let envelope = SealedEnvelopeV1 {
+            version: 1,
+            sender_did: did.clone(),
+            recipient_did: did,
+            msg_id: [0xff; 16],
+            iat: u64::MAX - 1,
+            exp: u64::MAX,
+            ephemeral_x25519_pk: [0xff; 32],
+            mlkem_ct: vec![0xff; 1088],
+            ciphertext: vec![0xff; 56 * 1024 + 16],
+            signature: vec![0xff; 3309],
+        };
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&envelope, &mut cbor).unwrap();
+        client_for(DEFAULT_MANAGED_RELAY_URL)
+            .check_payload_size(cbor.len())
+            .unwrap();
     }
 
     #[test]

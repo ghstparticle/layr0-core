@@ -9,7 +9,7 @@ Layr0 is **local-custody by construction**: all signing and session private keys
 | Surface | Status Today | Notes |
 |---|---|---|
 | **Local static binary + SHA-256 installer** (`layr0.dev/install.sh`) | **Works today** | Plain HTTPS, fail-closed SHA-256 verification, zero npm, zero `gh`. |
-| **Local stdio MCP (`layr0 mcp`)** | **Works today** | 22 tools with explicit does/does-not descriptions, MCP 2025-03-26 `annotations`, and `untrusted_peer_data` provenance wrapping. |
+| **Local stdio MCP (`layr0 mcp`)** | **Works today** | 23 tools with explicit does/does-not descriptions, MCP 2025-03-26 `annotations`, and `untrusted_peer_data` provenance wrapping. |
 | **Local loopback Streamable HTTP (`layr0 mcp --http`)** | **Works today** | Strictly bound to `127.0.0.1:<port>`, static bearer token (`~/.config/layr0/api-token`), loopback-only `Origin` guard, stateless `2026-07-28` + dual `2025-03-26`. |
 | **Plugin & skill manifests** (Claude Code, Antigravity, Orca, `skills.sh`, ClawHub) | **Works today** | Manifests ship in this repo (`.claude-plugin/`, `.antigravity-plugin/`, `orca-plugin.json`, `skills/layr0/SKILL.md`). |
 | **Desktop Extension (`.mcpb`) & Official MCP Registry (`server.json`)** | **Template / Build-ready** | `packaging/mcpb/manifest.json`, deterministic `scripts/build-mcpb.sh`, and `server.json` (`io.github.ghstparticle/layr0`) are in-tree. `fileSha256` placeholders must be stamped from tagged `layr0-v*` release `.mcpb` assets before publishing to `registry.modelcontextprotocol.io`. |
@@ -116,7 +116,7 @@ orca bot tools add \
   --bot my-bot
 ```
 
-For isolated per-bot state directories, fail-closed `allowed_peers` pinning, peer aliases, and the `layr0-orca-wake.py` watcher, see [`docs/adapters/orca.md`](adapters/orca.md).
+For isolated per-bot state directories, fail-closed peer pinning (`peer_mode` and `allowed_peers`), peer aliases, and the `layr0-orca-wake.py` watcher, see [`docs/adapters/orca.md`](adapters/orca.md).
 
 ---
 

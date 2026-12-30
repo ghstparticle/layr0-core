@@ -5,7 +5,10 @@ use tokio_tungstenite::tungstenite::protocol::frame::{
 };
 
 async fn exercise_size_boundary(manual: bool, extra: usize, fragmented: bool) {
-    let payload = BASE64_STANDARD.encode(vec![0xa5; crate::standalone::RELAY_FRAGMENT_BUDGET]);
+    let payload = BASE64_STANDARD.encode(vec![
+        0xa5;
+        crate::standalone::SELF_HOSTED_RELAY_FRAGMENT_BUDGET
+    ]);
     let mut body = serde_json::json!({
         "type": "message", "id": 1, "from": "did:key:zSynthetic",
         "payload": payload, "msg_type": "message", "receiver_index": null,
@@ -86,7 +89,7 @@ async fn exercise_size_boundary(manual: bool, extra: usize, fragmented: bool) {
         assert_eq!(received, payload);
         assert_eq!(
             BASE64_STANDARD.decode(received).unwrap().len(),
-            crate::standalone::RELAY_FRAGMENT_BUDGET
+            crate::standalone::SELF_HOSTED_RELAY_FRAGMENT_BUDGET
         );
         reader.abort();
         assert!(reader.await.unwrap_err().is_cancelled());

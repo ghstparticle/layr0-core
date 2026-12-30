@@ -24,7 +24,8 @@ use layr0_sdk::delegation_v1::{
     parse_approval_v1_json, parse_delegation_v1_json, validate_approval_v1, validate_delegation_v1,
     MAX_PARENT_CANDIDATES_V1, MAX_RECORD_JSON_BYTES_V1,
 };
-use layr0_sdk::directory::DirectoryClient;
+use layr0_sdk::directory::{DirectoryClient, SearchQuery, HEADER_X_LAYR0_DID};
+use layr0_sdk::httpsig::HEADER_LAYR0_DID;
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
 use layr0_sdk::standalone::{StandaloneAgent, RELAY_FRAGMENT_BUDGET};
 use layr0_sdk::webvh::fetch_verified_did_log_with_raw;
@@ -246,6 +247,17 @@ pub trait DaemonBridge: Send + Sync {
         body: Vec<u8>,
         ttl_secs: Option<u64>,
     ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>>;
+
+    /// Sign a strictly scoped `GET <directory_origin>/search[?<query>]` request with
+    /// pure ML-DSA-65 RFC 9421 `sig2` (`layr0-did` + `x-layr0-did` covered).
+    fn sign_directory_search(
+        &self,
+        _target_uri: String,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>> {
+        Box::pin(async {
+            Err("sign_directory_search is not supported by this daemon bridge".to_string())
+        })
+    }
 
     fn issue_email_delegation(
         &self,
@@ -2403,6 +2415,32 @@ pub fn tool_list() -> Value {
             }
         },
         {
+            "name": "layr0_search",
+            "description": "Query the Layr0 Directory for agents via signed RFC 9421 GET /search (signed by the custody daemon or standalone identity) or the unauthenticated public curated feed (GET /api/v1/browse when browse is true or no identity/daemon is active), cryptographically verify all returned Agent Cards (fetching each returned did:webvh result's DID host log under a bounded deadline and reporting any dropped counts), and return results always wrapped in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}. Defaults limit to 25 (max 50) for cursor pagination. Does not add discovered peers locally, does not open sessions or send messages, does not mutate local state, peers, allowlist.json, blocklist.json, or policy.toml, does not grant trust, and does not verify directory-claimed sibling fields (badges, domain, relay_endpoint) outside each signed card.",
+            "annotations": {
+                "title": "Search Layr0 Directory",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": { "type": "string", "description": "Optional free-text search query" },
+                    "name": { "type": "string", "description": "Optional agent name filter" },
+                    "capability": { "type": "string", "description": "Optional advertised capability command filter" },
+                    "domain": { "type": "string", "description": "Optional verified domain filter" },
+                    "min_trust": { "type": "number", "description": "Optional minimum trust score filter" },
+                    "legacy_did": { "type": "string", "description": "Optional legacy Ed25519 did:key alias filter" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum results per page (1-50; defaults to 25)" },
+                    "cursor": { "type": "string", "description": "Pagination cursor from a previous layr0_search response" },
+                    "browse": { "type": "boolean", "description": "When true, query the unauthenticated public curated feed (GET /api/v1/browse) instead of signed /search" }
+                },
+                "required": []
+            }
+        },
+        {
             "name": "layr0_send",
             "description": "Send an end-to-end encrypted message to a peer DID (or alias from aliases.toml) via the custody daemon (Wire v2 session or sealed: true offline sealed-pq-v1 envelope, with optional owner_delegation/owner_approval; automatically opens a session on demand for a peer previously remembered by layr0_discover) or via standalone AEAD over the relay. Does not auto-trust or promote the peer, does not wait for a reply (use layr0_receive, layr0_invoke, or `layr0 wait`), does not send to permanently blocked peers or accept orphan owner_approval/action_* without owner_delegation, does not support sealed: true or owner-auth outside custody-daemon mode, and offline sealed: true envelopes are not forward-secret across long-term KEM key compromise.",
             "annotations": {
@@ -3265,6 +3303,8 @@ pub async fn handle_tool_call(
                 Ok(result)
             }
         }
+
+        "layr0_search" => handle_layr0_search(args, state).await,
 
         "layr0_send" => {
             let aliases_dir = state.aliases_dir()?;
@@ -5036,6 +5076,203 @@ async fn maybe_verify_email_owner_auth(bridge: &Arc<dyn DaemonBridge>, parsed: &
     }
 }
 
+const SIGNED_EMPTY_SEARCH_NOTE: &str = "The directory returned an empty result list. Note: directory.layr0.dev returns an empty list both for zero matches and when request signature authentication is rejected.";
+
+struct ParsedSearchArgs {
+    query: SearchQuery,
+    browse: bool,
+}
+
+fn parse_search_args(args: &Value) -> Result<ParsedSearchArgs, String> {
+    let optional_str = |key: &str| -> Result<Option<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("{key} must be a string")),
+        }
+    };
+
+    let q = optional_str("q")?;
+    let name = optional_str("name")?;
+    let capability = optional_str("capability")?;
+    let domain = optional_str("domain")?;
+    let legacy_did = optional_str("legacy_did")?;
+    let cursor = optional_str("cursor")?;
+
+    let min_trust = match args.get("min_trust") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or("min_trust must be a finite number")?,
+        ),
+    };
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or("limit must be an integer between 1 and 50")?;
+            if !(1..=u64::from(layr0_sdk::directory::MAX_SEARCH_LIMIT)).contains(&n) {
+                return Err(format!(
+                    "limit must be between 1 and {}",
+                    layr0_sdk::directory::MAX_SEARCH_LIMIT
+                ));
+            }
+            Some(n as u32)
+        }
+    };
+    let browse = match args.get("browse") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("browse must be a boolean".to_string()),
+    };
+
+    let query = SearchQuery {
+        q,
+        name,
+        capability,
+        domain,
+        min_trust,
+        legacy_did,
+        cursor,
+        limit,
+    }
+    .with_default_limit();
+    Ok(ParsedSearchArgs { query, browse })
+}
+
+enum SearchAuthSnapshot {
+    Browse,
+    DaemonBridge(Arc<dyn DaemonBridge>),
+    PresignedHeaders(Vec<(String, String)>),
+    UnauthenticatedBrowseFallback,
+}
+
+fn snapshot_search_context(
+    state: &AgentState,
+    parsed: &ParsedSearchArgs,
+) -> Result<(DirectoryClient, SearchAuthSnapshot), String> {
+    let dir_client = state.directory_client();
+    let auth = if parsed.browse {
+        SearchAuthSnapshot::Browse
+    } else if let Some(bridge) = state.daemon_bridge.as_ref() {
+        SearchAuthSnapshot::DaemonBridge(Arc::clone(bridge))
+    } else if let Some(identity) = state.identity.as_ref() {
+        let headers = dir_client
+            .sign_search_headers(&parsed.query, identity)
+            .map_err(|e| format!("search signing failed: {e}"))?;
+        SearchAuthSnapshot::PresignedHeaders(headers)
+    } else {
+        SearchAuthSnapshot::UnauthenticatedBrowseFallback
+    };
+    Ok((dir_client, auth))
+}
+
+async fn execute_layr0_search(
+    dir_client: DirectoryClient,
+    auth: SearchAuthSnapshot,
+    query: SearchQuery,
+) -> Result<Value, String> {
+    let (mode, request_signed, page, note) = match auth {
+        SearchAuthSnapshot::Browse => {
+            let page = dir_client
+                .browse(&query)
+                .await
+                .map_err(|e| format!("search failed: {e}"))?;
+            ("browse", false, page, None)
+        }
+        SearchAuthSnapshot::DaemonBridge(bridge) => {
+            let target_uri = dir_client
+                .search_url(&query)
+                .map_err(|e| format!("search failed: {e}"))?;
+            let signed = bridge
+                .sign_directory_search(target_uri)
+                .await
+                .map_err(|e| format!("search signing failed: {e}"))?;
+            if signed.did.trim().is_empty() {
+                return Err(
+                    "custody daemon returned incomplete SignedHttpRequest (missing did)"
+                        .to_string(),
+                );
+            }
+            let mut headers = vec![
+                (HEADER_LAYR0_DID.to_string(), signed.did.clone()),
+                (HEADER_X_LAYR0_DID.to_string(), signed.did),
+                ("content-digest".to_string(), signed.content_digest),
+                ("date".to_string(), signed.date),
+                ("signature-input".to_string(), signed.signature_input),
+                ("signature".to_string(), signed.signature),
+            ];
+            if let Some(agent_url) = signed.signature_agent {
+                headers.push(("signature-agent".to_string(), agent_url));
+            }
+            let page = dir_client
+                .search_signed(&query, &headers)
+                .await
+                .map_err(|e| format!("search failed: {e}"))?;
+            let note = (page.raw_count == 0).then_some(SIGNED_EMPTY_SEARCH_NOTE);
+            ("search", true, page, note)
+        }
+        SearchAuthSnapshot::PresignedHeaders(headers) => {
+            let page = dir_client
+                .search_signed(&query, &headers)
+                .await
+                .map_err(|e| format!("search failed: {e}"))?;
+            let note = (page.raw_count == 0).then_some(SIGNED_EMPTY_SEARCH_NOTE);
+            ("search", true, page, note)
+        }
+        SearchAuthSnapshot::UnauthenticatedBrowseFallback => {
+            let page = dir_client
+                .browse(&query)
+                .await
+                .map_err(|e| format!("search failed: {e}"))?;
+            (
+                "browse",
+                false,
+                page,
+                Some("no custody daemon or identity loaded; queried public curated feed (/api/v1/browse)"),
+            )
+        }
+    };
+
+    let mut result = json!({
+        "mode": mode,
+        "request_signed": request_signed,
+        "count": page.results.len(),
+        "dropped_over_cap": page.dropped_over_cap,
+        "dropped_log_unavailable": page.dropped_log_unavailable,
+        "dropped_verification_failed": page.dropped_verification_failed,
+        "results": page.results,
+        "next_cursor": page.next_cursor,
+    });
+    if let Some(note) = note {
+        result["note"] = json!(note);
+    }
+
+    // ALWAYS wrap directory search results in the untrusted_peer_data envelope.
+    Ok(wrap_untrusted_peer_data(result))
+}
+
+/// Lock-free-I/O entrypoint for `layr0_search` used by `protocol::call_tool`.
+/// Briefly snapshots read-only handles under `state.agent_state`, drops the lock,
+/// and performs all outbound HTTP and `did:webvh` verification I/O without blocking
+/// concurrent MCP tools or the relay bridge.
+pub async fn handle_search(args: Value, state: &Arc<AppState>) -> Result<Value, String> {
+    let parsed = parse_search_args(&args)?;
+    let (dir_client, auth) = {
+        let guard = state.agent_state.lock().await;
+        snapshot_search_context(&guard, &parsed)?
+    };
+    execute_layr0_search(dir_client, auth, parsed.query).await
+}
+
+async fn handle_layr0_search(args: Value, state: &AgentState) -> Result<Value, String> {
+    let parsed = parse_search_args(&args)?;
+    let (dir_client, auth) = snapshot_search_context(state, &parsed)?;
+    execute_layr0_search(dir_client, auth, parsed.query).await
+}
+
 async fn handle_verify_delegation(args: Value, state: &AgentState) -> Result<Value, String> {
     let bridge = require_daemon_bridge(state, "layr0_verify_delegation")?;
     let aliases_dir = state.aliases_dir()?;
@@ -5742,16 +5979,17 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_has_22_tools_and_zero_operator_tools() {
+    fn tool_list_has_23_tools_and_zero_operator_tools() {
         let tools = tool_list();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 22);
+        assert_eq!(arr.len(), 23);
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for required in [
             "email_list",
             "email_read",
             "email_send",
             "email_status",
+            "layr0_search",
             "layr0_verify_delegation",
             "layr0_verify_approval",
         ] {
@@ -5769,7 +6007,7 @@ mod tests {
     fn tool_list_entries_have_required_fields() {
         let tools = tool_list();
         let arr = tools.as_array().expect("tool_list returns an array");
-        assert_eq!(arr.len(), 22);
+        assert_eq!(arr.len(), 23);
         for tool in arr {
             let name = tool
                 .get("name")
@@ -5844,7 +6082,7 @@ mod tests {
     #[test]
     fn tool_list_annotations_match_handler_semantics() {
         // (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected: [(&str, bool, bool, bool, bool); 22] = [
+        let expected: [(&str, bool, bool, bool, bool); 23] = [
             ("email_list", true, false, true, true),
             // email_read verifies attached raw delegation chains, which may persist DID-log pins/peer updates.
             ("email_read", false, false, true, true),
@@ -5867,6 +6105,8 @@ mod tests {
             ("layr0_receive", false, true, false, true),
             ("layr0_reject", false, true, true, true),
             ("layr0_request_notice", true, false, true, false),
+            // layr0_search queries the directory and verifies returned cards without mutating local state.
+            ("layr0_search", true, false, true, true),
             ("layr0_send", false, false, false, true),
             // layr0_verify_approval atomically consumes approval.nonce on success.
             ("layr0_verify_approval", false, true, false, true),
@@ -5961,6 +6201,26 @@ mod tests {
                     })
                 })
             }
+            fn sign_directory_search(
+                &self,
+                _target_uri: String,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>>
+            {
+                Box::pin(async {
+                    Ok(DaemonSignedHttpHeaders {
+                        did: "did:webvh:test:example.test:agents:bot".to_string(),
+                        session_id: String::new(),
+                        content_digest: "sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:"
+                            .to_string(),
+                        date: "Tue, 29 Dec 2026 00:00:00 GMT".to_string(),
+                        signature_input:
+                            "sig2=(\"@method\" \"@target-uri\");created=1;expires=60;alg=\"ml-dsa-65\""
+                                .to_string(),
+                        signature: "sig2=:AAAA:".to_string(),
+                        signature_agent: None,
+                    })
+                })
+            }
         }
 
         let nanos = std::time::SystemTime::now()
@@ -6007,6 +6267,99 @@ mod tests {
         assert!(state.graduated_peers.is_empty());
         assert!(state.inbox.is_empty());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // 3. layr0_search (readOnlyHint: true) queries the directory, wraps output in
+        //    untrusted_peer_data, and leaves peers, allowlist, blocklist, inbox, and disk untouched.
+        let card_owner = SigningIdentity::generate();
+        let mut card = AgentCard {
+            version: "1.0".into(),
+            identity: card_owner.to_did_key(),
+            fingerprint: "pn:searchtest".into(),
+            name: "DiscoveredAgent".into(),
+            description: "Read-only search test".into(),
+            capabilities: vec![],
+            oversight_mode: "autonomous".into(),
+            supported_message_types: vec!["message".into()],
+            groups: vec![],
+            wire_versions: vec![2],
+            wake_mode: None,
+            signature: None,
+            signatures: vec![],
+        };
+        card.sign(&card_owner).unwrap();
+        let resp_body = json!({
+            "results": [{ "did": card_owner.to_did_key(), "card": card }],
+            "next_cursor": "cur-2"
+        })
+        .to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let server_body = resp_body.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let mut hdr = String::new();
+                while reader.read_line(&mut hdr).await.unwrap() > 2 {
+                    hdr.clear();
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(server_body.as_bytes()).await;
+            }
+        });
+        state.directory_url = Some(format!("http://{mock_addr}"));
+
+        // Authenticated /search via DaemonBridge::sign_directory_search
+        let searched = handle_tool_call(
+            "layr0_search",
+            json!({ "q": "Discovered", "limit": 5 }),
+            &mut state,
+        )
+        .await
+        .expect("layr0_search authenticated succeeds");
+        assert_eq!(searched["provenance"], "untrusted_peer_data");
+        assert_eq!(searched["data"]["mode"], "search");
+        assert_eq!(searched["data"]["request_signed"], true);
+        assert!(searched["data"].get("authenticated").is_none());
+        assert_eq!(searched["data"]["count"], 1);
+        assert_eq!(searched["data"]["dropped_over_cap"], 0);
+        assert_eq!(searched["data"]["dropped_log_unavailable"], 0);
+        assert_eq!(searched["data"]["dropped_verification_failed"], 0);
+        assert_eq!(searched["data"]["next_cursor"], "cur-2");
+        assert_eq!(
+            searched["data"]["results"][0]["card"]["name"],
+            "DiscoveredAgent"
+        );
+        // Must NOT have added DiscoveredAgent to state.peers or touched disk!
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[0].did, peer_did);
+        assert!(state.allowlist.is_empty());
+        assert!(state.blocklist.is_empty());
+        assert!(state.notice_injected_peers.is_empty());
+        assert!(state.graduated_peers.is_empty());
+        assert!(state.inbox.is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Unauthenticated public browse: true
+        let browsed = handle_tool_call("layr0_search", json!({ "browse": true }), &mut state)
+            .await
+            .expect("layr0_search browse succeeds");
+        assert_eq!(browsed["provenance"], "untrusted_peer_data");
+        assert_eq!(browsed["data"]["mode"], "browse");
+        assert_eq!(browsed["data"]["request_signed"], false);
+        assert_eq!(browsed["data"]["count"], 1);
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        server.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

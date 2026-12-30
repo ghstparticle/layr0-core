@@ -8,9 +8,12 @@ message sent through `orca orchestration send` contains only a count and fixed t
 never message text, never a sender DID.
 
 Security defaults:
-- Strict `allowed_peers` gating from `<state_dir>/policy.toml`, fail-closed by default.
-  Empty `allowed_peers` or a missing `policy.toml` suppresses wakes unless
+- Strict `peer_mode` / `allowed_peers` gating from `<state_dir>/policy.toml`, read the same
+  way as `layr0 agent` reads it and fail-closed by default.
+  `peer_mode = "allowlist"` wakes only for `allowed_peers`; an empty list wakes for nobody.
+  `peer_mode = "open"` or a missing `policy.toml` suppresses wakes unless
   `LAYR0_WAKE_ALLOW_UNPINNED=1` is explicitly set for initial bootstrap.
+  `peer_mode = "open"` with a non-empty `allowed_peers` is an error, as in the daemon.
   Malformed or non-UTF-8 `policy.toml` ALWAYS fails closed (never advancing `seq`),
   even when `LAYR0_WAKE_ALLOW_UNPINNED=1`.
 - Persists `daemon_id` (preferring `daemon_boot_id` from `layr0 wait --peek --json`,
@@ -50,6 +53,8 @@ MAX_WAKE_RETRY_SECS = 3600
 KILL_GRACE_SECS = 5
 EXIT_LAYR0_TIMEOUT = 3
 ALLOW_UNPINNED_ENV = "LAYR0_WAKE_ALLOW_UNPINNED"
+PEER_MODE_OPEN = "open"
+PEER_MODE_ALLOWLIST = "allowlist"
 SECRET_ENV = (
     "LAYR0_SIGNING_KEY",
     "PROOFNET_SIGNING_KEY",
@@ -554,7 +559,11 @@ def parse_policy_toml_fallback(text):
 
 
 def parse_policy_toml(text, force_fallback=False):
-    """Parse `policy.toml` using `tomllib` (3.11+) or the stdlib fallback (3.9/3.10)."""
+    """Return `(peer_mode, allowed_peers)` from `policy.toml` text.
+
+    Uses `tomllib` (3.11+) or the stdlib fallback (3.9/3.10). A file without `peer_mode`
+    is an allowlist if `allowed_peers` has entries and open if it has none.
+    """
     _reject_bare_cr(text)
     if tomllib is not None and not force_fallback:
         try:
@@ -571,14 +580,21 @@ def parse_policy_toml(text, force_fallback=False):
         isinstance(item, str) and item.strip() for item in raw_peers
     ):
         raise PolicyParseError("policy.toml allowed_peers must be a list of non-empty strings")
-    return list(raw_peers)
+    if "peer_mode" not in data:
+        return (PEER_MODE_ALLOWLIST if raw_peers else PEER_MODE_OPEN), list(raw_peers)
+    peer_mode = data["peer_mode"]
+    if peer_mode not in (PEER_MODE_OPEN, PEER_MODE_ALLOWLIST):
+        raise PolicyParseError('policy.toml peer_mode must be "open" or "allowlist"')
+    if peer_mode == PEER_MODE_OPEN and raw_peers:
+        raise PolicyParseError('policy.toml has peer_mode = "open" but allowed_peers is not empty')
+    return peer_mode, list(raw_peers)
 
 
-def load_allowed_peers(state_dir, force_fallback=False):
-    """Load `allowed_peers` from `<state_dir>/policy.toml`.
+def load_policy(state_dir, force_fallback=False):
+    """Load `(peer_mode, allowed_peers)` from `<state_dir>/policy.toml`.
 
-    Returns `list[str]` (empty if `policy.toml` is absent or `allowed_peers = []`).
-    Raises `PolicyParseError` if `policy.toml` is unreadable, non-UTF-8, or malformed.
+    An absent `policy.toml` is open with no peers, as in `layr0 agent`.
+    Raises `PolicyParseError` if it is unreadable, non-UTF-8, malformed, or contradictory.
     """
     path = os.path.join(state_dir, "policy.toml")
     try:
@@ -587,7 +603,7 @@ def load_allowed_peers(state_dir, force_fallback=False):
         with open(path, encoding="utf-8", newline="") as handle:
             text = handle.read()
     except FileNotFoundError:
-        return []
+        return PEER_MODE_OPEN, []
     except UnicodeDecodeError as err:
         raise PolicyParseError(f"non-UTF-8 policy.toml: {err.reason}") from err
     except OSError as err:
@@ -601,21 +617,26 @@ def filter_pending_by_policy(pending, state_dir, allow_unpinned=False, force_fal
     Fail-closed by default:
     - Malformed / unreadable / non-UTF-8 `policy.toml` -> raises `PolicyParseError`
       (even if `allow_unpinned=True`), so the caller does NOT advance `seq`.
-    - Non-empty `allowed_peers` -> counts ONLY pending senders in `allowed_peers`.
-    - Empty `allowed_peers` -> `(0, "fail-closed: allowed_peers is empty ...")` unless
+    - `peer_mode = "allowlist"` -> counts ONLY pending senders in `allowed_peers`. An empty
+      list counts nobody, even if `allow_unpinned=True`.
+    - `peer_mode = "open"` -> `(0, "fail-closed: allowed_peers is empty ...")` unless
       `allow_unpinned=True`.
     """
-    allowed_peers = load_allowed_peers(state_dir, force_fallback=force_fallback)
+    peer_mode, allowed_peers = load_policy(state_dir, force_fallback=force_fallback)
 
-    if not allowed_peers:
+    if peer_mode == PEER_MODE_OPEN:
         if not allow_unpinned:
             return (
                 0,
-                f"fail-closed: allowed_peers is empty in policy.toml "
-                f"(pin peer DIDs or set {ALLOW_UNPINNED_ENV}=1 for bootstrap)",
+                f"fail-closed: allowed_peers is empty in policy.toml and peer_mode is open "
+                f"(pin peer DIDs with peer_mode = \"allowlist\", or set {ALLOW_UNPINNED_ENV}=1 "
+                f"for bootstrap)",
             )
         total = sum(int(item["count"]) for item in pending)
         return total, None
+
+    if not allowed_peers:
+        return 0, "fail-closed: peer_mode is allowlist and allowed_peers is empty in policy.toml"
 
     pinned = set(allowed_peers)
     matched = sum(int(item["count"]) for item in pending if item.get("from") in pinned)

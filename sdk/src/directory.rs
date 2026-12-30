@@ -5,7 +5,7 @@
 //! async throughout.
 
 use base64::Engine as _;
-use serde::Deserialize as _;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 
@@ -14,7 +14,9 @@ use crate::transport::{
     MAX_DIRECTORY_COLLECTION_BYTES, MAX_DIRECTORY_ITEMS, MAX_ERROR_BODY_BYTES,
 };
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use layr0_core::attestation::SignedAttestation;
 use layr0_core::identity::keypair::SigningIdentity;
@@ -23,16 +25,157 @@ use layr0_core::identity::{MlDsa65KeyPair, VerifyingKeyAny};
 use crate::agent_card::{AgentCard, WakeMode};
 use crate::cose::IssuerKeySet;
 use crate::error::{Result, SdkError};
+use crate::httpsig::{sign_http_request_with_extra_headers, HEADER_LAYR0_DID};
 use crate::jcs::parse_json_no_duplicate_keys;
 use crate::peer_did::ValidatedPeerDid;
 #[cfg(test)]
 use crate::signed_request::hex_sha256;
-use crate::signed_request::sign_request_overlap;
-use crate::webvh::fetch_active_did_log;
+use crate::signed_request::{current_unix_ms, sign_request_overlap};
+use crate::signer::MlDsa65Signer;
+use crate::webvh::{fetch_active_did_log, DidLogFetchError, VerifiedDidLog};
 
 #[cfg(test)]
 #[path = "directory_response_tests.rs"]
 mod response_tests;
+
+/// Maximum unique `did:webvh` log fetches triggered by a single directory search/browse page.
+/// Bounds outbound fan-out even if a hostile directory returns up to `MAX_DIRECTORY_ITEMS` results.
+pub const MAX_SEARCH_WEBVH_VERIFICATIONS: usize = 50;
+
+/// Default page size sent when `SearchQuery::limit` is omitted so the directory uses
+/// cursor pagination rather than its legacy 50-row `next_cursor: null` mode.
+pub const DEFAULT_SEARCH_LIMIT: u32 = 25;
+
+/// Maximum accepted `SearchQuery::limit`, aligned with [`MAX_SEARCH_WEBVH_VERIFICATIONS`] so a
+/// single page never silently drops valid `did:webvh` results past the cap while advancing `next_cursor`.
+pub const MAX_SEARCH_LIMIT: u32 = MAX_SEARCH_WEBVH_VERIFICATIONS as u32;
+
+/// Default overall wall-clock deadline for verifying `did:webvh` cards returned on one search page.
+pub const DEFAULT_SEARCH_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum concurrent `did:webvh` log fetches during search/browse card verification.
+const SEARCH_WEBVH_CONCURRENCY: usize = 8;
+
+/// Maximum length of a single directory search query string value or pagination cursor.
+const MAX_SEARCH_PARAM_LEN: usize = 1024;
+
+/// Header name read by `directory.layr0.dev` `tryV1Auth` alongside `layr0-did`.
+pub const HEADER_X_LAYR0_DID: &str = "x-layr0-did";
+
+/// Query parameters for Layr0 Directory search (`GET /search`) and public curated browse
+/// (`GET /api/v1/browse`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_trust: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl SearchQuery {
+    /// Encode all present parameters in canonical deterministic order (`q`, `name`,
+    /// `capability`, `domain`, `min_trust`, `legacy_did`, `cursor`, `limit`).
+    pub fn to_query_string(&self) -> Result<String> {
+        let mut params: Vec<String> = Vec::new();
+        for (key, val) in [
+            ("q", self.q.as_deref()),
+            ("name", self.name.as_deref()),
+            ("capability", self.capability.as_deref()),
+            ("domain", self.domain.as_deref()),
+            ("legacy_did", self.legacy_did.as_deref()),
+            ("cursor", self.cursor.as_deref()),
+        ] {
+            if let Some(raw) = val {
+                if raw.is_empty() {
+                    continue;
+                }
+                if raw.len() > MAX_SEARCH_PARAM_LEN || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(SdkError::Deserialization(format!(
+                        "invalid directory search parameter '{key}'"
+                    )));
+                }
+            }
+        }
+        if let Some(v) = self.q.as_deref().filter(|s| !s.is_empty()) {
+            params.push(format!("q={}", urlencoded(v)));
+        }
+        if let Some(v) = self.name.as_deref().filter(|s| !s.is_empty()) {
+            params.push(format!("name={}", urlencoded(v)));
+        }
+        if let Some(v) = self.capability.as_deref().filter(|s| !s.is_empty()) {
+            params.push(format!("capability={}", urlencoded(v)));
+        }
+        if let Some(v) = self.domain.as_deref().filter(|s| !s.is_empty()) {
+            params.push(format!("domain={}", urlencoded(v)));
+        }
+        if let Some(t) = self.min_trust {
+            if !t.is_finite() {
+                return Err(SdkError::Deserialization(
+                    "invalid directory search parameter 'min_trust'".into(),
+                ));
+            }
+            params.push(format!("min_trust={t}"));
+        }
+        if let Some(v) = self.legacy_did.as_deref().filter(|s| !s.is_empty()) {
+            params.push(format!("legacy_did={}", urlencoded(v)));
+        }
+        if let Some(v) = self.cursor.as_deref().filter(|s| !s.is_empty()) {
+            params.push(format!("cursor={}", urlencoded(v)));
+        }
+        if let Some(limit) = self.limit {
+            if limit == 0 || limit > MAX_SEARCH_LIMIT {
+                return Err(SdkError::Deserialization(format!(
+                    "directory search limit must be between 1 and {MAX_SEARCH_LIMIT}"
+                )));
+            }
+            params.push(format!("limit={limit}"));
+        }
+        Ok(params.join("&"))
+    }
+
+    /// Return a copy with `limit` populated to [`DEFAULT_SEARCH_LIMIT`] when omitted.
+    pub fn with_default_limit(&self) -> Self {
+        let mut copy = self.clone();
+        if copy.limit.is_none() {
+            copy.limit = Some(DEFAULT_SEARCH_LIMIT);
+        }
+        copy
+    }
+}
+
+/// One page of cryptographically verified directory search/browse results.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub results: Vec<Value>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Total raw entries returned by the directory before local verification.
+    #[serde(default)]
+    pub raw_count: usize,
+    /// Number of `did:webvh` entries skipped because the page exceeded [`MAX_SEARCH_WEBVH_VERIFICATIONS`].
+    #[serde(default)]
+    pub dropped_over_cap: usize,
+    /// Number of `did:webvh` entries dropped because their DID log host was unreachable,
+    /// blocked by SSRF policy, transiently unavailable, or exceeded the verification deadline.
+    #[serde(default)]
+    pub dropped_log_unavailable: usize,
+    /// Number of entries dropped because card shape, DID, log integrity/deactivation, or
+    /// cryptographic signature verification failed.
+    #[serde(default)]
+    pub dropped_verification_failed: usize,
+}
 
 /// Client for the layr0 directory REST API.
 ///
@@ -47,6 +190,7 @@ pub struct DirectoryClient {
     mldsa65: Option<Arc<MlDsa65KeyPair>>,
     signature_agent_url: Option<String>,
     allow_insecure_local_did: bool,
+    search_verify_timeout: Duration,
 }
 
 /// Parse a card response, rejecting duplicate keys at every depth and any shape in which two
@@ -103,7 +247,15 @@ impl DirectoryClient {
             mldsa65: None,
             signature_agent_url: None,
             allow_insecure_local_did: false,
+            search_verify_timeout: DEFAULT_SEARCH_VERIFY_TIMEOUT,
         }
+    }
+
+    /// Override the overall wall-clock deadline applied to verifying `did:webvh` cards on a
+    /// search/browse page (defaults to [`DEFAULT_SEARCH_VERIFY_TIMEOUT`], 10 seconds).
+    pub fn with_search_verify_timeout(mut self, timeout: Duration) -> Self {
+        self.search_verify_timeout = timeout;
+        self
     }
 
     /// Permit `did:webvh` logs to be fetched over plain HTTP from a loopback IP address.
@@ -125,6 +277,41 @@ impl DirectoryClient {
         self.mldsa65 = Some(keypair);
         self.signature_agent_url = signature_agent_url;
         self
+    }
+
+    /// Return the normalized base URL configured for this client.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Build the canonical normalized `GET /search` URL for `query` (defaulting omitted
+    /// `limit` to [`DEFAULT_SEARCH_LIMIT`] so cursor pagination stays active).
+    pub fn search_url(&self, query: &SearchQuery) -> Result<String> {
+        let normalized = query.with_default_limit();
+        let qs = normalized.to_query_string()?;
+        let raw = if qs.is_empty() {
+            format!("{}/search", self.base_url)
+        } else {
+            format!("{}/search?{qs}", self.base_url)
+        };
+        let parsed = reqwest::Url::parse(&raw)
+            .map_err(|e| SdkError::DaemonError(format!("invalid directory search URL: {e}")))?;
+        Ok(parsed.into())
+    }
+
+    /// Build the canonical normalized `GET /api/v1/browse` URL for `query` (defaulting
+    /// omitted `limit` to [`DEFAULT_SEARCH_LIMIT`] so cursor pagination stays active).
+    pub fn browse_url(&self, query: &SearchQuery) -> Result<String> {
+        let normalized = query.with_default_limit();
+        let qs = normalized.to_query_string()?;
+        let raw = if qs.is_empty() {
+            format!("{}/api/v1/browse", self.base_url)
+        } else {
+            format!("{}/api/v1/browse?{qs}", self.base_url)
+        };
+        let parsed = reqwest::Url::parse(&raw)
+            .map_err(|e| SdkError::DaemonError(format!("invalid directory browse URL: {e}")))?;
+        Ok(parsed.into())
     }
 
     // Keep the infallible constructor API, but preserve build failures instead
@@ -336,7 +523,14 @@ impl DirectoryClient {
         Ok((value, card))
     }
 
-    /// Search agents by capability, domain, trust level, or name.
+    /// Search agents by capability, domain, trust level, or name (`GET /search`).
+    ///
+    /// Accepts both the live directory envelope `{"results": [...], "next_cursor": ...}`
+    /// and legacy bare JSON arrays `[...]`, returning only cryptographically verified cards
+    /// (`did:key` and `did:webvh`). Note that `directory.layr0.dev` returns an empty result
+    /// list to unauthenticated `/search` requests; use [`Self::search_signed`] or
+    /// [`Self::search_with_identity`] for authenticated `/search`, or [`Self::browse`] for
+    /// the unauthenticated public curated feed (`GET /api/v1/browse`).
     pub async fn search(
         &self,
         capability: Option<&str>,
@@ -344,83 +538,317 @@ impl DirectoryClient {
         min_trust: Option<f64>,
         name: Option<&str>,
     ) -> Result<Vec<Value>> {
-        let mut url = format!("{}/search", self.base_url);
-        let mut params: Vec<String> = Vec::new();
-        if let Some(c) = capability {
-            params.push(format!("capability={}", urlencoded(c)));
+        let query = SearchQuery {
+            capability: capability.map(str::to_string),
+            domain: domain.map(str::to_string),
+            min_trust,
+            name: name.map(str::to_string),
+            ..SearchQuery::default()
+        };
+        let url = self.search_url(&query)?;
+        let page = self
+            .execute_search_get(&url, &[], "directory search")
+            .await?;
+        Ok(page.results)
+    }
+
+    /// Query the unauthenticated public curated feed (`GET /api/v1/browse`) and return a page
+    /// of cryptographically verified Agent Cards (`did:key` and `did:webvh`).
+    pub async fn browse(&self, query: &SearchQuery) -> Result<SearchPage> {
+        let url = self.browse_url(query)?;
+        self.execute_search_get(&url, &[], "directory browse").await
+    }
+
+    /// Query `GET /search` with caller-provided authentication headers (e.g. daemon-signed
+    /// RFC 9421 `sig2` headers from `AgentOp::SignDirectorySearch`) and return a page of
+    /// cryptographically verified Agent Cards (`did:key` and `did:webvh`).
+    ///
+    /// Refuses plaintext non-loopback `http://` directory URLs because signed credentials are sent.
+    pub async fn search_signed(
+        &self,
+        query: &SearchQuery,
+        headers: &[(String, String)],
+    ) -> Result<SearchPage> {
+        if is_insecure_http_url(&self.base_url) {
+            return Err(SdkError::DaemonError(
+                "refusing to send signed request over insecure HTTP — use https://".to_string(),
+            ));
         }
-        if let Some(d) = domain {
-            params.push(format!("domain={}", urlencoded(d)));
+        let url = self.search_url(query)?;
+        self.execute_search_get(&url, headers, "directory search")
+            .await
+    }
+
+    /// Synchronously build RFC 9421 signed HTTP headers for `GET /search` using an in-process
+    /// [`SigningIdentity`] (and optional attached ML-DSA-65 keypair). Useful when callers must
+    /// sign under a brief lock and release it before performing network I/O.
+    pub fn sign_search_headers(
+        &self,
+        query: &SearchQuery,
+        identity: &SigningIdentity,
+    ) -> Result<Vec<(String, String)>> {
+        if is_insecure_http_url(&self.base_url) {
+            return Err(SdkError::DaemonError(
+                "refusing to send signed request over insecure HTTP — use https://".to_string(),
+            ));
         }
-        if let Some(t) = min_trust {
-            params.push(format!("min_trust={t}"));
+        let url = self.search_url(query)?;
+        let did = identity.to_did_key();
+        let created = (current_unix_ms() / 1000) as u64;
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let mldsa_signer = self.mldsa65.as_deref().map(|k| k as &dyn MlDsa65Signer);
+        let sig_headers = sign_http_request_with_extra_headers(
+            "GET",
+            &url,
+            b"",
+            created,
+            300,
+            &nonce,
+            Some(identity),
+            mldsa_signer,
+            self.signature_agent_url.as_deref(),
+            &[
+                (HEADER_LAYR0_DID, did.as_str()),
+                (HEADER_X_LAYR0_DID, did.as_str()),
+            ],
+        )?;
+        let mut headers = vec![
+            (HEADER_LAYR0_DID.to_string(), did.clone()),
+            (HEADER_X_LAYR0_DID.to_string(), did),
+            ("content-digest".to_string(), sig_headers.content_digest),
+            ("date".to_string(), sig_headers.date),
+            ("signature-input".to_string(), sig_headers.signature_input),
+            ("signature".to_string(), sig_headers.signature),
+        ];
+        if let Some(agent) = sig_headers.signature_agent {
+            headers.push(("signature-agent".to_string(), agent));
         }
-        if let Some(n) = name {
-            params.push(format!("name={}", urlencoded(n)));
-        }
-        if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
+        Ok(headers)
+    }
+
+    /// Query `GET /search` signed with an in-process [`SigningIdentity`] (and optional
+    /// attached ML-DSA-65 keypair via [`Self::with_mldsa65`]) using RFC 9421 HTTP Message
+    /// Signatures covering `layr0-did` and `x-layr0-did`.
+    pub async fn search_with_identity(
+        &self,
+        query: &SearchQuery,
+        identity: &SigningIdentity,
+    ) -> Result<SearchPage> {
+        let headers = self.sign_search_headers(query, identity)?;
+        self.search_signed(query, &headers).await
+    }
+
+    async fn execute_search_get(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        context: &str,
+    ) -> Result<SearchPage> {
+        let mut req = self.http()?.get(url);
+        for (name, value) in headers {
+            let header_name =
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    SdkError::Serialization(format!("invalid header name '{name}': {e}"))
+                })?;
+            let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+                SdkError::Serialization(format!("invalid header value for '{name}': {e}"))
+            })?;
+            req = req.header(header_name, header_value);
         }
 
-        let resp = self
-            .http()?
-            .get(&url)
+        let resp = req
             .send()
             .await
-            .map_err(|e| SdkError::DaemonError(format!("directory search failed: {e}")))?;
+            .map_err(|e| SdkError::DaemonError(format!("{context} failed: {e}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let text = error_body(resp, "directory").await?;
             return Err(SdkError::from_relay_response(
-                "directory search returned",
+                &format!("{context} returned"),
                 status,
                 &text,
             ));
         }
 
-        let body: Value =
-            bounded_json(resp, MAX_DIRECTORY_COLLECTION_BYTES, "directory search").await?;
+        let body = bounded_body(resp, MAX_DIRECTORY_COLLECTION_BYTES, context).await?;
+        let raw = std::str::from_utf8(&body)
+            .map_err(|_| SdkError::Deserialization(format!("{context} response is not UTF-8")))?;
+        let (results, next_cursor) = parse_search_response(raw, context)?;
+        let raw_count = results.len();
 
-        let results = match body {
-            Value::Array(arr) => arr,
-            other => vec![other],
-        };
-        if results.len() > MAX_DIRECTORY_ITEMS {
-            return Err(SdkError::Deserialization(
-                "directory search exceeds item limit".into(),
-            ));
-        }
-        let (verified, dropped) = Self::retain_verified_cards(results);
-        if dropped > 0 {
+        let stats = self.retain_verified_cards_async(results).await;
+        let dropped_total = stats.dropped_over_cap
+            + stats.dropped_log_unavailable
+            + stats.dropped_verification_failed;
+        if dropped_total > 0 {
             tracing::warn!(
-                dropped,
-                "directory search returned unverifiable Agent Cards — dropped"
+                dropped_total,
+                dropped_over_cap = stats.dropped_over_cap,
+                dropped_log_unavailable = stats.dropped_log_unavailable,
+                dropped_verification_failed = stats.dropped_verification_failed,
+                context,
+                "directory returned unverified Agent Cards — dropped"
             );
         }
-        Ok(verified)
+        Ok(SearchPage {
+            results: stats.verified,
+            next_cursor,
+            raw_count,
+            dropped_over_cap: stats.dropped_over_cap,
+            dropped_log_unavailable: stats.dropped_log_unavailable,
+            dropped_verification_failed: stats.dropped_verification_failed,
+        })
     }
 
     /// Keep only search results whose card self-verifies against its own
-    /// `identity` DID. Returns the kept values and how many were dropped.
+    /// `identity` DID (`did:key` only; synchronous helper).
     ///
-    /// Cards for `did:webvh` identities are dropped: verifying one takes a log fetch from a
-    /// host named by the result, and a search must not trigger up to 1,000 of those. Look the
-    /// agent up with [`Self::get_card`] instead.
+    /// For full verification including `did:webvh` cards, [`Self::search`],
+    /// [`Self::search_signed`], and [`Self::browse`] use [`Self::retain_verified_cards_async`].
+    #[cfg(test)]
     fn retain_verified_cards(results: Vec<Value>) -> (Vec<Value>, usize) {
         let total = results.len();
         let verified: Vec<Value> = results
             .into_iter()
             .filter(|v| {
-                let card = v.get("card").unwrap_or(v);
-                card.get("identity")
-                    .and_then(Value::as_str)
+                validate_search_entry_did(v)
                     .is_some_and(|did| Self::verify_agent_card(v, did).is_ok())
             })
             .collect();
         let dropped = total - verified.len();
         (verified, dropped)
+    }
+
+    /// Keep only search/browse results whose card cryptographically verifies against its own
+    /// `identity` DID, supporting BOTH `did:key` and `did:webvh` (with bounded, deduplicated,
+    /// SSRF-guarded `did.jsonl` log fetches under an overall deadline). Preserves input ordering.
+    async fn retain_verified_cards_async(&self, results: Vec<Value>) -> VerificationOutcome {
+        let total = results.len();
+        enum Candidate {
+            VerifiedKey(Value),
+            PendingWebvh { did: String, entry: Value },
+        }
+        enum FetchOutcome {
+            Verified(VerifiedDidLog),
+            Unavailable,
+            Invalid,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(total);
+        let mut unique_webvh: Vec<ValidatedPeerDid> = Vec::new();
+        let mut seen_webvh: HashSet<String> = HashSet::new();
+        let mut dropped_over_cap = 0usize;
+        let mut dropped_log_unavailable = 0usize;
+        let mut dropped_verification_failed = 0usize;
+
+        for entry in results {
+            let Some(did) = validate_search_entry_did(&entry).map(str::to_string) else {
+                dropped_verification_failed += 1;
+                continue;
+            };
+            let Ok(peer) = ValidatedPeerDid::parse(&did) else {
+                dropped_verification_failed += 1;
+                continue;
+            };
+            if peer.is_webvh() {
+                if seen_webvh.contains(&did) {
+                    candidates.push(Candidate::PendingWebvh { did, entry });
+                } else if unique_webvh.len() < MAX_SEARCH_WEBVH_VERIFICATIONS {
+                    seen_webvh.insert(did.clone());
+                    unique_webvh.push(peer);
+                    candidates.push(Candidate::PendingWebvh { did, entry });
+                } else {
+                    dropped_over_cap += 1;
+                }
+            } else if Self::verify_agent_card(&entry, &did).is_ok() {
+                candidates.push(Candidate::VerifiedKey(entry));
+            } else {
+                dropped_verification_failed += 1;
+            }
+        }
+
+        let mut fetch_outcomes: HashMap<String, FetchOutcome> = HashMap::new();
+        if !unique_webvh.is_empty() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(SEARCH_WEBVH_CONCURRENCY));
+            let allow_local = self.allow_insecure_local_did;
+            let mut set = tokio::task::JoinSet::new();
+            for peer in unique_webvh {
+                let sem = Arc::clone(&sem);
+                set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return (peer.as_str().to_string(), FetchOutcome::Unavailable);
+                    };
+                    let outcome = match fetch_active_did_log(&peer, allow_local).await {
+                        Ok(log) => FetchOutcome::Verified(log),
+                        Err(
+                            DidLogFetchError::Invalid(_) | DidLogFetchError::WitnessFetchFailed(_),
+                        ) => FetchOutcome::Invalid,
+                        Err(
+                            DidLogFetchError::Unavailable(_)
+                            | DidLogFetchError::WitnessUnavailable(_)
+                            | DidLogFetchError::Blocked(_),
+                        ) => FetchOutcome::Unavailable,
+                    };
+                    (peer.as_str().to_string(), outcome)
+                });
+            }
+
+            let deadline = tokio::time::Instant::now() + self.search_verify_timeout;
+            loop {
+                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                    Ok(Some(Ok((did, outcome)))) => {
+                        fetch_outcomes.insert(did, outcome);
+                    }
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        set.abort_all();
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut verified = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            match candidate {
+                Candidate::VerifiedKey(entry) => verified.push(entry),
+                Candidate::PendingWebvh { did, entry } => match fetch_outcomes.get(&did) {
+                    Some(FetchOutcome::Verified(log)) => {
+                        let ok = raw_card(&entry).ok().is_some_and(|raw| {
+                            AgentCard::verify_v2_json_with_did_log(&raw, log)
+                                .is_ok_and(|card| card.identity == did)
+                        });
+                        if ok {
+                            verified.push(entry);
+                        } else {
+                            dropped_verification_failed += 1;
+                        }
+                    }
+                    Some(FetchOutcome::Invalid) => {
+                        dropped_verification_failed += 1;
+                    }
+                    Some(FetchOutcome::Unavailable) | None => {
+                        dropped_log_unavailable += 1;
+                    }
+                },
+            }
+        }
+
+        debug_assert_eq!(
+            verified.len()
+                + dropped_over_cap
+                + dropped_log_unavailable
+                + dropped_verification_failed,
+            total
+        );
+        VerificationOutcome {
+            verified,
+            dropped_over_cap,
+            dropped_log_unavailable,
+            dropped_verification_failed,
+        }
     }
 
     /// Request a sandbox meeting with another agent. Returns a request_id.
@@ -744,14 +1172,92 @@ fn is_insecure_http_url(url: &str) -> bool {
     !crate::transport::directory_signed_url_allowed(url)
 }
 
-/// Minimal percent-encoding for query parameter values.
+struct VerificationOutcome {
+    verified: Vec<Value>,
+    dropped_over_cap: usize,
+    dropped_log_unavailable: usize,
+    dropped_verification_failed: usize,
+}
+
+/// Parse a directory search/browse JSON response, rejecting duplicate keys at every depth,
+/// accepting both the live envelope `{"results": [...], "next_cursor": string|null}` and
+/// legacy bare JSON arrays `[...]`, and enforcing `MAX_DIRECTORY_ITEMS`.
+fn parse_search_response(raw: &str, context: &str) -> Result<(Vec<Value>, Option<String>)> {
+    let body = parse_json_no_duplicate_keys(raw)?;
+    let (results, next_cursor) = match body {
+        Value::Array(arr) => (arr, None),
+        Value::Object(mut obj) if obj.contains_key("results") => {
+            let results = match obj.remove("results") {
+                Some(Value::Array(arr)) => arr,
+                _ => {
+                    return Err(SdkError::Deserialization(format!(
+                        "{context} response 'results' field must be an array"
+                    )));
+                }
+            };
+            let next_cursor = match obj.remove("next_cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    if s.len() > MAX_SEARCH_PARAM_LEN || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(SdkError::Deserialization(format!(
+                            "{context} response 'next_cursor' is invalid"
+                        )));
+                    }
+                    Some(s)
+                }
+                Some(_) => {
+                    return Err(SdkError::Deserialization(format!(
+                        "{context} response 'next_cursor' must be a string or null"
+                    )));
+                }
+            };
+            (results, next_cursor)
+        }
+        _ => {
+            return Err(SdkError::Deserialization(format!(
+                "{context} response must be a {{\"results\": [...]}} envelope or JSON array"
+            )));
+        }
+    };
+    if results.len() > MAX_DIRECTORY_ITEMS {
+        return Err(SdkError::Deserialization(format!(
+            "{context} exceeds item limit"
+        )));
+    }
+    Ok((results, next_cursor))
+}
+
+/// Extract the card's `identity` DID from a wrapped or bare directory search entry,
+/// rejecting ambiguous mixed shapes or mismatched outer `did` fields.
+fn validate_search_entry_did(v: &Value) -> Option<&str> {
+    if let Some(card) = v.get("card") {
+        for field in ["identity", "signature", "signatures"] {
+            if v.get(field).is_some() {
+                return None;
+            }
+        }
+        let did = card.get("identity").and_then(Value::as_str)?;
+        if v.get("did").is_some_and(|d| d.as_str() != Some(did)) {
+            return None;
+        }
+        Some(did)
+    } else {
+        v.get("identity").and_then(Value::as_str)
+    }
+}
+
+/// RFC 3986 percent-encoding for query parameter values (keeps unreserved `A-Za-z0-9-._~`).
 fn urlencoded(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace(' ', "%20")
-        .replace('&', "%26")
-        .replace('=', "%3D")
-        .replace('+', "%2B")
-        .replace('#', "%23")
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1033,6 +1539,59 @@ mod tests {
             DirectoryClient::retain_verified_cards(vec![bare.clone(), wrapped.clone()]);
         assert_eq!(kept, vec![bare, wrapped]);
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn search_query_encodes_all_fields_and_rejects_invalid_values() {
+        let q = SearchQuery {
+            q: Some("layr0 agent".into()),
+            name: Some("Higgs".into()),
+            capability: Some("/ask".into()),
+            domain: Some("example.com".into()),
+            min_trust: Some(0.5),
+            legacy_did: Some("did:key:z123".into()),
+            cursor: Some("page+2&x=1".into()),
+            limit: Some(25),
+        };
+        assert_eq!(
+            q.to_query_string().unwrap(),
+            "q=layr0%20agent&name=Higgs&capability=%2Fask&domain=example.com&min_trust=0.5&legacy_did=did%3Akey%3Az123&cursor=page%2B2%26x%3D1&limit=25"
+        );
+
+        let bad_nan = SearchQuery {
+            min_trust: Some(f64::NAN),
+            ..SearchQuery::default()
+        };
+        assert!(bad_nan.to_query_string().is_err());
+
+        let bad_limit = SearchQuery {
+            limit: Some(0),
+            ..SearchQuery::default()
+        };
+        assert!(bad_limit.to_query_string().is_err());
+
+        let over_cap_limit = SearchQuery {
+            limit: Some(MAX_SEARCH_LIMIT + 1),
+            ..SearchQuery::default()
+        };
+        assert!(over_cap_limit.to_query_string().is_err());
+
+        let bad_ctrl = SearchQuery {
+            q: Some("bad\r\nheader".into()),
+            ..SearchQuery::default()
+        };
+        assert!(bad_ctrl.to_query_string().is_err());
+
+        // Default limit (25) and canonical URL normalization (F5 / F6).
+        let client = DirectoryClient::new("https://DIRECTORY.layr0.dev:443/");
+        assert_eq!(
+            client.search_url(&SearchQuery::default()).unwrap(),
+            "https://directory.layr0.dev/search?limit=25"
+        );
+        assert_eq!(
+            client.browse_url(&SearchQuery::default()).unwrap(),
+            "https://directory.layr0.dev/api/v1/browse?limit=25"
+        );
     }
 }
 

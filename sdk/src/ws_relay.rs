@@ -73,8 +73,9 @@ pub struct RelayMessage {
     pub setup_mac: Option<String>,
 }
 
+/// Sized for the largest packet a peer may send, which is more than this SDK sends itself.
 const MAX_RELAY_WS_MESSAGE_BYTES: usize =
-    crate::standalone::RELAY_FRAGMENT_BUDGET.div_ceil(3) * 4 + 4096;
+    crate::standalone::SELF_HOSTED_RELAY_FRAGMENT_BUDGET.div_ceil(3) * 4 + 4096;
 
 const BACKPRESSURE: &str =
     "relay delivery capacity exhausted; reconnect explicitly after resolving backlog";

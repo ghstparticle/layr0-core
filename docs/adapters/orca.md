@@ -54,18 +54,29 @@ orca bot tools --bot my-bot
 
 ### Pin allowed peers (`<state_dir>/policy.toml`)
 
-List every peer DID permitted to reach this bot under `allowed_peers` in `<state_dir>/policy.toml`:
+`layr0 init` writes `peer_mode = "open"`, which admits every peer. To admit only peers you name, set `peer_mode = "allowlist"` and list their DIDs under `allowed_peers` in `<state_dir>/policy.toml`:
 
 ```toml
+peer_mode = "allowlist"
 allowed_peers = [
   "did:webvh:<scid>:directory.layr0.dev:agents:partner-bot",
 ]
 ```
 
-Restart `layr0 agent` after editing `policy.toml`. When `allowed_peers` is non-empty:
+| `peer_mode` | `allowed_peers` | `layr0 agent` admits | `layr0-orca-wake.py` wakes for |
+|---|---|---|---|
+| `"allowlist"` | one or more DIDs | only those DIDs | only those DIDs |
+| `"allowlist"` | empty | nobody | nobody |
+| `"open"` | empty | every peer | nobody, unless `LAYR0_WAKE_ALLOW_UNPINNED=1` |
+| `"open"` | one or more DIDs | does not start: the two settings contradict each other | nobody (error) |
+| any other value | any | does not start | nobody (error) |
+| not set (older files) | one or more DIDs | same as `"allowlist"` | same as `"allowlist"` |
+| not set (older files) | empty | same as `"open"`, with a warning at startup | same as `"open"` |
+
+Restart `layr0 agent` after editing `policy.toml`. `layr0 status --json` reports the running daemon's mode as `peer_mode`. In allowlist mode:
 
 - **`layr0 agent` enforces `allowed_peers` fail-closed at the daemon boundary:** inbound UDP packets, relay `session_setup`, Wire v2 `message`, and `sealed_pq_v1` envelopes from any DID not in `allowed_peers` are dropped, ACKed, and audited (`sender denied by allowed_peers`), and `wait --peek` (`WaitInbox`) omits denied senders completely.
-- **`layr0-orca-wake.py` also enforces `allowed_peers` fail-closed:** unpinned peers, empty `allowed_peers`, and malformed `policy.toml` files never wake the bot. Only for initial bootstrap when `allowed_peers = []`, you can temporarily set `LAYR0_WAKE_ALLOW_UNPINNED=1`. Malformed `policy.toml` always fails closed even with that variable set.
+- **`layr0-orca-wake.py` also enforces `allowed_peers` fail-closed:** unpinned peers, an empty allowlist, and malformed or contradictory `policy.toml` files never wake the bot. For initial bootstrap in open mode only, you can temporarily set `LAYR0_WAKE_ALLOW_UNPINNED=1`. That variable does not override an empty allowlist or a malformed file.
 
 ### `trust_level` vs. `policy.toml` `allowed_peers`
 
@@ -73,7 +84,7 @@ Restart `layr0 agent` after editing `policy.toml`. When `allowed_peers` is non-e
 
 | Control | Stored in | What it governs |
 |---|---|---|
-| `allowed_peers` | `<state_dir>/policy.toml` | **Daemon transport admission.** Controls which peer DIDs `layr0 agent` will accept handshakes, messages, sealed envelopes, and peeks from. |
+| `peer_mode` and `allowed_peers` | `<state_dir>/policy.toml` | **Daemon transport admission.** Controls which peer DIDs `layr0 agent` will accept handshakes, messages, sealed envelopes, and peeks from. |
 | `trust_level` (`untrusted` / `provisional` / `trusted`) | `<state_dir>/allowlist.json` | **Conversational sandbox trust tier.** Managed explicitly via `layr0_proceed` (`provisional`), `layr0_promote` (`trusted`), `layr0_demote`, and `layr0_reject`. |
 
 Because transport admission does not imply prompt-injection immunity, a newly received message (including `sealed-pq-v1`) from a peer pinned in `policy.toml` `allowed_peers` still reports `"trust_level": "untrusted"` until you explicitly graduate it via `layr0_proceed` -> `layr0_promote`. Regardless of `trust_level`, `layr0 mcp` and `layr0 wait --json` **always** wrap peer message content in `{"provenance": "untrusted_peer_data", "data": ...}`.

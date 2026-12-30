@@ -444,6 +444,38 @@ impl DaemonBridge for SocketDaemonBridge {
         })
     }
 
+    fn sign_directory_search(
+        &self,
+        target_uri: String,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>> {
+        Box::pin(async move {
+            let op = AgentOp::SignDirectorySearch { target_uri };
+            match self.client.call(&op).await? {
+                AgentResponse::SignedHttpRequest {
+                    did,
+                    session_id,
+                    content_digest,
+                    date,
+                    signature_input,
+                    signature,
+                    signature_agent,
+                } => Ok(DaemonSignedHttpHeaders {
+                    did,
+                    session_id,
+                    content_digest,
+                    date,
+                    signature_input,
+                    signature,
+                    signature_agent,
+                }),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to SignDirectorySearch: {other:?}"
+                )),
+            }
+        })
+    }
+
     fn issue_email_delegation(
         &self,
         mailbox: String,

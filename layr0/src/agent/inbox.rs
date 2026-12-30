@@ -1458,8 +1458,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn empty_allowed_peers_preserves_bootstrap_peek_behavior() {
+    /// Peek at an inbox holding two messages from `DENIED` under `policy`.
+    async fn peek_with_policy(policy: &str) -> (u64, Vec<(String, usize)>) {
         let relay = MockRelay {
             page_size: 20,
             inbox: Arc::default(),
@@ -1486,7 +1486,7 @@ mod tests {
         };
         CustodyIdentity::create_and_persist(&lock, &options).unwrap();
         drop(lock);
-        std::fs::write(dir.path().join("policy.toml"), "allowed_peers = []\n").unwrap();
+        std::fs::write(dir.path().join("policy.toml"), policy).unwrap();
         let mut config = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
         config.accept_weak_custody = true;
         config.allow_insecure_local_relay = true;
@@ -1494,7 +1494,17 @@ mod tests {
         let d = AgentDaemon::start(config).await.unwrap();
 
         relay.deposit(DENIED, 2);
-        assert_eq!(peek(&d).await, (2, vec![(DENIED.to_string(), 2)]));
+        peek(&d).await
+    }
+
+    #[tokio::test]
+    async fn empty_allowed_peers_is_open_only_without_an_explicit_allowlist() {
+        let everyone = (2, vec![(DENIED.to_string(), 2)]);
+        for open in ["allowed_peers = []\n", "peer_mode = \"open\"\n"] {
+            assert_eq!(peek_with_policy(open).await, everyone, "{open}");
+        }
+        let closed = "peer_mode = \"allowlist\"\nallowed_peers = []\n";
+        assert_eq!(peek_with_policy(closed).await.1, vec![]);
     }
 
     #[tokio::test]

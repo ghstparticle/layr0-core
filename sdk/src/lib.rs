@@ -53,7 +53,7 @@ pub mod webvh;
 pub mod ws_relay;
 
 pub use agent_card::{AgentCard, Capability, WakeMode};
-pub use directory::DirectoryClient;
+pub use directory::{DirectoryClient, SearchPage, SearchQuery};
 pub use env_migration::{
     resolve_allow_insecure, resolve_migrated_env, resolve_migrated_env_raw, EnvMigrationError,
     MigratedEnv,

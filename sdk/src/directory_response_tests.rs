@@ -91,6 +91,11 @@ async fn call(client: &DirectoryClient, method: &str, identity: &SigningIdentity
         "card" => client.get_card(&did).await.map(|_| ()),
         "verify" => client.verify_agent(&did).await.map(|_| ()),
         "search" => client.search(None, None, None, None).await.map(|_| ()),
+        "search_signed" => client
+            .search_signed(&SearchQuery::default(), &[])
+            .await
+            .map(|_| ()),
+        "browse" => client.browse(&SearchQuery::default()).await.map(|_| ()),
         "request" => client.request_sandbox(&did, &did).await.map(|_| ()),
         "publish" => client
             .publish_attestation(&signed(identity), identity)
@@ -116,6 +121,8 @@ async fn every_directory_error_path_rejects_declared_and_chunked_overflow() {
         "card",
         "verify",
         "search",
+        "search_signed",
+        "browse",
         "request",
         "publish",
         "attestation",
@@ -141,6 +148,8 @@ async fn directory_success_readers_bound_actual_bytes_before_parsing() {
     for (method, cap) in [
         ("card", MAX_DIRECTORY_CARD_BYTES),
         ("search", MAX_DIRECTORY_COLLECTION_BYTES),
+        ("search_signed", MAX_DIRECTORY_COLLECTION_BYTES),
+        ("browse", MAX_DIRECTORY_COLLECTION_BYTES),
         ("request", MAX_ERROR_BODY_BYTES),
         ("attestation", MAX_ATTESTATION_BYTES),
         ("pending", MAX_DIRECTORY_COLLECTION_BYTES),
@@ -161,7 +170,7 @@ async fn directory_success_readers_bound_actual_bytes_before_parsing() {
 #[tokio::test]
 async fn collection_item_limits_apply_before_card_verification_or_return() {
     let identity = SigningIdentity::generate();
-    for method in ["search", "pending"] {
+    for method in ["search", "search_signed", "browse", "pending"] {
         let body = serde_json::to_vec(&vec![Value::Null; MAX_DIRECTORY_ITEMS + 1]).unwrap();
         let server = Server::new(200, body, true).await;
         let error = call(&DirectoryClient::new(&server.url), method, &identity)

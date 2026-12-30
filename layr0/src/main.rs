@@ -14,7 +14,7 @@ use layr0::agent::ops::{AgentOp, AgentResponse};
 use layr0::agent::socket::AgentClient;
 use layr0::agent::{AgentDaemon, AgentDaemonConfig};
 use layr0::alias::run_alias;
-use layr0::cli::{Cli, Command, SignSubcommand, VerifySubcommand};
+use layr0::cli::{AgentSubcommand, Cli, Command, SignSubcommand, VerifySubcommand};
 use layr0::custody::CustodyIdentity;
 use layr0::doctor::run_doctor;
 use layr0::init::{run_init, InitArgs};
@@ -23,7 +23,9 @@ use layr0::messaging::{run_ask, run_send, run_wait};
 use layr0::proxy::{spawn_proxy, ProxyConfig};
 use layr0::publish::{run_publish, PublishArgs};
 use layr0::report_bug::run_report_bug;
+use layr0::search::run_search;
 use layr0::shutdown::ShutdownWaiter;
+use layr0::systemd::run_print_systemd;
 use layr0::upgrade::run_upgrade;
 use layr0::verify::{
     run_verify_mm_proof, sanitize_terminal_str, VerifyMmProofArgs, EXIT_CODE_UNAUTHENTICATED,
@@ -92,6 +94,12 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         }
 
         Command::Agent {
+            action: Some(AgentSubcommand::PrintSystemd(args)),
+            ..
+        } => run_print_systemd(&args),
+
+        Command::Agent {
+            action: None,
             state_dir,
             socket,
             operator_socket,
@@ -196,6 +204,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                     pinned_v2_peers,
                     pending_approvals,
                     protocol_version,
+                    peer_mode,
                     relay_url,
                     relay_transport,
                     daemon_boot_id,
@@ -222,6 +231,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                                 "pinned_v2_peers": pinned_v2_peers,
                                 "pending_approvals": pending_approvals,
                                 "protocol_version": protocol_version,
+                                "peer_mode": peer_mode,
                                 "relay_url": relay_url,
                                 "relay_transport": relay_transport,
                                 "daemon_boot_id": daemon_boot_id,
@@ -239,6 +249,9 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
                         println!("require_pq={require_pq}");
                         println!("socket={}", candidate_sock.display());
                         println!("listen_addr={listen_addr}");
+                        if let Some(mode) = peer_mode {
+                            println!("peer_mode={mode}");
+                        }
                         if let Some(ref url) = relay_url {
                             println!("relay_url={url}");
                         }
@@ -528,6 +541,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         Command::Ask(args) => run_ask(*args).await,
         Command::Wait(args) => run_wait(args).await,
         Command::Alias { action } => run_alias(action),
+        Command::Search(args) => run_search(args).await,
         Command::Doctor(args) => run_doctor(args).await,
         Command::ReportBug(args) => run_report_bug(*args).await,
         Command::Webhook { action } => run_webhook(action).await,

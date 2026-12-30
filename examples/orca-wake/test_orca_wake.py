@@ -150,7 +150,7 @@ allowed_peers = ["did:key:z6MkIgnoredArrayTable11111111111111111"]
         for label, sample, expected in valid_corpus:
             with self.subTest(label=label):
                 fb = MOD.parse_policy_toml(sample, force_fallback=True)
-                self.assertEqual(fb, expected)
+                self.assertEqual(fb, ("allowlist" if expected else "open", expected))
                 if MOD.tomllib is not None:
                     tl = MOD.parse_policy_toml(sample, force_fallback=False)
                     self.assertEqual(fb, tl)
@@ -178,6 +178,13 @@ allowed_peers = ["did:key:z6MkIgnoredArrayTable11111111111111111"]
             "[dup]\na = 1\n[dup]\nb = 2\n",
             "allowed_peers = []\r# bare CR\n",
             'allowed_peers = [""]\n',
+            'peer_mode = "closed"\n',
+            'peer_mode = "Allowlist"\nallowed_peers = ["a"]\n',
+            'peer_mode = ""\n',
+            "peer_mode = true\n",
+            'peer_mode = ["open"]\n',
+            'peer_mode = "open"\nallowed_peers = ["a"]\n',
+            'peer_mode = "open"\npeer_mode = "allowlist"\n',
         ]
         for sample in bad_samples:
             with self.subTest(sample=sample):
@@ -186,6 +193,26 @@ allowed_peers = ["did:key:z6MkIgnoredArrayTable11111111111111111"]
                 if MOD.tomllib is not None:
                     with self.assertRaises(MOD.PolicyParseError):
                         MOD.parse_policy_toml(sample, force_fallback=False)
+
+    def test_peer_mode_matches_the_daemon(self):
+        cases = [
+            ('peer_mode = "allowlist"\nallowed_peers = []\n', ("allowlist", [])),
+            ('peer_mode = "allowlist"\n', ("allowlist", [])),
+            ('peer_mode = "allowlist"\nallowed_peers = ["a"]\n', ("allowlist", ["a"])),
+            ('peer_mode = "open"\nallowed_peers = []\n', ("open", [])),
+            ("peer_mode = 'open'\n", ("open", [])),
+            # Files from before peer_mode existed.
+            ("", ("open", [])),
+            ("allowed_peers = []\n", ("open", [])),
+            ('allowed_peers = ["a"]\n', ("allowlist", ["a"])),
+            # Only the top-level key counts.
+            ('allowed_peers = ["a"]\n[nested]\npeer_mode = "open"\n', ("allowlist", ["a"])),
+        ]
+        for sample, expected in cases:
+            for force_fallback in (True, False):
+                with self.subTest(sample=sample, force_fallback=force_fallback):
+                    parsed = MOD.parse_policy_toml(sample, force_fallback=force_fallback)
+                    self.assertEqual(parsed, expected)
 
     def test_bare_cr_on_disk_fails_closed_both_parsers(self):
         raw = (
@@ -198,10 +225,10 @@ allowed_peers = ["did:key:z6MkIgnoredArrayTable11111111111111111"]
             with open(os.path.join(tmp, "policy.toml"), "wb") as handle:
                 handle.write(raw)
             with self.assertRaises(MOD.PolicyParseError):
-                MOD.load_allowed_peers(tmp, force_fallback=True)
+                MOD.load_policy(tmp, force_fallback=True)
             if MOD.tomllib is not None:
                 with self.assertRaises(MOD.PolicyParseError):
-                    MOD.load_allowed_peers(tmp, force_fallback=False)
+                    MOD.load_policy(tmp, force_fallback=False)
 
     def test_deeply_nested_toml_fails_closed_without_recursion_error(self):
         deep = "x = " + ("[" * 1500) + ("]" * 1500) + "\n"
@@ -376,6 +403,49 @@ class OrcaWakeIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("woke: count=1 exit=0", err)
         self.assertEqual(len(self.wakes()), 1)
+
+    def test_explicit_empty_allowlist_wakes_for_nobody_even_with_override(self):
+        self.write_policy('peer_mode = "allowlist"\nallowed_peers = []\n')
+        for seq, env in enumerate(({}, {"LAYR0_WAKE_ALLOW_UNPINNED": "1"}), start=1):
+            self.set_inbox(seq, [{"from": UNPINNED_DID, "count": 1}])
+            code, err = self.run_once(env=env)
+            self.assertEqual(code, 0, err)
+            self.assertIn("fail-closed: peer_mode is allowlist", err)
+        self.assertEqual(self.wakes(), [])
+
+    def test_explicit_allowlist_wakes_only_for_listed_peers(self):
+        self.write_policy(f'peer_mode = "allowlist"\nallowed_peers = ["{PINNED_DID}"]\n')
+        self.set_inbox(1, [{"from": UNPINNED_DID, "count": 3}, {"from": PINNED_DID, "count": 1}])
+        code, err = self.run_once()
+        self.assertEqual(code, 0, err)
+        self.assertIn("woke: count=1 exit=0", err)
+
+    def test_explicit_open_wakes_only_with_override(self):
+        self.write_policy('peer_mode = "open"\nallowed_peers = []\n')
+        self.set_inbox(1, [{"from": UNPINNED_DID, "count": 1}])
+        code, err = self.run_once()
+        self.assertEqual(code, 0, err)
+        self.assertIn("fail-closed: allowed_peers is empty", err)
+        self.assertEqual(self.wakes(), [])
+        self.set_inbox(2, [{"from": UNPINNED_DID, "count": 1}])
+        code, err = self.run_once(env={"LAYR0_WAKE_ALLOW_UNPINNED": "1"})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.wakes()), 1)
+
+    def test_contradictory_or_unknown_peer_mode_fails_closed_and_keeps_seq(self):
+        for policy in (
+            f'peer_mode = "open"\nallowed_peers = ["{PINNED_DID}"]\n',
+            f'peer_mode = "closed"\nallowed_peers = ["{PINNED_DID}"]\n',
+        ):
+            with self.subTest(policy=policy):
+                self.write_policy(policy)
+                self.set_inbox(1, [{"from": PINNED_DID, "count": 1}])
+                code, err = self.run_once(env={"LAYR0_WAKE_ALLOW_UNPINNED": "1"})
+                self.assertEqual(code, 1, err)
+                self.assertIn("fail-closed:", err)
+                self.assertEqual(self.wakes(), [])
+                saved = self.saved_state()
+                self.assertTrue(saved is None or saved["seq"] == 0, saved)
 
     def test_malformed_policy_fails_closed_does_not_advance_seq_and_recovers_after_repair(self):
         # 1. Pinned mail arrives while policy.toml is malformed (even with bootstrap override).
