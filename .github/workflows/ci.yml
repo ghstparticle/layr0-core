@@ -70,7 +70,7 @@ jobs:
       - name: Check SKILL.md against the CLI, MCP tools and installer
         run: python3 scripts/tests/test_skill_md_sync.py
       - name: Check packaging manifests and the .mcpb builder
-        run: python3 -m unittest scripts/tests/test_packaging_manifests.py
+        run: python3 -m unittest scripts/tests/test_packaging_manifests.py scripts/tests/test_hermes_plugin.py
       - name: Check teeth.sh dirty-tree guard and isolation
         run: bash scripts/tests/test_teeth_dirty_guard.sh
       - name: No ignored normative MCP cases
@@ -114,7 +114,7 @@ jobs:
       - if: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust_changed == 'true' }}
         run: cargo fmt --all -- --check
 
-  # Adapter examples use only the Python and Node standard libraries.
+  # Adapter examples and the Pi package's tests use only the Python and Node standard libraries.
   adapters:
     name: Adapter examples
     needs: scope
@@ -136,6 +136,7 @@ jobs:
       - run: python3 -m unittest discover -s examples/exec-wake
       - run: python3 examples/orca-wake/test_orca_wake.py
       - run: node --test examples/email-wake-bridge/wake-bridge.test.mjs
+      - run: node --test packaging/pi-layr0/test/pi.test.ts
 
   # Cross-runtime ML-DSA-65 differential interop (U12 / R15):
   # Proves Rust <-> Cloudflare workerd (webcrypto_modern_algorithms) in both directions

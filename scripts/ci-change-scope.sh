@@ -79,7 +79,7 @@ else
       server.json|mcp_config.json|orca-plugin.json|.claude-plugin/*|.antigravity-plugin/*|packaging/*|skills/layr0/SKILL.md|scripts/build-mcpb.sh)
         rust_changed=true; policy_changed=true ;;
       # Read by the Python test only.
-      docs/packaging/*|docs/INSTALL_STORES.md)
+      herdr-plugin.toml|docs/packaging/*|docs/INSTALL_STORES.md|LICENSE-MIT|LICENSE-APACHE|NOTICE|*/LICENSE-MIT|*/LICENSE-APACHE|*/NOTICE)
         policy_changed=true ;;
       .github/workflows/security.yml)
         dependencies=true ;;

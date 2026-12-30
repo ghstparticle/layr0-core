@@ -4325,12 +4325,16 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
     );
 
     // Start a local tarpit TCP listener that accepts connections and NEVER responds (simulating
-    // a slow/hanging attacker `did:webvh` domain).
+    // a slow/hanging attacker `did:webvh` domain), counting every connection accepted so we can
+    // deterministically verify the per-poll fetch budget without relying solely on wall-clock time.
     let tarpit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tarpit_port = tarpit_listener.local_addr().unwrap().port();
+    let tarpit_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tarpit_hits_task = Arc::clone(&tarpit_hits);
     let tarpit_task = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((sock, _)) = tarpit_listener.accept().await {
+            tarpit_hits_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             held.push(sock);
         }
     });
@@ -4458,13 +4462,18 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
     // that budget. It is still far below six tarpit fetches in a row.
     let connect_elapsed = connect_start.elapsed();
     eprintln!("handshake under tarpit flood took {connect_elapsed:?}");
+    assert_eq!(
+        tarpit_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Wire v2 handshake must never perform remote sealed sender DID fetches"
+    );
     assert!(
         connect_elapsed < Duration::from_secs(5),
         "handshake took {connect_elapsed:?}; tarpit sealed_pq_v1 flood must not starve session_setup"
     );
 
     // 2. Alice sends a genuine `sealed_pq_v1` envelope AFTER the 6 tarpit rows. Bob's `Recv`
-    //    MUST cap remote DID fetches per poll (<= 2 fetches * 3s = ~6s max, NOT 6 * 10s = 60s)
+    //    MUST cap remote DID fetches per poll (<= 2 fetches * 3s = ~6s max, NOT 6 * 3s = 18s+)
     //    AND still deliver Alice's pinned-key sealed message on that exact `Recv` call!
     let legit_payload = b"ALICE_PINNED_SEALED_DELIVERED_PAST_TARPIT_FLOOD";
     alice_client
@@ -4492,22 +4501,55 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
         }
         other => panic!("expected Alice's genuine sealed message, got {other:?}"),
     }
-    assert!(
-        recv_start.elapsed() < Duration::from_secs(12),
-        "Recv took {:?}; per-poll fetch budget (2 * 3s) must bound tarpit stalls",
-        recv_start.elapsed()
+    let recv_elapsed = recv_start.elapsed();
+    let hits_after_first_recv = tarpit_hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        hits_after_first_recv, 2,
+        "single Recv must cap uncached remote DID fetches at MAX_SENDER_DID_FETCHES_PER_POLL (2), got {hits_after_first_recv}"
     );
+    assert!(
+        recv_elapsed < Duration::from_secs(20),
+        "Recv took {recv_elapsed:?}; per-poll fetch budget (2 * 3s = 6s) must bound tarpit stalls"
+    );
+    let mut two_fetch_recv_durations = vec![recv_elapsed];
 
-    // 3. Subsequent `Recv` calls hit the 30s negative cache for already-failed tarpit domains
-    //    (zero network delay!). A cached failure is no new evidence, so nothing is evicted.
-    for _ in 0..3 {
+    // 3. Two more `Recv` calls drain the remaining 4 uncached tarpit domains (2 per poll), and a
+    //    fourth `Recv` hits the 30s negative cache for all 6 tarpit domains (zero new fetches!).
+    //    A cached failure is no new evidence, so nothing is evicted.
+    for (expected_hits, expects_fetches) in [(4usize, true), (6, true), (6, false)] {
+        let step_start = std::time::Instant::now();
         let _ = bob_client
             .call(&AgentOp::Recv {
                 max_messages: Some(20),
             })
             .await
             .unwrap();
+        let step_elapsed = step_start.elapsed();
+        assert_eq!(
+            tarpit_hits.load(std::sync::atomic::Ordering::SeqCst),
+            expected_hits,
+            "negative cache must prevent re-fetching already-failed tarpit domains"
+        );
+        if expects_fetches {
+            assert!(
+                step_elapsed < Duration::from_secs(20),
+                "follow-up two-fetch Recv took {step_elapsed:?}; per-poll fetch budget (2 * 3s = 6s) must bound tarpit stalls"
+            );
+            two_fetch_recv_durations.push(step_elapsed);
+        }
     }
+    // Across the three two-fetch `Recv` polls, a single transient host stall cannot slow all
+    // three, whereas regressing `SENDER_DID_FETCH_TIMEOUT` from 3s to 5s pushes every two-fetch
+    // poll to ~10s+ and deterministically fails this `< 8s` check.
+    let fastest_two_fetch_recv = two_fetch_recv_durations
+        .iter()
+        .copied()
+        .min()
+        .expect("three two-fetch Recv timings recorded");
+    assert!(
+        fastest_two_fetch_recv < Duration::from_secs(8),
+        "fastest two-fetch Recv took {fastest_two_fetch_recv:?} (all: {two_fetch_recv_durations:?}); SENDER_DID_FETCH_TIMEOUT (3s) must keep 2-fetch polls well under 8s"
+    );
     let (remaining, _) = store
         .list_messages_filtered(
             bob.did.clone(),

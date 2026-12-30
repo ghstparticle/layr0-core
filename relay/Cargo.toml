@@ -1,12 +1,25 @@
 [package]
 name = "layr0-relay"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "README.md"
 authors = ["Ghst Particle, LLC"]
 description = "Minimal, spec-compliant, self-hostable open-source Layr0 Wire v2 HTTP relay server"
-repository = "https://github.com/ghstparticle/layr0-core"
+keywords = ["layr0", "relay", "post-quantum", "did", "a2a"]
+categories = ["network-programming", "cryptography", "command-line-utilities"]
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/NOTICE",
+    "/src/**",
+    "/tests/**",
+]
 
 [lib]
 name = "layr0_relay"
@@ -17,8 +30,8 @@ name = "layr0-relay"
 path = "src/main.rs"
 
 [dependencies]
-layr0-core = { version = "0.4.0", path = ".." }
-layr0-sdk = { version = "0.4.0", path = "../sdk" }
+layr0-core = { version = "0.5.0", path = ".." }
+layr0-sdk = { version = "0.5.0", path = "../sdk" }
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"

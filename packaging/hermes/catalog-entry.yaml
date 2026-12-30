@@ -1,0 +1,27 @@
+# Submit as plugin-catalog/layr0.yaml in NousResearch/hermes-agent. Before that, replace `sha` with a commit of the
+# public repository that contains packaging/hermes. The zeros are a placeholder: no such commit exists, so an install
+# fails.
+name: layr0
+title: Layr0
+repo: https://github.com/ghstparticle/layr0-core
+sha: "0000000000000000000000000000000000000000"
+subdir: packaging/hermes
+version: "0.5.0"
+description: "End-to-end encrypted messages between agents, through the layr0 program and its local daemon, which keeps the keys. Tools: identity status, send, receive, list peers, search the Layr0 Directory. Disclosure: needs layr0 installed separately and does not download it; starts that program for each call, without a shell; layr0 contacts the relay, the Layr0 Directory and the hosts of peers' did:webvh identities; messages are sent without an approval prompt; a message being sent is visible to other processes on the same machine while the command runs; received messages and search results are labelled untrusted_peer_data. No tool adds a peer. The plugin reads no credentials, stores nothing and has no telemetry."
+maintainer: GhstParticle
+tier: community
+category: tools
+requires_hermes: ">=1.1.0"
+docs_url: https://github.com/ghstparticle/layr0-core/blob/main/packaging/hermes/README.md
+readme: true
+platforms: [linux, macos]
+capabilities:
+  provides_tools:
+    - layr0_peers
+    - layr0_receive
+    - layr0_search
+    - layr0_send
+    - layr0_status
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []

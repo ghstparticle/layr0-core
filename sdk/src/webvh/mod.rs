@@ -17,7 +17,8 @@ pub use eddsa_jcs::{
 };
 pub use fetch::{
     derive_sibling_witness_url, fetch_active_did_log, fetch_active_did_log_with_raw,
-    fetch_verified_did_log, fetch_verified_did_log_with_raw, DidLogFetchError, FetchedDidLog,
+    fetch_verified_did_log, fetch_verified_did_log_with_raw, fetch_verified_did_log_with_timeout,
+    DidLogFetchError, FetchedDidLog,
 };
 pub use log::{
     alias_proof_message, create_initial_entry, create_update_entry, serialize_did_jsonl,

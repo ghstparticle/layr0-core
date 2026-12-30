@@ -446,3 +446,83 @@ async fn witnessed_body_timeout_after_200_headers_is_transient_witness_unavailab
         "mid-body witness timeout after HTTP 200 headers must be transient WitnessUnavailable prohibiting fallback, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn fetch_verified_did_log_with_timeout_shares_deadline_across_log_and_witness() {
+    use layr0_sdk::webvh::fetch_verified_did_log_with_timeout;
+
+    let w1 = SigningIdentity::generate();
+    let witness_param = WitnessParameter {
+        threshold: 1,
+        witnesses: vec![WitnessDescriptor {
+            id: w1.to_did_key(),
+            weight: 1,
+        }],
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (did, jsonl, vid) = make_did_and_log(port, Some(witness_param));
+    let witness_json = make_witness_json(&vid, &[&w1]);
+
+    let jsonl_bytes = jsonl.into_bytes();
+    let witness_bytes = witness_json.into_bytes();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let jsonl_bytes = jsonl_bytes.clone();
+            let witness_bytes = witness_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if path == "/agents/alice/did.jsonl" {
+                    // Slow-drip did.jsonl for 1.5s before answering so only ~0.5s remain
+                    // for the sibling did-witness.json under a 2s shared budget. An unshared
+                    // witness deadline would take ~3.5s and fail the < 3s bound below.
+                    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        jsonl_bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&jsonl_bytes).await;
+                    let _ = stream.shutdown().await;
+                } else if path == "/agents/alice/did-witness.json" {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        witness_bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let err = fetch_verified_did_log_with_timeout(&did, true, std::time::Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert!(
+        matches!(err, DidLogFetchError::WitnessUnavailable(_))
+            && err.prohibits_fallback()
+            && err.is_transient(),
+        "shared-deadline witness timeout must remain transient WitnessUnavailable prohibiting fallback, got: {err:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "custom 2s shared deadline must bound 1.5s log + stalled witness in < 3s (unshared would take ~3.5s), took {elapsed:?}"
+    );
+}

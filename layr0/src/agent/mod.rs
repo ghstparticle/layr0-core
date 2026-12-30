@@ -85,8 +85,9 @@ use layr0_sdk::standalone::UDP_FRAGMENT_BUDGET;
 use layr0_sdk::webvh::resolve::MAX_LOG_ENTRIES as MAX_WEBVH_LOG_ENTRIES;
 use layr0_sdk::webvh::scid::validate_sha256_multihash_b58;
 use layr0_sdk::webvh::{
-    fetch_verified_did_log as sdk_fetch_verified_did_log, verify_did_log, DidLogFetchError,
-    ParsedWebvhDid, VerifiedDidLog,
+    fetch_verified_did_log as sdk_fetch_verified_did_log,
+    fetch_verified_did_log_with_timeout as sdk_fetch_verified_did_log_with_timeout, verify_did_log,
+    DidLogFetchError, ParsedWebvhDid, VerifiedDidLog,
 };
 use layr0_sdk::ValidatedPeerDid;
 
@@ -167,6 +168,8 @@ const MAX_SENDER_KEY_CACHE_ENTRIES: usize = 256;
 const SENDER_KEY_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Negative backoff TTL for failed/unreachable sender `did:webvh` resolutions (30 seconds).
 const SENDER_KEY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Tight per-fetch HTTP timeout for outbound sender `did:webvh` fetches under `relay_poll_lock` (P1-2).
+const SENDER_DID_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum uncached remote `did:webvh` HTTP fetches performed in a single relay poll pass (P1-2).
 const MAX_SENDER_DID_FETCHES_PER_POLL: usize = 2;
 /// Maximum distinct deferred sender DIDs tracked for round-robin fetch budget fairness (P2-2).
@@ -6832,41 +6835,45 @@ impl AgentDaemon {
         }
         self.deferred_did_fetches.lock().remove(sender_did);
 
-        let verified =
-            match sdk_fetch_verified_did_log(&validated_did, self.allow_insecure_local_relay).await
-            {
-                Ok(log) => log,
-                Err(DidLogFetchError::Unavailable(_)) => {
-                    self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
-                    return SenderKeyResolution::TransientUnavailable;
-                }
-                Err(DidLogFetchError::WitnessUnavailable(_)) => {
-                    // P1 #4, P2 #6 & P2-2: Required witness hit a transient outage (HTTP 5xx /
-                    // timeout / stalled body). Memoize for the rest of THIS poll pass so
-                    // additional queued envelopes from the same sender do not burn fetch budget,
-                    // while prohibiting key fallback and avoiding cross-poll negative caching so
-                    // recovery delivers immediately on the next poll.
-                    fetch_state
-                        .witness_unavailable_dids
-                        .insert(sender_did.to_string());
-                    return SenderKeyResolution::TransientWitnessUnavailable;
-                }
-                Err(DidLogFetchError::Blocked(_)) => {
-                    return SenderKeyResolution::UntrustedOrInvalid(
-                        "sealed_pq_v1 sender did:webvh blocked by SSRF policy",
-                    );
-                }
-                Err(DidLogFetchError::WitnessFetchFailed(_)) => {
-                    return SenderKeyResolution::UntrustedOrInvalid(
-                        "sealed_pq_v1 sender required did-witness.json fetch failed",
-                    );
-                }
-                Err(DidLogFetchError::Invalid(_)) => {
-                    return SenderKeyResolution::UntrustedOrInvalid(
-                        "sealed_pq_v1 sender did.jsonl verification failed",
-                    );
-                }
-            };
+        let verified = match sdk_fetch_verified_did_log_with_timeout(
+            &validated_did,
+            self.allow_insecure_local_relay,
+            SENDER_DID_FETCH_TIMEOUT,
+        )
+        .await
+        {
+            Ok(log) => log,
+            Err(DidLogFetchError::Unavailable(_)) => {
+                self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
+                return SenderKeyResolution::TransientUnavailable;
+            }
+            Err(DidLogFetchError::WitnessUnavailable(_)) => {
+                // P1 #4, P2 #6 & P2-2: Required witness hit a transient outage (HTTP 5xx /
+                // timeout / stalled body). Memoize for the rest of THIS poll pass so
+                // additional queued envelopes from the same sender do not burn fetch budget,
+                // while prohibiting key fallback and avoiding cross-poll negative caching so
+                // recovery delivers immediately on the next poll.
+                fetch_state
+                    .witness_unavailable_dids
+                    .insert(sender_did.to_string());
+                return SenderKeyResolution::TransientWitnessUnavailable;
+            }
+            Err(DidLogFetchError::Blocked(_)) => {
+                return SenderKeyResolution::UntrustedOrInvalid(
+                    "sealed_pq_v1 sender did:webvh blocked by SSRF policy",
+                );
+            }
+            Err(DidLogFetchError::WitnessFetchFailed(_)) => {
+                return SenderKeyResolution::UntrustedOrInvalid(
+                    "sealed_pq_v1 sender required did-witness.json fetch failed",
+                );
+            }
+            Err(DidLogFetchError::Invalid(_)) => {
+                return SenderKeyResolution::UntrustedOrInvalid(
+                    "sealed_pq_v1 sender did.jsonl verification failed",
+                );
+            }
+        };
         // Reject portable logs that moved away from `sender_did` without mutating state.
         let current_doc_id = verified
             .latest_document()
@@ -13538,7 +13545,7 @@ mod tests {
 
     /// P1 #4 & P2 #6 Round-3 regression test:
     /// - Part A (P1 #4): Loopback witness sends HTTP 200 headers and stalls the body past the
-    ///   5 s fetch timeout -> first `Recv` delivers 0 messages and leaves mail UNACKED -> witness
+    ///   3 s fetch timeout -> first `Recv` delivers 0 messages and leaves mail UNACKED -> witness
     ///   recovers -> next `Recv` delivers the message exactly once and ACKs it.
     /// - Part B (P2 #6): 3 rapid consecutive `Recv` calls during a witness HTTP 500 outage do
     ///   NOT burn strikes or ACK the message -> 4th `Recv` after recovery delivers it once!

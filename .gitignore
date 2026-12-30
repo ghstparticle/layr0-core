@@ -9,6 +9,9 @@
 .claude/settings.local.json
 .claude/plugins/
 
+# Development installs of packaging/pi-layr0
+node_modules/
+
 # Python build artifacts
 __pycache__/
 *.pyc

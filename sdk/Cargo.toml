@@ -1,15 +1,28 @@
 [package]
 name = "layr0-sdk"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Agent SDK for layr0 A2A communication"
 license.workspace = true
-repository = "https://github.com/ghstparticle/layr0-core"
+homepage.workspace = true
+repository.workspace = true
 readme = "../README.md"
+keywords = ["layr0", "did", "post-quantum", "a2a", "cryptography"]
+categories = ["cryptography", "authentication", "network-programming"]
+include = [
+    "/Cargo.toml",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/NOTICE",
+    "/src/**",
+    "/schema/**",
+    "/examples/**",
+    "/tests/**",
+]
 
 [dependencies]
-layr0-core = { version = "0.4.0", path = ".." }
+layr0-core = { version = "0.5.0", path = ".." }
 tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "macros", "time"] }
 tracing = "0.1"
 bytes = "1"

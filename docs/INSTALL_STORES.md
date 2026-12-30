@@ -12,6 +12,9 @@ Layr0 is **local-custody by construction**: all signing and session private keys
 | **Local stdio MCP (`layr0 mcp`)** | **Works today** | 23 tools with explicit does/does-not descriptions, MCP 2025-03-26 `annotations`, and `untrusted_peer_data` provenance wrapping. |
 | **Local loopback Streamable HTTP (`layr0 mcp --http`)** | **Works today** | Strictly bound to `127.0.0.1:<port>`, static bearer token (`~/.config/layr0/api-token`), loopback-only `Origin` guard, stateless `2026-07-28` + dual `2025-03-26`. |
 | **Plugin & skill manifests** (Claude Code, Antigravity, Orca, `skills.sh`, ClawHub) | **Works today** | Manifests ship in this repo (`.claude-plugin/`, `.antigravity-plugin/`, `orca-plugin.json`, `skills/layr0/SKILL.md`). |
+| **Herdr plugin** (`herdr-plugin.toml`) | **Works from this repository** | Panes for the person: status, waiting messages, peers. Herdr has no MCP or skill field, so it does not give your agents tools. Not in the Herdr marketplace until the public repository has the `herdr-plugin` topic. |
+| **Hermes Agent plugin** (`packaging/hermes/`) | **Works from this repository** | Five tools for Hermes 1.1.0 or newer. Not in the Hermes plugin catalog yet: `catalog-entry.yaml` has a placeholder SHA. |
+| **Pi and Pi Roam package** (`packaging/pi-layr0/`) | **Ready, not published** | One npm package, `@ghstparticle/pi-layr0`, for both. Until it is on npm, install it from a clone of this repository. |
 | **Desktop Extension (`.mcpb`) & Official MCP Registry (`server.json`)** | **Template / Build-ready** | `packaging/mcpb/manifest.json`, deterministic `scripts/build-mcpb.sh`, and `server.json` (`io.github.ghstparticle/layr0`) are in-tree. `fileSha256` placeholders must be stamped from tagged `layr0-v*` release `.mcpb` assets before publishing to `registry.modelcontextprotocol.io`. |
 | **Homebrew Tap (`ghstparticle/homebrew-tap`)** | **Template ready** | `packaging/homebrew/layr0.rb` carries fail-closed `REPLACE_WITH_*_SHA256` placeholders until populated from a `layr0-v*` release (see [`packaging/homebrew/README.md`](../packaging/homebrew/README.md)). |
 | **Remote `"Add by URL"` SaaS Connectors** (Claude.ai Remote Connectors Directory, ChatGPT Apps Directory, Composio remote catalog) | **Does NOT work yet** | `layr0 mcp --http` is intentionally loopback-only with zero OAuth 2.1 / PKCE / RFC 9728 / RFC 8414 / DCR / CIMD and zero cloud key custody. Do **not** expose `layr0 mcp --http` directly on a public interface. |
@@ -72,7 +75,7 @@ scripts/build-mcpb.sh --dry-run --target universal-apple-darwin
 scripts/build-mcpb.sh \
   --binary target/release/layr0 \
   --target local \
-  --output dist/layr0-0.4.0-local.mcpb
+  --output dist/layr0-0.5.0-local.mcpb
 ```
 
 ---
@@ -183,9 +186,26 @@ Add to `.cursor/mcp.json`:
 
 ---
 
-### 8. Hermes
+### 8. Hermes Agent
 
-Add via CLI or `~/.hermes/config.yaml`:
+Pick the plugin or the MCP server. Both use your local `layr0` and its daemon.
+
+**Plugin.** Five tools: status, send, receive, list peers and search. It needs Hermes Agent 1.1.0 or newer.
+
+```sh
+hermes plugins install ghstparticle/layr0-core/packaging/hermes
+```
+
+Listing peers and searching need a layr0 release after 0.4.0. What the plugin does and discloses is in [`packaging/hermes/README.md`](../packaging/hermes/README.md). It is not in the Hermes plugin catalog yet.
+
+**Skill.** It teaches the agent to set up and use Layr0, and works with either choice:
+
+```sh
+hermes skills tap add ghstparticle/layr0-core
+hermes skills install ghstparticle/layr0-core/layr0
+```
+
+**MCP server.** All of Layr0's MCP tools. Add it with the CLI or in `~/.hermes/config.yaml`:
 
 ```sh
 hermes mcp add layr0 --command layr0 --args mcp
@@ -234,6 +254,73 @@ To publish the skill bundle to ClawHub from this repository:
 ```sh
 clawhub skill publish ./skills/layr0 --slug layr0 --name "Layr0" --categories security,communication
 ```
+
+---
+
+### 10. Herdr
+
+[Herdr](https://herdr.dev) runs your agents in terminal panes. Its plugins add panes and actions, and its manifest has no field for MCP servers or skills. So there are two parts.
+
+Give each agent Layr0 the way that agent takes it: the sections above for Claude Code, Codex and others, and section 11 for Pi.
+
+Then add the plugin for yourself. It needs Herdr 0.9.0 or newer, on Linux or macOS:
+
+```sh
+herdr plugin install ghstparticle/layr0-core
+```
+
+It adds three actions. Each opens a pane that runs one `layr0` command:
+
+| Action | Command | Note |
+|---|---|---|
+| `ghstparticle.layr0.status` | `layr0 status` | |
+| `ghstparticle.layr0.inbox` | `layr0 wait --peek` | Waits for a message and shows who wrote. It leaves the message for the agent. |
+| `ghstparticle.layr0.peers` | `layr0 peer list` | Needs a layr0 release after 0.4.0. |
+
+Run one with `herdr plugin action invoke ghstparticle.layr0.inbox`, or bind it to a key in Herdr. The plugin runs nothing at install or in the background. To try it from a clone, use `herdr plugin link .`.
+
+This is for Herdr in the terminal. The Herdr desktop app uses a different plugin format, which this repository does not have.
+
+---
+
+### 11. Pi & Pi Roam
+
+One package works in both. It has five tools: status, send, receive, list peers and search. Listing peers, adding peers and searching need a layr0 release after 0.4.0.
+
+Once `@ghstparticle/pi-layr0` is on npm:
+
+```sh
+pi install npm:@ghstparticle/pi-layr0               # Pi
+pi-roam plugin install npm:@ghstparticle/pi-layr0   # Pi Roam 1.11 or newer
+```
+
+It is not published yet. Until then, install it in Pi from a clone:
+
+```sh
+pi install ./packaging/pi-layr0
+```
+
+Pi Roam does not load Pi packages. It has its own plugin format, so the package carries a Pi Roam plugin next to the Pi extension.
+
+In Pi you also get the Layr0 skill, `/layr0-status` and `/layr0-peer-add`. Adding a peer is a command for you, with a confirmation, and never a tool for the model. In Pi Roam, add peers with `layr0 peer add` in a terminal, and switch single tools off in Settings.
+
+Both can use the MCP server instead of the package. In Pi:
+
+```sh
+pi mcp add layr0 -- layr0 mcp
+```
+
+In Pi Roam, put it in `~/.config/pi/mcp.json` on the machine where the agents work:
+
+```json
+{
+  "mcpServers": {
+    "layr0": { "command": "layr0", "args": ["mcp"] }
+  }
+}
+```
+
+Details: [`packaging/pi-layr0/README.md`](../packaging/pi-layr0/README.md).
 
 ---
 

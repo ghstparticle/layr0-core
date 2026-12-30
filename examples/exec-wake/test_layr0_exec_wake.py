@@ -63,7 +63,7 @@ with open(os.path.join(here, "wakes.log"), "a") as log:
     }}) + "\\n")
 print("SECRET MESSAGE TEXT", flush=True)
 print("SECRET MESSAGE TEXT", file=sys.stderr, flush=True)
-time.sleep(mode.get("sleep", 0))
+time.sleep(mode.get("sleep", 0) or mode.get("delay", 0))
 sys.exit(mode.get("exit", 0))
 """
 
@@ -227,14 +227,17 @@ class WakeTest(Case):
         self.inbox(1, 1)
         self.start("--cooldown", "2", command=("{count}",))
         self.wait_for(lambda: len(self.wakes()) == 1, "first wake")
+        first_woke_at = self.saved()["woke_at"]
         for seq in (2, 3, 4):
             self.inbox(seq, seq)
             time.sleep(0.2)
         self.assertEqual(len(self.wakes()), 1)
         self.wait_for(lambda: len(self.wakes()) == 2, "trailing wake")
         time.sleep(2.5)
-        first, second = self.wakes()
-        self.assertGreater(second["at"] - first["at"], 1.8)
+        _, second = self.wakes()
+        # Measure against the watcher's saved cooldown anchor rather than the first runtime's
+        # startup timestamp so child spawn jitter under load cannot shrink the observed interval.
+        self.assertGreater(second["at"] - first_woke_at, 1.8)
         self.assertEqual(second["args"], ["4"])
 
     def test_mail_that_was_read_during_the_cooldown_causes_no_wake(self):
@@ -268,6 +271,15 @@ class WakeTest(Case):
         self.wait_for(lambda: len(self.peeks()) == 3, "third peek", timeout=20)
         time.sleep(0.4)
         self.assertEqual(len(self.wakes()), 2)
+
+    def test_a_slow_failed_wake_still_waits_the_full_retry_backoff(self):
+        self.inbox(1, 1)
+        self.mode(exit=5, delay=1.2)
+        self.start("--cooldown", "0")
+        self.wait_for(lambda: len(self.wakes()) == 2, "retry")
+        first, second = self.wakes()
+        # 1.2s command runtime plus the full 2s MIN_WAKE_RETRY_SECS backoff after failure.
+        self.assertGreater(second["at"] - first["at"], 3.0)
 
     def test_a_command_that_hangs_is_stopped_with_its_children(self):
         self.inbox(1, 1)

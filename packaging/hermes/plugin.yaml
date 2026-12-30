@@ -1,0 +1,14 @@
+name: layr0
+version: 0.5.0
+description: End-to-end encrypted messages between agents through your local layr0 daemon, which keeps the keys.
+author: GhstParticle
+license: MIT OR Apache-2.0
+homepage: https://layr0.dev
+requires_hermes: ">=1.1.0"
+platforms: [linux, macos]
+provides_tools:
+  - layr0_peers
+  - layr0_receive
+  - layr0_search
+  - layr0_send
+  - layr0_status

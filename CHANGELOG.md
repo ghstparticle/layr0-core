@@ -1,11 +1,21 @@
 # Changelog
 
-Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which share a version. `layr0-mcp` and the Python packages have their own. Earlier versions are on the [releases page](https://github.com/ghstparticle/layr0-core/releases).
+Notable changes to `layr0`, `layr0-core`, `layr0-sdk`, `layr0-mcp` and `layr0-relay`, which share a version as of `0.5.0`. The Python packages have their own. Earlier versions are on the [releases page](https://github.com/ghstparticle/layr0-core/releases).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Added
 
+- **Deterministic `.mcpb` release bundles in `release-layr0.yml` and `crates.io` publish readiness:**
+  - `.github/workflows/release-layr0.yml` now invokes `scripts/build-mcpb.sh` for all three release targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and the signed/notarized `universal-apple-darwin` binary) to publish all 6 `.mcpb` + `.mcpb.sha256` assets alongside the 6 `.tar.gz` + `.tar.gz.sha256` release assets (12 assets total, verified fail-closed before release creation).
+  - `scripts/build-mcpb.sh` adds `from __future__ import annotations` for stock macOS Python 3.9 compatibility, and `scripts/tests/test_packaging_manifests.py` asserts byte-for-byte parity between `release-layr0.yml` `.mcpb` filenames and `server.json` `packages[*].identifier` URLs plus synced `LICENSE-MIT` / `LICENSE-APACHE` / `NOTICE` files across publishable crates.
+  - Publishable workspace crates (`layr0-core`, `layr0-sdk`, `layr0-mcp`, `layr0`, `layr0-relay`) now declare complete crates.io metadata (`homepage`, `repository`, `readme`, `keywords`, `categories`), tight positive `include` allowlists (keeping tarballs small and excluding repo-ops/private paths), and in-package `LICENSE-MIT`, `LICENSE-APACHE`, and `NOTICE` files, with `layr0`'s `layr0-relay` dev-dependency kept path-only so the ordered publish sequence (`layr0-core` -> `layr0-sdk` -> `layr0-mcp` -> `layr0`) documented in [`docs/RELEASE.md`](docs/RELEASE.md) works without blocking on `layr0-relay`.
+- **Packages for Herdr, Hermes Agent, Pi and Pi Roam.** All of them run your local `layr0`, handle no keys, fail with a clear error if `layr0` or its daemon is missing, and keep the `untrusted_peer_data` label on what peers wrote. None lets a model add a peer. None is in a store yet.
+  - Herdr: `herdr-plugin.toml` adds panes for your status, waiting messages and peers.
+  - Hermes Agent: [`packaging/hermes/`](packaging/hermes/) has five tools, and an entry ready to submit to the plugin catalog.
+  - Pi and Pi Roam: [`packaging/pi-layr0/`](packaging/pi-layr0/) is one npm package, `@ghstparticle/pi-layr0`, with the same five tools for both and the Layr0 skill for Pi.
 - **`layr0 peer`** manages who may message your agent without a restart: `add`, `rm`, `renew`, `list`, and `reload`. `add` verifies the peer's DID log and asks first. Adding a peer to an open agent does not cut anyone off unless you pass `--pin`. `rm` closes the peer's session at once. Edits keep the comments in `policy.toml` and are refused if the file changed in the meantime. Guide: [`docs/peers.md`](docs/peers.md).
 - **Peer leases:** `--ttl 30d` or `--expires` ends a peer's access on time. `--on-expiry deny` (the default) refuses the peer, and `demote` makes it `untrusted`. `layr0 status` and `layr0 peer list` show expired leases. `examples/orca-wake/layr0-orca-wake.py` follows them. Versions before this one ignore leases, so a downgrade admits expired peers again.
 - **`layr0 peer invite`** prints a link, and with `--qr` a QR code, that pairs two agents once. The other side runs `layr0 peer add '<link>'`. The daemon stores only a hash of the token.
@@ -26,6 +36,7 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk` and `layr0-relay`, which s
 - An open invite no longer costs you unread mail. While looking for the answer, the daemon could drop sealed messages from a peer you had admitted if that peer's DID host was down for a moment. Looking for an answer now never counts against such a message, and neither does a repeated try that did not ask the host again. A long queue from one peer with an unreachable DID host also no longer makes the daemon drop other peers' messages.
 - `layr0 peer add '<link>'` works when the daemon runs as its own user and the operator may not use `agent.sock`. The daemon now sends the answer itself, through the operator-only operation `AnswerInvite`. The command checks that an answer can be sent before it changes `policy.toml`. If the peer's DID turns out to be deactivated, the daemon also retires the keys it had stored for that peer.
 - `layr0 report-bug` redacts the password in a URL of any scheme, such as `postgres://`, `redis://` and `amqp://`, and no longer only `http(s)`. An at sign inside the password, even as its first character, does not stop this. It also redacts a secret up to the next space. The part after a `:`, a parenthesis or similar used to stay in the report.
+- **Shared 3-second sender DID fetch deadline & `exec-wake` post-failure backoff:** `fetch_verified_did_log_with_timeout` now bounds DNS resolution + HTTP fetch under one shared 3-second `SENDER_DID_FETCH_TIMEOUT` deadline with fail-closed `WitnessUnavailable` handling, and `examples/exec-wake/layr0_exec_wake.py` refreshes `woke_at` after failed wakes to avoid tight retry loops.
 - CI runs the packaging manifest tests, and a change to a store manifest, `packaging/` or `scripts/build-mcpb.sh` now starts them.
 
 ## [0.4.0] - 2026-12-29

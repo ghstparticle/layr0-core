@@ -86,6 +86,8 @@ command -v python3 >/dev/null 2>&1 || { echo "error: python3 is required" >&2; e
 export REPO_ROOT MANIFEST CARGO_TOML MODE BINARY TARGET OUTPUT
 
 python3 - <<'PY'
+from __future__ import annotations
+
 import hashlib
 import json
 import os

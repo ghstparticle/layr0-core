@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "layr0"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1067,6 +1067,7 @@ dependencies = [
  "layr0-sdk",
  "libc",
  "parking_lot",
+ "qrcodegen",
  "rand 0.8.6",
  "reqwest",
  "rustls",
@@ -1081,6 +1082,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1091,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1133,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-mcp"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64",
@@ -1160,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-sdk"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "bs58",
@@ -1408,6 +1410,12 @@ checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quote"

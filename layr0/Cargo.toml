@@ -1,12 +1,25 @@
 [package]
 name = "layr0"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 description = "Single static binary for Layr0 PQC v2 agent identity, custody daemon, stdio MCP server, and RFC 9421 proxy"
-repository = "https://github.com/ghstparticle/layr0-core"
 readme = "../README.md"
+keywords = ["layr0", "mcp", "post-quantum", "did", "agent"]
+categories = ["command-line-utilities", "cryptography", "authentication"]
+include = [
+    "/Cargo.toml",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/NOTICE",
+    "/build.rs",
+    "/macos-se/LAYR0SE.swift",
+    "/src/**",
+    "/tests/**/*.rs",
+]
 
 [lib]
 name = "layr0"
@@ -17,9 +30,9 @@ name = "layr0"
 path = "src/main.rs"
 
 [dependencies]
-layr0-core = { version = "0.4.0", path = ".." }
-layr0-sdk = { version = "0.4.0", path = "../sdk" }
-layr0-mcp = { version = "0.4.1", path = "../mcp" }
+layr0-core = { version = "0.5.0", path = ".." }
+layr0-sdk = { version = "0.5.0", path = "../sdk" }
+layr0-mcp = { version = "0.5.0", path = "../mcp" }
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -60,7 +73,8 @@ tempfile = "3.8"
 libc = "0.2"
 
 [dev-dependencies]
-# Mock relay and releases server in tests.
+# Mock relay and releases server in tests (path-only so `cargo publish -p layr0`
+# does not require `layr0-relay` to be published before `layr0`).
 axum = "0.8"
 proptest = "1.4"
-layr0-relay = { version = "0.4.0", path = "../relay" }
+layr0-relay = { path = "../relay" }

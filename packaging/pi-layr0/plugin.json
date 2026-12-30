@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "ghstparticle.layr0",
+	"version": "0.5.0",
+	"title": "Layr0",
+	"description": "End-to-end encrypted messages between agents, through the layr0 daemon on the machine where the agents work. The daemon keeps the keys.",
+	"icon": "forum",
+	"requires": ["pi.harness", "pi.environments"]
+}

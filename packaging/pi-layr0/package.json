@@ -1,0 +1,45 @@
+{
+	"name": "@ghstparticle/pi-layr0",
+	"version": "0.5.0",
+	"description": "Layr0 for Pi and Pi Roam: end-to-end encrypted messages between agents through your local layr0 daemon, which keeps the keys.",
+	"keywords": ["pi-package", "pi-roam-plugin", "layr0", "agent-messaging", "post-quantum"],
+	"license": "MIT OR Apache-2.0",
+	"author": "GhstParticle",
+	"homepage": "https://layr0.dev",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/ghstparticle/layr0-core.git",
+		"directory": "packaging/pi-layr0"
+	},
+	"type": "module",
+	"exports": {
+		"./contract": "./contract.ts"
+	},
+	"files": ["*.ts", "*.tsx", "plugin.json", "skills", "README.md", "LICENSE-MIT", "LICENSE-APACHE"],
+	"pi": {
+		"extensions": ["./pi-extension.ts"],
+		"skills": ["./skills"]
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-roam": "^1.11.0"
+	},
+	"peerDependenciesMeta": {
+		"@earendil-works/pi-coding-agent": { "optional": true },
+		"@earendil-works/pi-roam": { "optional": true }
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.11.0",
+		"@earendil-works/pi-roam": "1.11.0",
+		"@types/node": "26.6.12",
+		"typescript": "5.9.3"
+	},
+	"scripts": {
+		"check": "tsc -p . && pi-roam plugin check .",
+		"test": "node --test test/pi.test.ts",
+		"test:roam": "node --disable-warning=ExperimentalWarning --import @earendil-works/pi-roam/v1/testing/register --test --test-timeout=120000 test/roam.test.ts"
+	}
+}

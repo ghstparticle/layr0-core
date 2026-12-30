@@ -111,8 +111,13 @@ class ScopeTests(unittest.TestCase):
             (["packaging/mcpb/manifest.json"], (True, False, False, False, False, False, True)),
             (["skills/layr0/SKILL.md"], (True, False, False, False, False, False, True)),
             (["scripts/build-mcpb.sh"], (True, False, False, False, False, False, True)),
+            (["packaging/hermes/plugin.yaml"], (True, False, False, False, False, False, True)),
+            (["packaging/pi-layr0/package.json"], (True, False, False, False, False, False, True)),
+            (["herdr-plugin.toml"], (False, False, False, False, False, False, True)),
             (["docs/packaging/layr0.rb"], (False, False, False, False, False, False, True)),
             (["docs/INSTALL_STORES.md"], (False, False, False, False, False, False, True)),
+            (["LICENSE-MIT"], (False, False, False, False, False, False, True)),
+            (["sdk/LICENSE-MIT"], (True, False, False, False, False, False, True)),
             # One fuzzed file is enough, whatever else the PR touches.
             (["layr0/src/cli.rs", "src/crypto/aead.rs"], (True, False, True, True, False, False, False)),
             (["layr0/build.rs"], (True, False, True, False, False, False, False)),

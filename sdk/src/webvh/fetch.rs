@@ -19,6 +19,18 @@ const MAX_DID_WITNESS_BYTES: usize = MAX_DID_LOG_BYTES;
 const MAX_DID_LOG_ENTRIES: usize = 100;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard cap on caller-supplied fetch timeouts so huge values (e.g. `Duration::MAX`) never
+/// overflow `Instant::checked_add` or disable outbound request timeouts.
+const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn shared_fetch_deadline(
+    now: tokio::time::Instant,
+    fetch_timeout: Duration,
+) -> (Duration, tokio::time::Instant) {
+    let bounded = fetch_timeout.min(MAX_FETCH_TIMEOUT);
+    let deadline = now.checked_add(bounded).unwrap_or(now);
+    (bounded, deadline)
+}
 
 /// Why a peer's log could not be used.
 ///
@@ -132,10 +144,13 @@ fn log_target(did: &ValidatedPeerDid, allow_loopback_http: bool) -> Result<LogTa
     }
 }
 
-async fn resolve_public(target: &LogTarget) -> Result<Vec<SocketAddr>, DidLogFetchError> {
+async fn resolve_public(
+    target: &LogTarget,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, DidLogFetchError> {
     let unavailable = |m: &str| DidLogFetchError::Unavailable(format!("{m} for {}", target.host));
     let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        DNS_TIMEOUT,
+        timeout,
         tokio::net::lookup_host((target.host.as_str(), target.port)),
     )
     .await
@@ -158,8 +173,9 @@ async fn resolve_public(target: &LogTarget) -> Result<Vec<SocketAddr>, DidLogFet
 /// `did-witness.json` when any log entry activates `parameters.witness`.
 ///
 /// HTTPS with TLS 1.3, no proxy, no redirects, 256 KiB and 100 entries at most. DNS answers
-/// must all be public, and the connection is pinned to them. Unwitnessed logs make zero extra
-/// HTTP requests.
+/// must all be public, and the connection is pinned to them. A single default 5-second total
+/// timeout budget is shared across DNS lookup, `did.jsonl`, and any required sibling
+/// `did-witness.json` fetch. Unwitnessed logs make zero extra HTTP requests.
 ///
 /// Returns both active and deactivated logs so historical verification callers (such as
 /// delegation chains) can observe deactivation fail-closed. Callers requiring a live peer
@@ -171,7 +187,18 @@ pub async fn fetch_verified_did_log(
     did: &ValidatedPeerDid,
     allow_loopback_http: bool,
 ) -> Result<VerifiedDidLog, DidLogFetchError> {
-    fetch_verified_did_log_with_raw(did, allow_loopback_http)
+    fetch_verified_did_log_with_timeout(did, allow_loopback_http, FETCH_TIMEOUT).await
+}
+
+/// Like [`fetch_verified_did_log`], enforcing a caller-chosen total timeout budget shared across
+/// DNS lookup, `did.jsonl`, and any required sibling `did-witness.json` fetch (clamped at 300 s
+/// so huge durations such as `Duration::MAX` never overflow or panic).
+pub async fn fetch_verified_did_log_with_timeout(
+    did: &ValidatedPeerDid,
+    allow_loopback_http: bool,
+    fetch_timeout: Duration,
+) -> Result<VerifiedDidLog, DidLogFetchError> {
+    fetch_verified_did_log_with_raw_and_timeout(did, allow_loopback_http, fetch_timeout)
         .await
         .map(|f| f.log)
 }
@@ -179,20 +206,37 @@ pub async fn fetch_verified_did_log(
 /// Like [`fetch_verified_did_log`], returning the exact raw `did.jsonl` and optional
 /// `did-witness.json` alongside the verified log (including deactivated logs so daemon-backed
 /// clients can forward verified disabling evidence to the custody daemon before returning an
-/// eligibility error).
+/// eligibility error). Uses the default 5-second total timeout budget shared across DNS lookup,
+/// `did.jsonl`, and any required `did-witness.json`.
 pub async fn fetch_verified_did_log_with_raw(
     did: &ValidatedPeerDid,
     allow_loopback_http: bool,
 ) -> Result<FetchedDidLog, DidLogFetchError> {
+    fetch_verified_did_log_with_raw_and_timeout(did, allow_loopback_http, FETCH_TIMEOUT).await
+}
+
+async fn fetch_verified_did_log_with_raw_and_timeout(
+    did: &ValidatedPeerDid,
+    allow_loopback_http: bool,
+    fetch_timeout: Duration,
+) -> Result<FetchedDidLog, DidLogFetchError> {
     let target = log_target(did, allow_loopback_http).map_err(DidLogFetchError::Blocked)?;
+
+    // Share one total deadline across DNS lookup, `did.jsonl`, and any required
+    // `did-witness.json` so a slow host cannot multiply the per-fetch stall budget.
+    let (bounded_timeout, deadline) =
+        shared_fetch_deadline(tokio::time::Instant::now(), fetch_timeout);
 
     install_pq_tls_provider();
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(FETCH_TIMEOUT);
+        .connect_timeout(bounded_timeout)
+        .timeout(bounded_timeout);
     if !target.loopback {
-        let addrs = resolve_public(&target).await?;
+        let dns_budget =
+            DNS_TIMEOUT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        let addrs = resolve_public(&target, dns_budget).await?;
         builder = builder
             .https_only(true)
             .min_tls_version(reqwest::tls::Version::TLS_1_3)
@@ -202,14 +246,18 @@ pub async fn fetch_verified_did_log_with_raw(
         .build()
         .map_err(|e| DidLogFetchError::Unavailable(format!("HTTP client: {e}")))?;
 
-    let jsonl = fetch_bounded_utf8(
-        &client,
-        &target.url,
-        "application/jsonl+json, text/plain",
-        MAX_DID_LOG_BYTES,
-        "did.jsonl",
+    let jsonl = tokio::time::timeout_at(
+        deadline,
+        fetch_bounded_utf8(
+            &client,
+            &target.url,
+            "application/jsonl+json, text/plain",
+            MAX_DID_LOG_BYTES,
+            "did.jsonl",
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| DidLogFetchError::Unavailable("did.jsonl fetch timed out".into()))??;
 
     if jsonl.lines().filter(|l| !l.trim().is_empty()).count() > MAX_DID_LOG_ENTRIES {
         return Err(DidLogFetchError::Invalid(format!(
@@ -227,14 +275,20 @@ pub async fn fetch_verified_did_log_with_raw(
         // required sibling `did-witness.json` prohibits key fallback, while preserving the
         // distinction between transient outages (5xx/timeout -> `WitnessUnavailable`, retryable)
         // and permanent rejections (404/201/302/oversize -> `WitnessFetchFailed`).
-        let raw_witness = fetch_bounded_utf8(
-            &client,
-            &witness_url,
-            "application/json",
-            MAX_DID_WITNESS_BYTES,
-            "did-witness.json",
+        let raw_witness = tokio::time::timeout_at(
+            deadline,
+            fetch_bounded_utf8(
+                &client,
+                &witness_url,
+                "application/json",
+                MAX_DID_WITNESS_BYTES,
+                "did-witness.json",
+            ),
         )
         .await
+        .map_err(|_| {
+            DidLogFetchError::WitnessUnavailable("did-witness.json fetch timed out".into())
+        })?
         .map_err(|e| match e {
             DidLogFetchError::Unavailable(m) => DidLogFetchError::WitnessUnavailable(m),
             other => DidLogFetchError::WitnessFetchFailed(other.to_string()),
@@ -303,9 +357,11 @@ async fn fetch_bounded_utf8(
 /// Fetch and verify the log for `did`, requiring an active DID.
 ///
 /// HTTPS with TLS 1.3, no proxy, no redirects, exact HTTP 200 OK, 256 KiB and 100 entries at most.
-/// DNS answers must all be public, and the connection is pinned to them. When the log activates
-/// `parameters.witness`, the sibling `did-witness.json` is fetched lazily under the same
-/// SSRF, TLS, redirect, and size-cap guards; unwitnessed logs make zero extra HTTP requests.
+/// DNS answers must all be public, and the connection is pinned to them. A single default 5-second
+/// total timeout budget is shared across DNS lookup, `did.jsonl`, and any required sibling
+/// `did-witness.json` fetch. When the log activates `parameters.witness`, the sibling
+/// `did-witness.json` is fetched lazily under the same SSRF, TLS, redirect, and size-cap guards;
+/// unwitnessed logs make zero extra HTTP requests.
 ///
 /// `allow_loopback_http` permits plain HTTP to a loopback IP address and nothing else. It
 /// exists for local tests; production callers pass `false`.
@@ -518,6 +574,21 @@ mod tests {
         let err = fetch_active_did_log(&did, false).await.unwrap_err();
         assert!(matches!(err, DidLogFetchError::Blocked(_)), "{err}");
         let err = fetch_active_did_log(&did, true).await.unwrap_err();
+        assert!(matches!(err, DidLogFetchError::Unavailable(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn huge_fetch_timeout_does_not_panic() {
+        let now = tokio::time::Instant::now();
+        let (bounded, deadline) = shared_fetch_deadline(now, Duration::MAX);
+        assert_eq!(bounded, MAX_FETCH_TIMEOUT);
+        assert!(deadline >= now);
+
+        let did = format!("did:webvh:{}:127.0.0.1%3A1:a", sha256_multihash_b58(b"t"));
+        let did = ValidatedPeerDid::parse(&did).unwrap();
+        let err = fetch_verified_did_log_with_timeout(&did, true, Duration::MAX)
+            .await
+            .unwrap_err();
         assert!(matches!(err, DidLogFetchError::Unavailable(_)), "{err}");
     }
 }

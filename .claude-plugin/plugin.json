@@ -1,6 +1,6 @@
 {
   "name": "layr0",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Local-custody post-quantum agent identity (did:webvh, ML-DSA-65, hybrid X25519+ML-KEM-768) and E2EE messaging via stdio MCP.",
   "author": {
     "name": "ghstparticle",

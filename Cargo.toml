@@ -4,19 +4,37 @@ members = [".", "sdk", "python", "reference-agent", "mcp", "layr0", "relay"]
 [workspace.package]
 license = "MIT OR Apache-2.0"
 rust-version = "1.86"
+homepage = "https://layr0.dev"
+repository = "https://github.com/ghstparticle/layr0-core"
 
 [package]
 name = "layr0-core"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "README.md"
 description = "Cryptographic identity and messaging primitives for agent-to-agent communication — no daemon, no TUN, no root"
-repository = "https://github.com/ghstparticle/layr0-core"
-# The local crates.io patch supports MCP archive preparation but references
-# sdk/, which is intentionally absent from the Python sdist. Never ship it as
-# layr0-core package content.
-exclude = [".cargo/config.toml"]
+keywords = ["layr0", "post-quantum", "cryptography", "a2a", "e2ee"]
+categories = ["cryptography", "authentication", "network-programming"]
+# Explicit positive allowlist so the published crate (and Python sdist) ships
+# only Rust library sources, benchmarks, Rust examples, tests/golden vectors,
+# and legal/readme files — never `.cargo/config.toml`, `.github/`, `.githooks/`,
+# `scripts/`, `docs/`, `packaging/`, `stress/`, or non-Rust adapter examples.
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/NOTICE",
+    "/src/**",
+    "/benches/**",
+    "/examples/*.rs",
+    "/tests/*.rs",
+    "/tests/golden/**",
+]
 
 [dependencies]
 x25519-dalek = { version = "2", features = ["static_secrets"] }

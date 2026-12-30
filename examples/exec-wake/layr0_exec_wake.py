@@ -331,6 +331,8 @@ def step(stop, state, options, timeout):
     if woke:
         state.seq, state.failures = seq, 0
     else:
+        # Measure retry backoff from when the attempt failed so a slow failure still backs off.
+        state.woke_at = time.time()
         state.failures += 1
     state.save()
     return woke

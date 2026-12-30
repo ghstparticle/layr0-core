@@ -1,0 +1,43 @@
+# Herdr plugin: https://herdr.dev/tui/docs/plugins/
+# Herdr has no field for MCP servers or skills. It runs your agents, and each agent gets Layr0 in its own way:
+# see docs/INSTALL_STORES.md. This plugin adds panes for the person.
+id = "ghstparticle.layr0"
+name = "Layr0"
+version = "0.5.0"
+# The first version that finds a pane's command in the plugin's folder on every platform.
+min_herdr_version = "0.9.0"
+description = "See your Layr0 identity, who wrote to your agent and who may, from the local layr0 daemon."
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "status"
+title = "Layr0 status"
+placement = "popup"
+command = ["sh", "packaging/herdr/layr0-pane.sh", "status"]
+
+[[panes]]
+id = "inbox"
+title = "Layr0 inbox"
+placement = "split"
+command = ["sh", "packaging/herdr/layr0-pane.sh", "inbox"]
+
+[[panes]]
+id = "peers"
+title = "Layr0 peers"
+placement = "popup"
+command = ["sh", "packaging/herdr/layr0-pane.sh", "peers"]
+
+[[actions]]
+id = "status"
+title = "Layr0: show status"
+command = ["sh", "packaging/herdr/layr0-pane.sh", "open", "status"]
+
+[[actions]]
+id = "inbox"
+title = "Layr0: watch for messages"
+command = ["sh", "packaging/herdr/layr0-pane.sh", "open", "inbox"]
+
+[[actions]]
+id = "peers"
+title = "Layr0: list peers"
+command = ["sh", "packaging/herdr/layr0-pane.sh", "open", "peers"]
