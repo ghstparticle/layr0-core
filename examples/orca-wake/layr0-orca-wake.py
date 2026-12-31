@@ -2,6 +2,10 @@
 """Wake an Orca bot or session when encrypted Layr0 mail arrives from a pinned peer.
 
   layr0-orca-wake.py --to <bot-address> [options]
+  layr0-orca-wake.py --config <wake-profiles.toml> [--once]
+
+With `--config`, one process watches several Layr0 profiles. Each has its own thread, state
+file, `policy.toml` check, cooldown, and backoff. SIGHUP reloads the file.
 
 It only peeks (`layr0 wait --peek --json`), so no message leaves the inbox. The wake
 message sent through `orca orchestration send` contains only a count and fixed text:
@@ -39,8 +43,10 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -73,7 +79,13 @@ SECRET_ENV = (
     "LAYR0_PROXY_AUTH_TOKEN",
     "LAYR0_WEBHOOK_SECRET",
     "LAYR0_WAKE_WEBHOOK_TOKEN",
+    "LAYR0_IPC_TOKEN",
+    "LAYR0_IPC_TOKEN_FILE",
 )
+IPC_TOKEN_ENV = "LAYR0_IPC_TOKEN"
+IPC_TOKEN_FILE_ENV = "LAYR0_IPC_TOKEN_FILE"
+PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+MAX_CONFIG_BYTES = 1024 * 1024
 
 
 class PeekError(Exception):
@@ -84,13 +96,25 @@ class PolicyParseError(Exception):
     pass
 
 
+class ConfigError(Exception):
+    pass
+
+
 class Stopped(Exception):
     pass
 
 
+# The profile that the current thread watches, for `log`.
+CURRENT = threading.local()
+
+
 def log(message):
     """Counts, exit codes, and fixed text only (never peer text or DIDs)."""
-    print(f"layr0-orca-wake: {message}", file=sys.stderr, flush=True)
+    profile = getattr(CURRENT, "profile", None)
+    label = f"[{profile}]" if profile else ""
+    # One write, so that lines from two threads do not mix.
+    sys.stderr.write(f"layr0-orca-wake{label}: {message}\n")
+    sys.stderr.flush()
 
 
 def wake_subject(count):
@@ -585,12 +609,14 @@ _LIST_KEYS = {
     "allowed_mailboxes": _is_string,
     "allowed_http_hosts": _is_string,
     "allowed_relay_urls": _is_string,
+    "allow_private_dns_endpoints": _is_string,
     "trusted_owner_roots": _is_string,
 }
 _PLAIN_KEYS = {
     "max_ttl_secs": _is_int_up_to(2**63 - 1),
     "approval_timeout_secs": _is_int_up_to(2**63 - 1),
     "bound_from": _is_string,
+    "https_proxy": _is_string,
     "multimail_service_did": _is_string,
     "allow_sealed_fallback": lambda value: isinstance(value, bool),
     "allow_inline_did_logs": lambda value: isinstance(value, bool),
@@ -746,6 +772,7 @@ class State:
         self.failures = 0
         self.daemon_id = None
         self.sock_id = None
+        self.lock_fd = None
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
 
     def lock(self):
@@ -755,7 +782,14 @@ class State:
             fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except BlockingIOError:
+            self.close()
             return False
+
+    def close(self):
+        """Release the lock."""
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
 
     def load(self):
         try:
@@ -808,17 +842,18 @@ class State:
         return min(max(self.woke_at + gap - time.time(), 0), gap)
 
 
-class Stop:
-    """Turns SIGTERM, SIGINT, and SIGHUP into a readable pipe."""
+class StopFlag:
+    """A stop request as a readable pipe, so that a thread can wait for it and a child together."""
 
     def __init__(self):
         self.fd, self.write_fd = os.pipe()
         os.set_blocking(self.write_fd, False)
-        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            if signal.getsignal(number) != signal.SIG_IGN:
-                signal.signal(number, self.handle)
 
-    def handle(self, *_):
+    def close(self):
+        os.close(self.fd)
+        os.close(self.write_fd)
+
+    def set(self):
         try:
             os.write(self.write_fd, b"x")
         except BlockingIOError:
@@ -829,6 +864,16 @@ class Stop:
         if self.fd in ready:
             raise Stopped
         return bool(ready)
+
+
+class Stop(StopFlag):
+    """Turns SIGTERM, SIGINT, and SIGHUP into a stop request."""
+
+    def __init__(self):
+        super().__init__()
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            if signal.getsignal(number) != signal.SIG_IGN:
+                signal.signal(number, lambda *_: self.set())
 
 
 def signal_group(child, number):
@@ -870,6 +915,12 @@ def peek(stop, options, after_seq, after_boot_id, timeout):
         command.extend(["--socket", options.socket])
 
     env = child_env()
+    if options.ipc_token_file:
+        env[IPC_TOKEN_FILE_ENV] = options.ipc_token_file
+    elif options.inherit_ipc_token:
+        for name in (IPC_TOKEN_ENV, IPC_TOKEN_FILE_ENV):
+            if name in os.environ:
+                env[name] = os.environ[name]
     # Explicit --state-dir without --socket beats $LAYR0_AGENT_SOCKET.
     if options.explicit_state_dir and not options.socket:
         env.pop("LAYR0_AGENT_SOCKET", None)
@@ -1023,11 +1074,10 @@ def step(stop, state, options, timeout):
         state.save()
         return True
 
-    allow_unpinned = os.environ.get(ALLOW_UNPINNED_ENV) == "1"
     # PolicyParseError propagates intentionally without advancing `state.seq`, so pending
     # pinned mail is still announced once `policy.toml` is repaired.
     count, suppressed_reason = filter_pending_by_policy(
-        pending, options.state_dir, allow_unpinned=allow_unpinned
+        pending, options.state_dir, allow_unpinned=options.allow_unpinned
     )
     if suppressed_reason:
         log(suppressed_reason)
@@ -1167,7 +1217,28 @@ def parse_options(argv):
         action="store_true",
         help="check once, wake if there is new allowed mail, and exit",
     )
+    parser.add_argument(
+        "--ipc-token-file",
+        default=None,
+        metavar="PATH",
+        help="IPC token file for a profile with ipc_auth = \"token\" "
+        "(default: $LAYR0_IPC_TOKEN / $LAYR0_IPC_TOKEN_FILE)",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="watch every profile in this TOML file; only --once may be used with it",
+    )
     options = parser.parse_args(argv)
+    if options.config is not None:
+        extra = [arg for arg in argv if arg.startswith("--")]
+        extra = {arg.split("=")[0] for arg in extra} - {"--config", "--once"}
+        if extra:
+            parser.error(f"{', '.join(sorted(extra))}: set this in the --config file instead")
+        options.config = os.path.abspath(os.path.expanduser(options.config))
+        find_programs(parser, options)
+        return options
 
     options.target = (options.target or "").strip()
     if not options.target:
@@ -1187,18 +1258,320 @@ def parse_options(argv):
         if options.socket
         else default_socket_path(options.state_dir, explicit_state_dir=options.explicit_state_dir)
     )
+    if options.ipc_token_file:
+        options.ipc_token_file = os.path.abspath(os.path.expanduser(options.ipc_token_file))
+    options.inherit_ipc_token = True
+    options.allow_unpinned = os.environ.get(ALLOW_UNPINNED_ENV) == "1"
+    find_programs(parser, options)
+    options.state_file = os.path.abspath(os.path.expanduser(options.state_file))
+    return options
+
+
+def find_programs(parser, options):
     options.layr0 = os.environ.get("LAYR0_BIN") or "layr0"
     if not shutil.which(options.layr0):
         parser.error("cannot find layr0; set LAYR0_BIN to its full path")
     options.orca = os.environ.get("ORCA_BIN") or "orca"
     if not shutil.which(options.orca):
         parser.error("cannot find orca; set ORCA_BIN to its full path")
-    options.state_file = os.path.abspath(os.path.expanduser(options.state_file))
+
+
+# ---------------------------------------------------------------------------
+# Several profiles in one process (--config)
+# ---------------------------------------------------------------------------
+
+
+def read_config_text(path):
+    """Read the configuration, which must be a regular file that only its owner can change."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as err:
+        raise ConfigError(f"cannot open the file, or it is a symbolic link: {err.strerror}")
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError("not a regular file")
+        if info.st_uid not in (os.geteuid(), 0):
+            raise ConfigError("the file must belong to this user or root")
+        if info.st_mode & 0o022:
+            raise ConfigError("group or others can write the file; run chmod go-w on it")
+        raw = handle.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ConfigError("the file is too large")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError("the file is not UTF-8")
+
+
+def _absolute(value):
+    path = os.path.expanduser(value) if isinstance(value, str) else ""
+    if not os.path.isabs(path):
+        raise ConfigError("must be an absolute path")
+    return os.path.normpath(path)
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError("must be a non-empty string")
+    return value.strip()
+
+
+def _seconds(low):
+    def parse(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError("must be a number of seconds")
+        if not low <= value <= 86400:
+            raise ConfigError(f"must be between {low} and 86400 seconds")
+        return float(value)
+
+    return parse
+
+
+def _flag(value):
+    if not isinstance(value, bool):
+        raise ConfigError("must be true or false")
+    return value
+
+
+REQUIRED = object()
+# Key in the file: (attribute, check, default).
+PROFILE_KEYS = {
+    "name": ("name", _text, REQUIRED),
+    "to": ("target", _text, REQUIRED),
+    "state_dir": ("state_dir", _absolute, REQUIRED),
+    "from": ("sender", _text, "layr0-orca-wake"),
+    "socket": ("socket", _absolute, None),
+    "state_file": ("state_file", _absolute, None),
+    "ipc_token_file": ("ipc_token_file", _absolute, None),
+    "cooldown": ("cooldown", _seconds(0), 60.0),
+    "cmd_timeout": ("cmd_timeout", _seconds(0.1), 30.0),
+    "allow_unpinned": ("allow_unpinned", _flag, False),
+}
+
+
+def _profile_options(entry, programs):
+    if not isinstance(entry, dict):
+        raise ConfigError("each profile must be a [[profiles]] table")
+    unknown = sorted(set(entry) - set(PROFILE_KEYS))
+    if unknown:
+        raise ConfigError(f"unknown key {unknown[0]!r}")
+    options = argparse.Namespace(layr0=programs.layr0, orca=programs.orca)
+    for key, (attribute, check, default) in PROFILE_KEYS.items():
+        if key in entry:
+            try:
+                value = check(entry[key])
+            except ConfigError as err:
+                raise ConfigError(f"{key} {err}")
+        elif default is REQUIRED:
+            raise ConfigError(f"{key} is missing")
+        else:
+            value = default
+        setattr(options, attribute, value)
+    if not PROFILE_NAME.fullmatch(options.name):
+        raise ConfigError("name must match [a-z0-9][a-z0-9_-]{0,63}")
+    options.explicit_state_dir = True
+    options.inherit_ipc_token = False
+    options.socket_path = options.socket or os.path.join(options.state_dir, "agent.sock")
+    if options.state_file is None:
+        state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        options.state_file = os.path.join(
+            state_home, "layr0-orca-wake", "profiles", f"{options.name}.json"
+        )
     return options
+
+
+def load_config(path, programs, force_fallback=False):
+    """Return `{name: options}`. Any problem in the file refuses all of it."""
+    text = read_config_text(path)
+    try:
+        _reject_bare_cr(text)
+        if tomllib is not None and not force_fallback:
+            data = tomllib.loads(text)
+        else:
+            data = parse_policy_toml_fallback(text)
+    except (PolicyParseError, ValueError, RecursionError):
+        raise ConfigError("the file is not valid TOML")
+    unknown = sorted(set(data) - {"version", "profiles"})
+    if unknown:
+        raise ConfigError(f"unknown key {unknown[0]!r}")
+    if type(data.get("version")) is not int or data["version"] != 1:
+        raise ConfigError("version must be 1")
+    entries = data.get("profiles")
+    if not isinstance(entries, list) or not entries:
+        raise ConfigError("no [[profiles]] entry")
+
+    profiles = {}
+    used = {"state_dir": set(), "state_file": set(), "socket_path": set()}
+    for number, entry in enumerate(entries, 1):
+        try:
+            options = _profile_options(entry, programs)
+            if options.name in profiles:
+                raise ConfigError("another profile has this name")
+            for attribute, seen in used.items():
+                real = os.path.realpath(getattr(options, attribute))
+                if real in seen:
+                    raise ConfigError(f"another profile has this {attribute}")
+                seen.add(real)
+        except ConfigError as err:
+            raise ConfigError(f"profile {number}: {err}")
+        profiles[options.name] = options
+    return profiles
+
+
+class Worker(threading.Thread):
+    """Watches one profile. Whatever goes wrong here stays here."""
+
+    def __init__(self, options, once=False):
+        super().__init__(name=options.name, daemon=True)
+        self.options = options
+        self.once = once
+        self.failed = False
+        self.stop = StopFlag()
+
+    def run(self):
+        CURRENT.profile = self.options.name
+        failures = 0
+        logged = None
+        while True:
+            try:
+                self.watch_profile()
+                return
+            except Stopped:
+                return
+            except PolicyParseError as error:
+                reason = f"fail-closed: {error}"
+            except (PeekError, ConfigError) as error:
+                reason = str(error)
+            except Exception as error:  # A bug or an I/O error must not end the thread.
+                reason = f"failed: {type(error).__name__}"
+            if reason != logged:
+                log(reason)
+                logged = reason
+            if self.once:
+                self.failed = True
+                return
+            failures += 1
+            try:
+                self.stop.wait(retry_delay(failures))
+            except Stopped:
+                return
+
+    def watch_profile(self):
+        state = State(self.options.state_file)
+        try:
+            if not state.lock():
+                raise ConfigError("another watcher uses this state file")
+            state.load()
+            if self.once:
+                self.failed = check_once(self.stop, state, self.options) != 0
+            else:
+                watch(self.stop, state, self.options)
+        finally:
+            state.close()
+
+
+def start_worker(workers, options):
+    worker = Worker(options)
+    worker.start()
+    workers[options.name] = worker  # Only a started thread can be joined.
+
+
+def stop_workers(workers):
+    for worker in workers:
+        worker.stop.set()
+    for worker in workers:
+        worker.join()
+        worker.stop.close()
+
+
+def reload_workers(workers, path, programs):
+    """Apply the file again. An invalid file changes nothing."""
+    try:
+        wanted = load_config(path, programs)
+    except ConfigError as error:
+        log(f"reload refused, nothing changed: {error}")
+        return
+    gone = [w for name, w in workers.items() if wanted.get(name) != w.options]
+    # First, because a new profile may use the state file of an old one.
+    stop_workers(gone)
+    for worker in gone:
+        del workers[worker.options.name]
+    started = [name for name in wanted if name not in workers]
+    for name in started:
+        start_worker(workers, wanted[name])
+    log(f"reloaded: {len(gone)} stopped, {len(started)} started, {len(workers)} running")
+
+
+class ProfileSignals:
+    """SIGHUP asks for a reload. SIGTERM and SIGINT ask to stop."""
+
+    # Not sigwait: the children would inherit the blocked signals and ignore SIGTERM.
+    def __init__(self):
+        self.stopping = False
+        self.received, self.notify = os.pipe()
+        os.set_blocking(self.notify, False)
+        self.previous = {
+            number: signal.signal(number, self.handle)
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        }
+
+    def handle(self, number, _frame):
+        # A flag, because a full pipe drops the byte. A full pipe still wakes the reader.
+        if number != signal.SIGHUP:
+            self.stopping = True
+        try:
+            os.write(self.notify, b"x")
+        except BlockingIOError:
+            pass
+
+    def wait_for_reload(self):
+        """Wait for signals. True asks for one reload, however many arrived. False asks to stop."""
+        os.read(self.received, 65536)
+        return not self.stopping
+
+    def close(self):
+        # Handlers first, so that none writes to a closed descriptor.
+        for number, handler in self.previous.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+        os.close(self.received)
+        os.close(self.notify)
+
+
+def run_profiles(options):
+    try:
+        profiles = load_config(options.config, options)
+    except ConfigError as error:
+        log(f"invalid --config: {error}")
+        return 2
+    if options.once:
+        workers = [Worker(profile, once=True) for profile in profiles.values()]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        return 1 if any(worker.failed for worker in workers) else 0
+
+    signals = ProfileSignals()
+    workers = {}
+    try:
+        for profile in profiles.values():
+            start_worker(workers, profile)
+        log(f"watching {len(workers)} profiles")
+        while signals.wait_for_reload():
+            reload_workers(workers, options.config, options)
+    finally:
+        try:
+            stop_workers(list(workers.values()))
+        finally:
+            signals.close()
+    return 0
 
 
 def main(argv):
     options = parse_options(argv)
+    if options.config is not None:
+        return run_profiles(options)
     try:
         stop = Stop()
         state = State(options.state_file)

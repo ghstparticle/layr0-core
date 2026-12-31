@@ -42,6 +42,8 @@ Authoritative registry of all cryptographic domain-separation labels, COSE `typ`
 | `layr0-ws-reauth-v2` | ML-DSA-65 WebSocket re-auth (PR4 relay) | Pure ML-DSA-65 (`ctx = ""`) | `layr0-infra/relay` (PR4) |
 | `layr0-delegation-v1` | JSON owner-to-agent delegation record (`version` + ML-DSA-65 signing domain) | `ML-DSA-65.Sign(sk_issuer, "layr0-delegation-v1" \|\| 0x00 \|\| JCS(unsigned))`; digest = `SHA-256(JCS({...unsigned, sig: {alg, value}}))` | `sdk/src/delegation_v1.rs`, [spec](layr0-delegation-approval-v1.md) |
 | `layr0-approval-v1` | JSON human-owner single-use action approval record (`version` + ML-DSA-65 signing domain) | `ML-DSA-65.Sign(sk_owner, "layr0-approval-v1" \|\| 0x00 \|\| JCS(unsigned))` | `sdk/src/delegation_v1.rs`, [spec](layr0-delegation-approval-v1.md) |
+| `layr0-receipt-v1` | JSON message receipt record (`version` + ML-DSA-65 signing domain) | `ML-DSA-65.Sign(sk_recipient, "layr0-receipt-v1" \|\| 0x00 \|\| JCS(unsigned))` | `sdk/src/receipt.rs`, [spec](../message-contract.md) |
+| `layr0-local-message-id-v1` | Id a receiver gives a Wire v2 message that carries none | `SHA-256("layr0-local-message-id-v1" \|\| 0x00 \|\| len64(sender_did) \|\| sender_did \|\| len64(recipient_did) \|\| recipient_did \|\| len64(packet) \|\| packet)[0..16]`, lengths big-endian | `src/message/contract.rs`, [spec](../message-contract.md) |
 
 ---
 

@@ -46,8 +46,10 @@ The next section covers Wire v2, `sealed-pq-v1` and the custody daemon. The [Wir
 ### `did:webvh` identity
 
 - **Published keys**: the DID document of a `layr0 agent` identity lists an ML-DSA-65 signing key and separate X25519 and ML-KEM-768 key-agreement keys.
-- **Log signatures are Ed25519**: entries in `did.jsonl` are signed with Ed25519 (`eddsa-jcs-2022`), as `did:webvh` v1.0 requires. ML-DSA-65 does not sign the log. Each update key is used for one entry, and its hash must appear in the entry before it. The verifier rejects a reused update key, a missing next-key commitment, a broken hash chain and any entry after deactivation.
+- **Log signatures (ML-DSA-65 by default, legacy Ed25519 upgradeable)**: entries in `did.jsonl` for new identities are signed with single-use, pre-rotated ML-DSA-65 (`mldsa65-jcs-2026`, empty context) update keys. Legacy Ed25519 (`eddsa-jcs-2022`) logs remain supported for backwards compatibility and can upgrade one-way via `layr0 rotate --pq-update-keys`. Once ML-DSA-65 update keys activate, verifiers enforce a strict fail-closed no-downgrade invariant and reject any subsequent Ed25519 update key or proof. Each update key is used for one entry, and its hash must appear in the entry before it. The verifier rejects a reused update key, a missing next-key commitment, a broken hash chain and any entry after deactivation.
 - **What ML-DSA-65 signs**: sealed envelopes, RFC 9421 HTTP requests (including every request to the HTTP v2 relay), Agent Cards, and delegation and approval records. All use the empty context string.
+- **Rotation and revocation**: `layr0 rotate`, `layr0 revoke` and `layr0 recover` run only through the CLI and `operator.sock`. A `layr0 agent` that gets a relayed message under an unknown key of a known peer reads that peer's log before it drops the message. It accepts only a log that continues the one it knows. If the log cannot be read, the message waits on the relay.
+- **Recovery key**: an offline update key can be committed in advance. It helps only until someone with the operational update key publishes an entry that leaves it out. See [what recovery protects against](docs/identity-lifecycle.md#what-recovery-protects-against).
 - **Freshness**: verification proves that a log is consistent. It cannot show that the host returned the newest version, so a host can hold back a recent key change or deactivation.
 
 ### Custody daemon
@@ -57,13 +59,16 @@ The next section covers Wire v2, `sealed-pq-v1` and the custody daemon. The [Wir
 
   | Level | Where the keys are |
   |-------|--------------------|
-  | `secure-enclave` (macOS) | The ML-DSA-65 key is usable only by the Secure Enclave. The X25519, ML-KEM-768 and Ed25519 update keys are in the Keychain |
+  | `secure-enclave` (macOS) | The ML-DSA-65 identity signing key is usable only by the Secure Enclave. The X25519, ML-KEM-768 and pre-rotated ML-DSA-65 (or legacy Ed25519) update keys are in the Keychain |
   | `keychain` (macOS) | All keys are in the Keychain |
   | `dedicated-uid` (Linux) | `keys.cbor`, mode `0600`, owned by a separate user |
   | `weak` | `keys.cbor`, mode `0600`, owned by the same user as the agent. Requires `--accept-weak-custody` |
 
+  After a rotation, the replaced X25519 and ML-KEM-768 keys are kept next to the new ones for 7 days by default, so that sealed messages already on their way can be opened.
+
   In every level, the X25519 and ML-KEM-768 private keys are in the daemon's memory while it runs.
 - **Limits**: by default any process running as the daemon's user can use `agent.sock`, so it can send and read messages as the agent. `layr0 init` writes `peer_mode = "open"`, which permits any peer; `peer_mode = "allowlist"` permits only the DIDs in `allowed_peers`, and nobody if that list is empty. The peers are changed only through `operator.sock` or the file itself, never through `agent.sock` or MCP; in same-user mode, any process of that user can do both. While a [pairing invite](docs/peers.md#what-an-open-invite-exposes) is open, the daemon authenticates a limited number of messages from unlisted senders, which includes fetching their DID logs. The hosts for signed HTTP requests and the mailboxes for email delegations are denied until listed in `policy.toml`.
+- **Several identities in one daemon** (`--profiles-config`): each profile has its own keys, policy, sessions, lock and sockets, and a client connection reaches only the profile whose socket it opened. The profiles share one process, so code execution inside the daemon exposes the keys of all of them. `ipc_auth = "token"` adds a secret to `agent.sock`. It does not stop a process of the same user that can read the token file. See [Several profiles in one daemon](docs/multi-profile-daemon.md#what-the-isolation-covers).
 
 ## Wire v1 Threat Model (Legacy)
 
@@ -96,7 +101,7 @@ The next section covers Wire v2, `sealed-pq-v1` and the custody daemon. The [Wir
 | Offline envelopes | `sealed-pq-v1`: X25519 + ML-KEM-768, signed with ML-DSA-65 | `src/crypto/sealed.rs` |
 | Wire v1 session setup authentication | `setup_mac` uses a labeled HKDF key from the static DH secret and binds producer role + receiver index | `src/session_manager.rs`, `reference-agent/src/lib.rs` |
 | Wire v1 key exchange | X25519: static-static at add, then per-session ephemeral upgrade (ss/ee/se/es) carried in `session_setup` | `src/crypto/kdf.rs`, `src/crypto/session.rs`, `src/session_manager.rs` |
-| Identity (v2) | ML-DSA-65 signing key in a `did:webvh` document; log entries signed with single-use Ed25519 keys | `src/identity/mldsa.rs`, `sdk/src/webvh/` |
+| Identity (v2) | ML-DSA-65 signing key in a `did:webvh` document; log entries signed with single-use ML-DSA-65 (`mldsa65-jcs-2026`) update keys by default (legacy `eddsa-jcs-2022` supported with one-way upgrade and no-downgrade) | `src/identity/mldsa.rs`, `sdk/src/webvh/` |
 | Identity (v1) | Ed25519 signing + `did:key` encoding | `src/identity/keypair.rs` |
 | Replay protection | 2048-bit sliding window, pre-decryption check | `src/crypto/replay.rs` |
 | Authorization (v2) | ML-DSA-65 COSE delegations, `layr0-delegation-v1` and `layr0-approval-v1` records | `sdk/src/delegation_v2.rs`, `sdk/src/delegation_v1.rs` |

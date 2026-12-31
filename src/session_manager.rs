@@ -35,7 +35,7 @@ use crate::message::fragment::{
 use crate::protocol::wire::{
     HandshakeInitPQ, HandshakeRespPQ, TypeSixHeader, TypeTwoHeader, WireDecode, WireEncode,
     COOKIE_SIZE, TYPE_SIX_HEADER_SIZE, TYPE_SIX_MIN_SIZE, TYPE_TWO_HEADER_SIZE, TYPE_TWO_MIN_SIZE,
-    WIRE_VERSION_1, WIRE_VERSION_2,
+    WIRE_FEATURE_MESSAGE_CONTRACT, WIRE_VERSION_1, WIRE_VERSION_2,
 };
 use crate::routing::allowed_ips::PeerId;
 use crate::routing::index_table::IndexTable;
@@ -74,6 +74,8 @@ struct SessionEntry {
     /// ([`SessionManager::reinitiate_v2_handshake`]). It still decrypts packets already on
     /// their way, but never becomes the peer's session again.
     superseded: AtomicBool,
+    /// Set by [`SessionManager::drain_peer`]: this session only decrypts, until this instant.
+    draining_until: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl SessionEntry {
@@ -101,7 +103,12 @@ impl SessionEntry {
             policy_generation: AtomicU64::new(0),
             is_candidate: AtomicBool::new(is_candidate),
             superseded: AtomicBool::new(false),
+            draining_until: parking_lot::Mutex::new(None),
         }
+    }
+
+    fn is_draining(&self) -> bool {
+        self.draining_until.lock().is_some()
     }
 
     /// Snapshot both generation stamps. Callers on the reassembly path load
@@ -144,8 +151,9 @@ pub struct SessionManager {
     index_table: IndexTable<SessionEntry>,
     /// PeerId -> outbound session info
     peers: dashmap::DashMap<u32, PeerSession>,
-    /// Our X25519 identity
-    identity: IdentityKeypair,
+    /// Our X25519 identity. A handshake takes one [`Self::static_identity`] snapshot, so a
+    /// concurrent [`Self::set_static_identity`] can never mix two keys in one derivation.
+    identity: parking_lot::RwLock<Arc<IdentityKeypair>>,
     /// Session timing configuration applied to newly created sessions.
     session_config: SessionConfig,
     /// Clock source for session deadlines and wire v2 handshake counters.
@@ -154,6 +162,8 @@ pub struct SessionManager {
     v2_handshake_counter: AtomicU64,
     /// When true, wire v1 handshakes (`0x01` / legacy `session_setup`) fail closed (R5).
     require_pq: AtomicBool,
+    /// See [`Self::set_message_contract`].
+    message_contract: AtomicBool,
     /// Responder/initiator wire-version pinning table keyed by peer DID (R5).
     peer_version_pins: parking_lot::RwLock<HashMap<String, PeerWireVersionState>>,
     /// Fallback wire-version pinning table keyed by peer static X25519 public key.
@@ -591,11 +601,12 @@ impl SessionManager {
         Self {
             index_table: IndexTable::new(),
             peers: dashmap::DashMap::new(),
-            identity,
+            identity: parking_lot::RwLock::new(Arc::new(identity)),
             session_config,
             clock,
             v2_handshake_counter: AtomicU64::new(0),
             require_pq: AtomicBool::new(require_pq),
+            message_contract: AtomicBool::new(false),
             peer_version_pins: parking_lot::RwLock::new(HashMap::new()),
             pubkey_version_pins: parking_lot::RwLock::new(HashMap::new()),
             last_v2_init_counter: parking_lot::RwLock::new(HashMap::new()),
@@ -612,6 +623,20 @@ impl SessionManager {
             #[cfg(test)]
             after_inbound_validation: std::sync::Mutex::new(None),
         }
+    }
+
+    fn static_identity(&self) -> Arc<IdentityKeypair> {
+        Arc::clone(&self.identity.read())
+    }
+
+    /// Replace the static X25519 key used by every later handshake.
+    ///
+    /// Sessions that exist already keep the key they were made with and stay usable. End them
+    /// with [`Self::drain_peer`] or [`Self::remove_peer`]. The old key is zeroized when the last
+    /// handshake that is still using it finishes.
+    pub fn set_static_identity(&self, identity: IdentityKeypair) {
+        let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
+        *self.identity.write() = Arc::new(identity);
     }
 
     /// Allocate the next strictly monotonic wire v2 handshake counter for this manager.
@@ -785,6 +810,19 @@ impl SessionManager {
         self.peers.get(&peer_id.0).map(|p| p.session.wire_version())
     }
 
+    /// Whether to offer and accept the message contract in every handshake from now on. Off by
+    /// default; only an embedder that decodes [`crate::message::contract::Frame`]s may turn it on.
+    pub fn set_message_contract(&self, enabled: bool) {
+        self.message_contract.store(enabled, Ordering::Release);
+    }
+
+    /// Whether the peer's current session negotiated [`crate::message::contract`].
+    pub fn session_has_message_contract(&self, peer_id: PeerId) -> bool {
+        self.peers
+            .get(&peer_id.0)
+            .is_some_and(|p| p.session.has_message_contract())
+    }
+
     /// Lower the per-message cap on BOTH the single-fragment paths and the
     /// assembler so over-cap behaviour is testable without 16 MiB payloads.
     #[cfg(test)]
@@ -893,20 +931,18 @@ impl SessionManager {
         // Enforce R5 downgrade resistance before allocating any v1 state.
         self.check_v1_allowed(peer_did, peer_public_key)?;
 
+        let identity = self.static_identity();
         // Derive initial keys (rejects a non-contributory peer public key)
-        let (initial_keys, _phase) = kdf::derive_initial_keys(
-            self.identity.secret(),
-            self.identity.public_key(),
-            peer_public_key,
-        )?;
+        let (initial_keys, _phase) =
+            kdf::derive_initial_keys(identity.secret(), identity.public_key(), peer_public_key)?;
 
         // Allocate a receiver index
         let our_recv_idx = self.index_table.allocate()?;
 
         // Create the session
         let session = Arc::new(Session::new_initial_with_clock(
-            self.identity.secret(),
-            *self.identity.public_key(),
+            identity.secret(),
+            *identity.public_key(),
             *peer_public_key,
             initial_keys,
             our_recv_idx,
@@ -990,6 +1026,42 @@ impl SessionManager {
         self.remove_peer_locked(peer_id)
     }
 
+    /// Stop sending to a peer under its current session, but keep decrypting what the peer
+    /// sends under it for `window`.
+    ///
+    /// Use this when either side has replaced its static key: messages that are already on
+    /// their way still arrive, and the next message out needs a new handshake. The same
+    /// `peer_id` can start or accept that handshake at once. [`Self::tick`] ends the drain, and
+    /// [`Self::remove_peer`] ends it early.
+    ///
+    /// Returns whether a session is now draining. A session that never carried traffic is
+    /// removed instead.
+    pub fn drain_peer(&self, peer_id: PeerId, window: Duration) -> bool {
+        let _lifecycle = self.lifecycle.lock().expect("lifecycle mutex poisoned");
+        let carries_traffic = self
+            .peers
+            .get(&peer_id.0)
+            .is_some_and(|peer| session_accepts_inbound(&peer.session));
+        if !carries_traffic {
+            // `PeerNotFound` only says that there was no session to end.
+            let _ = self.remove_peer_locked(peer_id);
+            return false;
+        }
+        let until = self.clock.monotonic_now() + window;
+        for (_, entry) in self
+            .index_table
+            .iter()
+            .filter(|(_, e)| e.peer_id == peer_id)
+        {
+            entry.superseded.store(true, Ordering::Release);
+            entry.is_candidate.store(false, Ordering::Release);
+            entry.draining_until.lock().get_or_insert(until);
+        }
+        self.pending_v2_candidates.write().remove(&peer_id.0);
+        self.peers.remove(&peer_id.0);
+        true
+    }
+
     /// Remove a peer only if its current session has expired, returning whether
     /// it was removed.
     ///
@@ -1006,12 +1078,18 @@ impl SessionManager {
 
     /// [`Self::remove_peer`] body; caller holds `lifecycle`.
     fn remove_peer_locked(&self, peer_id: PeerId) -> Result<()> {
+        self.remove_sessions_locked(peer_id, true)
+    }
+
+    fn remove_sessions_locked(&self, peer_id: PeerId, including_draining: bool) -> Result<()> {
         // Collect every index-table mapping belonging to this peer (active, old
         // retained, or pending rekey) so no stale entry can outlive removal.
         let matching: Vec<(ReceiverIndex, Arc<SessionEntry>)> = self
             .index_table
             .iter()
-            .filter(|(_, entry)| entry.peer_id == peer_id)
+            .filter(|(_, entry)| {
+                entry.peer_id == peer_id && (including_draining || !entry.is_draining())
+            })
             .collect();
         let removed_entry = matching.first().map(|(_, e)| Arc::clone(e));
         for (recv_idx, _) in matching {
@@ -1019,10 +1097,10 @@ impl SessionManager {
         }
         self.pending_v2_candidates.write().remove(&peer_id.0);
 
-        // Remove outbound path; fail if peer was never added
-        self.peers
-            .remove(&peer_id.0)
-            .ok_or(ProofNetError::PeerNotFound(peer_id.0))?;
+        // Remove outbound path; fail if peer was never added. A draining session has none.
+        if self.peers.remove(&peer_id.0).is_none() && removed_entry.is_none() {
+            return Err(ProofNetError::PeerNotFound(peer_id.0));
+        }
 
         // W1 (GHST-1165 follow-up): drop partial reassemblies so no fragment
         // of the removed session can complete against a replacement session.
@@ -1714,7 +1792,9 @@ impl SessionManager {
         let old_entries: Vec<(ReceiverIndex, Arc<SessionEntry>)> = self
             .index_table
             .iter()
-            .filter(|(_, e)| e.peer_id == entry.peer_id && !Arc::ptr_eq(e, entry))
+            .filter(|(_, e)| {
+                e.peer_id == entry.peer_id && !Arc::ptr_eq(e, entry) && !e.is_draining()
+            })
             .collect();
         let old_entry = old_entries.first().map(|(_, e)| Arc::clone(e));
         for (old_idx, _) in old_entries {
@@ -1993,7 +2073,7 @@ impl SessionManager {
             SetupRole::Responder => Some(peer.session.their_ephemeral_public()?),
         };
         let shared = Zeroizing::new(peer.session.static_shared_bytes());
-        let my_pub = self.identity.public_key().to_bytes();
+        let my_pub = peer.session.our_static_public().to_bytes();
         let peer_pub = peer.session.peer_static_public().to_bytes();
         // We produced this MAC, so we are the producer and the peer the counterparty.
         Some(
@@ -2181,7 +2261,7 @@ impl SessionManager {
             }
         };
         let shared = Zeroizing::new(peer.session.static_shared_bytes());
-        let my_pub = self.identity.public_key().to_bytes();
+        let my_pub = peer.session.our_static_public().to_bytes();
         let peer_pub = peer.session.peer_static_public().to_bytes();
         // The peer produced the MAC; we are the counterparty.
         setup_mac_instance(
@@ -2222,12 +2302,13 @@ impl SessionManager {
         if producer_role != SetupRole::Initiator {
             return false;
         }
-        let Ok(shared_bytes) = kdf::compute_static_shared(self.identity.secret(), peer_public_key)
+        let identity = self.static_identity();
+        let Ok(shared_bytes) = kdf::compute_static_shared(identity.secret(), peer_public_key)
         else {
             return false;
         };
         let shared = Zeroizing::new(shared_bytes);
-        let my_pub = self.identity.public_key().to_bytes();
+        let my_pub = identity.public_key().to_bytes();
         let peer_pub = peer_public_key.to_bytes();
         // The peer (pubkey) produced the MAC; we are the counterparty.
         setup_mac_instance(
@@ -2441,11 +2522,17 @@ impl SessionManager {
             ));
         }
 
+        let identity = self.static_identity();
         let counter = self.next_v2_handshake_counter()?;
         let our_recv_idx = self.index_table.allocate()?;
+        let offered_versions = if self.message_contract.load(Ordering::Acquire) {
+            offered_versions | WIRE_FEATURE_MESSAGE_CONTRACT
+        } else {
+            offered_versions
+        };
         let (session, init_pkt) = Session::new_v2_initiator_with_clock(
-            self.identity.secret(),
-            *self.identity.public_key(),
+            identity.secret(),
+            *identity.public_key(),
             *peer_public_key,
             our_recv_idx,
             offered_versions,
@@ -2530,6 +2617,11 @@ impl SessionManager {
                 .index_table
                 .lookup(init.receiver_index)
                 .ok_or(ProofNetError::PeerNotFound(init.receiver_index.0))?;
+            // Such a session only decrypts what is on its way. The peer has to start a new one,
+            // under the static key that is current now.
+            if entry.is_draining() || entry.superseded.load(Ordering::Acquire) {
+                return Err(ProofNetError::PeerNotFound(init.receiver_index.0));
+            }
             let new_our_recv_idx = self.index_table.allocate()?;
             let res = entry.session.respond_v2_rekey(&init, new_our_recv_idx)?;
 
@@ -2577,9 +2669,10 @@ impl SessionManager {
             ));
         }
 
+        let identity = self.static_identity();
         // Verify full-prefix v2 MAC BEFORE glare/replay checks, index allocation, or ML-KEM.
         let static_shared = Zeroizing::new(kdf::compute_static_shared(
-            self.identity.secret(),
+            identity.secret(),
             peer_public_key,
         )?);
         let hint_key = Zeroizing::new(mac::compute_hint_key(&static_shared));
@@ -2594,7 +2687,7 @@ impl SessionManager {
         // While `AwaitingConfirm` for the same peer, the lower static public key
         // keeps initiator role and drops the peer's 0x07; the higher static public key yields.
         if existing_awaiting_same_peer {
-            if self.identity.public_key().as_bytes() < peer_public_key.as_bytes() {
+            if identity.public_key().as_bytes() < peer_public_key.as_bytes() {
                 tracing::warn!(
                     peer_id = peer_id.0,
                     "simultaneous initial v2 handshake glare: local lower static key wins initiator role; ignoring peer 0x07"
@@ -2666,14 +2759,15 @@ impl SessionManager {
         }
 
         let our_recv_idx = self.index_table.allocate()?;
-        let (session, resp) = Session::new_v2_responder_with_clock(
-            self.identity.secret(),
-            *self.identity.public_key(),
+        let (session, resp) = Session::new_v2_responder_with_contract(
+            identity.secret(),
+            *identity.public_key(),
             *peer_public_key,
             our_recv_idx,
             &init,
             &self.session_config,
             Arc::clone(&self.clock),
+            self.message_contract.load(Ordering::Acquire),
         )?;
         let session = Arc::new(session);
 
@@ -2704,7 +2798,7 @@ impl SessionManager {
             self.index_table.insert(our_recv_idx, entry)?;
         } else {
             if existing_live.is_some() {
-                self.remove_peer_locked(peer_id)?;
+                self.remove_sessions_locked(peer_id, false)?;
             }
             let entry = Arc::new(SessionEntry::new(
                 Arc::clone(&session),
@@ -2930,6 +3024,19 @@ impl SessionManager {
         let mut stale_indices = Vec::new();
         let mut expired_candidates = Vec::new();
         for (recv_idx, entry) in self.index_table.iter() {
+            // A draining session is never rekeyed. Its actions would name a `peer_id` that may
+            // have a new session by now.
+            if let Some(until) = *entry.draining_until.lock() {
+                let ended = until <= now
+                    || matches!(
+                        entry.session.check_deadlines_at(now),
+                        SessionAction::SessionExpired
+                    );
+                if ended {
+                    stale_indices.push(recv_idx);
+                }
+                continue;
+            }
             let session_ptr = Arc::as_ptr(&entry.session) as usize;
             if !seen_sessions.insert(session_ptr) {
                 continue;
@@ -3592,7 +3699,7 @@ mod tests {
             let init = self
                 .initiator
                 .initiate_v2_handshake(
-                    self.responder.identity.public_key(),
+                    self.responder.static_identity().public_key(),
                     RESPONDER,
                     OversightMode::Autonomous,
                     crate::protocol::wire::WIRE_VERSIONS_V1_V2,
@@ -3603,7 +3710,7 @@ mod tests {
                 .responder
                 .accept_v2_handshake_init(
                     &init,
-                    self.initiator.identity.public_key(),
+                    self.initiator.static_identity().public_key(),
                     INITIATOR,
                     None,
                     OversightMode::Autonomous,
@@ -4526,7 +4633,7 @@ mod tests {
 
     fn v2_initiate(from: &SessionManager, to: &SessionManager) -> Vec<u8> {
         from.initiate_v2_handshake(
-            to.identity.public_key(),
+            to.static_identity().public_key(),
             PeerId(0),
             OversightMode::Autonomous,
             WIRE_VERSIONS_V1_V2,
@@ -4538,7 +4645,7 @@ mod tests {
     fn v2_accept(at: &SessionManager, from: &SessionManager, init: &[u8]) -> Result<Vec<u8>> {
         at.accept_v2_handshake_init(
             init,
-            from.identity.public_key(),
+            from.static_identity().public_key(),
             PeerId(0),
             None,
             OversightMode::Autonomous,
@@ -4554,6 +4661,43 @@ mod tests {
         packet.map(|p| p.as_bytes().to_vec())
     }
 
+    #[test]
+    fn message_contract_needs_both_sides() {
+        for (initiator, responder) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (alice, bob) = v2_pair();
+            if initiator {
+                alice.set_message_contract(true);
+            }
+            if responder {
+                bob.set_message_contract(true);
+            }
+            let init = v2_initiate(&alice, &bob);
+            let resp = v2_accept(&bob, &alice, &init).unwrap();
+            v2_complete(&alice, &resp);
+            let both = initiator && responder;
+            assert_eq!(alice.session_has_message_contract(PeerId(0)), both);
+            assert_eq!(bob.session_has_message_contract(PeerId(0)), both);
+            assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+            assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+        }
+    }
+
+    /// The offer is authenticated: whoever strips it on the way breaks the handshake.
+    #[test]
+    fn stripped_message_contract_offer_is_refused() {
+        let (alice, bob) = v2_pair();
+        alice.set_message_contract(true);
+        bob.set_message_contract(true);
+        let init = v2_initiate(&alice, &bob);
+        let mut parsed = HandshakeInitPQ::decode_from(&init).unwrap();
+        assert_ne!(parsed.offered_versions & WIRE_FEATURE_MESSAGE_CONTRACT, 0);
+        parsed.offered_versions &= !WIRE_FEATURE_MESSAGE_CONTRACT;
+        let mut stripped = bytes::BytesMut::new();
+        parsed.encode_into(&mut stripped).unwrap();
+        assert!(v2_accept(&bob, &alice, &stripped).is_err());
+        assert!(v2_accept(&bob, &alice, &init).is_ok());
+    }
+
     /// Crossed handshakes up to the `0x08`: the initiator, the unconfirmed responder and the
     /// initiator's confirmation.
     fn v2_pair_with_confirmation() -> (SessionManager, SessionManager, Vec<u8>) {
@@ -4566,6 +4710,95 @@ mod tests {
         let resp = v2_accept(&bob, &alice, &from_alice).unwrap();
         let packet = v2_complete(&alice, &resp).unwrap();
         (alice, bob, packet)
+    }
+
+    /// Bob replaces his static key. What Alice sent before she knows still arrives, a new
+    /// handshake under the new key takes over at once, and the old session ends with its window.
+    #[test]
+    fn drained_session_only_receives_until_its_window_ends() {
+        const WINDOW: Duration = Duration::from_secs(60);
+        let clock = Arc::new(ManualClock {
+            start: Instant::now(),
+            offset: std::sync::Mutex::new(Duration::ZERO),
+        });
+        let manager = || {
+            SessionManager::new_with_clock(
+                IdentityKeypair::generate(),
+                SessionConfig::default(),
+                false,
+                clock.clone(),
+            )
+        };
+        let (alice, bob) = (manager(), manager());
+        let resp = v2_accept(&bob, &alice, &v2_initiate(&alice, &bob)).unwrap();
+        v2_complete(&alice, &resp);
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+        let in_flight = alice.prepare_outbound(PeerId(0), b"in flight").unwrap();
+        let late = alice.prepare_outbound(PeerId(0), b"late").unwrap();
+
+        let old_pub = *bob.static_identity().public_key();
+        bob.set_static_identity(IdentityKeypair::generate());
+        assert_ne!(*bob.static_identity().public_key(), old_pub);
+        assert!(bob.drain_peer(PeerId(0), WINDOW));
+        assert!(bob.prepare_outbound(PeerId(0), b"no").is_err());
+        assert_eq!(bob.session_wire_version(PeerId(0)), None);
+
+        alice.remove_peer(PeerId(0)).unwrap();
+        let resp = v2_accept(&alice, &bob, &v2_initiate(&bob, &alice)).unwrap();
+        v2_complete(&bob, &resp);
+        assert_round_trip(&bob, PeerId(0), &alice, PeerId(0));
+        let (_, got, _) = bob.process_inbound(in_flight.as_bytes()).unwrap();
+        assert_eq!(got, b"in flight");
+        // The old session did not become the current one again.
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+
+        clock.advance(WINDOW);
+        bob.tick();
+        assert!(bob.process_inbound(late.as_bytes()).is_err());
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+    }
+
+    #[test]
+    fn removing_a_peer_ends_its_drain() {
+        let (alice, bob) = v2_pair();
+        // There is nothing to drain before a session carried traffic.
+        v2_initiate(&alice, &bob);
+        assert!(!alice.drain_peer(PeerId(0), Duration::from_secs(60)));
+
+        let resp = v2_accept(&bob, &alice, &v2_initiate(&alice, &bob)).unwrap();
+        v2_complete(&alice, &resp);
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+        let packet = alice.prepare_outbound(PeerId(0), b"late").unwrap();
+        assert!(bob.drain_peer(PeerId(0), Duration::from_secs(60)));
+        bob.remove_peer(PeerId(0)).unwrap();
+        assert!(bob.process_inbound(packet.as_bytes()).is_err());
+        assert_eq!(bob.index_table.iter().count(), 0);
+    }
+
+    #[test]
+    fn a_draining_session_cannot_be_rekeyed() {
+        let (alice, bob) = v2_pair();
+        let resp = v2_accept(&bob, &alice, &v2_initiate(&alice, &bob)).unwrap();
+        v2_complete(&alice, &resp);
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
+        let in_flight = alice.prepare_outbound(PeerId(0), b"in flight").unwrap();
+        let rekey = alice
+            .initiate_v2_rekey(PeerId(0), WIRE_VERSIONS_V1_V2)
+            .unwrap();
+        assert!(bob.drain_peer(PeerId(0), Duration::from_secs(60)));
+        let routes = bob.index_table.iter().count();
+        assert!(matches!(
+            v2_accept(&bob, &alice, &rekey),
+            Err(ProofNetError::PeerNotFound(_))
+        ));
+        assert_eq!(bob.index_table.iter().count(), routes);
+        let (_, got, _) = bob.process_inbound(in_flight.as_bytes()).unwrap();
+        assert_eq!(got, b"in flight");
+
+        alice.remove_peer(PeerId(0)).unwrap();
+        let resp = v2_accept(&bob, &alice, &v2_initiate(&alice, &bob)).unwrap();
+        v2_complete(&alice, &resp);
+        assert_round_trip(&alice, PeerId(0), &bob, PeerId(0));
     }
 
     /// Responder-only peers refuse fragments, so a peer that has never sent an authentic
@@ -4800,7 +5033,7 @@ mod tests {
         // 3. Passing a stale failed_idx does not disturb a newer AwaitingConfirm session.
         let newer_pkt = bob
             .initiate_v2_handshake(
-                alice.identity.public_key(),
+                alice.static_identity().public_key(),
                 PeerId(0),
                 OversightMode::Autonomous,
                 WIRE_VERSIONS_V1_V2,
@@ -5001,7 +5234,9 @@ mod tests {
         // Ensure Alice has the lower static key so Bob yields on glare.
         let (alice, bob) = loop {
             let (a, b) = v2_pair();
-            if a.identity.public_key().as_bytes() < b.identity.public_key().as_bytes() {
+            if a.static_identity().public_key().as_bytes()
+                < b.static_identity().public_key().as_bytes()
+            {
                 break (a, b);
             }
         };
@@ -5181,7 +5416,7 @@ mod tests {
     fn rekey_needs_no_confirmation() {
         let (alice, bob, packet) = v2_pair_with_confirmation();
         bob.process_inbound_assembled(&packet).unwrap();
-        let alice_pub = *alice.identity.public_key();
+        let alice_pub = *alice.static_identity().public_key();
         let init = alice
             .initiate_v2_rekey(PeerId(0), WIRE_VERSIONS_V1_V2)
             .unwrap();
@@ -5209,7 +5444,7 @@ mod tests {
     fn a_fragmented_message_survives_rekeys_while_it_is_sent() {
         let (alice, bob, packet) = v2_pair_with_confirmation();
         bob.process_inbound_assembled(&packet).unwrap();
-        let alice_pub = *alice.identity.public_key();
+        let alice_pub = *alice.static_identity().public_key();
         let message = vec![7u8; 3000];
         let mut packets = alice.outbound_fragments(PeerId(0), &message, 1400).unwrap();
 
@@ -5300,13 +5535,13 @@ mod tests {
         bob.remove_peer(PeerId(0)).unwrap();
         alice
             .add_peer(
-                bob.identity.public_key(),
+                bob.static_identity().public_key(),
                 PeerId(1),
                 OversightMode::Autonomous,
             )
             .unwrap();
         bob.add_peer(
-            alice.identity.public_key(),
+            alice.static_identity().public_key(),
             PeerId(0),
             OversightMode::Autonomous,
         )
@@ -5343,7 +5578,7 @@ mod tests {
 
         // Alice restarts with the same long-term identity.
         let alice2 = SessionManager::new(IdentityKeypair::from_base64(&alice_secret).unwrap());
-        assert_eq!(*alice2.identity.public_key(), alice_pub);
+        assert_eq!(*alice2.static_identity().public_key(), alice_pub);
         alice2
             .add_peer(&bob_pub, PeerId(1), OversightMode::Autonomous)
             .unwrap();
@@ -5457,7 +5692,8 @@ mod tests {
         let (alice, bob, alice_pub, bob_pub) = initial_pair();
         handshake(&alice, PeerId(1), &bob, PeerId(0));
         // Alice's Initiator MACs for synthetic "restarted Alice" ephemerals.
-        let shared = kdf::compute_static_shared(alice.identity.secret(), &bob_pub).unwrap();
+        let shared =
+            kdf::compute_static_shared(alice.static_identity().secret(), &bob_pub).unwrap();
         let init_mac = move |idx: u32, eph: &PublicKey| {
             setup_mac_instance(
                 &shared,
@@ -5747,8 +5983,8 @@ mod tests {
         let run = || {
             let alice = SessionManager::new(IdentityKeypair::from_base64(&alice_secret).unwrap());
             let bob = SessionManager::new(IdentityKeypair::from_base64(&bob_secret).unwrap());
-            let alice_pub = *alice.identity.public_key();
-            let bob_pub = *bob.identity.public_key();
+            let alice_pub = *alice.static_identity().public_key();
+            let bob_pub = *bob.static_identity().public_key();
             alice
                 .add_peer(&bob_pub, PeerId(1), OversightMode::Autonomous)
                 .unwrap();
@@ -5872,7 +6108,7 @@ mod tests {
                 SessionManager::new(IdentityKeypair::from_base64(&peer_secret).unwrap());
             restarted
                 .add_peer(
-                    survivor.identity.public_key(),
+                    survivor.static_identity().public_key(),
                     PeerId(1),
                     OversightMode::Autonomous,
                 )
@@ -6747,7 +6983,7 @@ mod tests {
     #[test]
     fn stale_decrypt_rejected_after_session_generation_bump() {
         let (alice, bob) = fragment_pair();
-        let alice_pub = *alice.identity.public_key();
+        let alice_pub = *alice.static_identity().public_key();
         let payload = vec![0xB2u8; TEST_CHUNK * 2];
         let packets = alice
             .prepare_outbound_fragmented(PeerId(1), &payload, TEST_MAX_PACKET)
@@ -6894,7 +7130,7 @@ mod tests {
                     FastPathTransition::Replace => {
                         bob.remove_peer(PeerId(0)).unwrap();
                         bob.add_peer(
-                            alice.identity.public_key(),
+                            alice.static_identity().public_key(),
                             PeerId(0),
                             OversightMode::Autonomous,
                         )

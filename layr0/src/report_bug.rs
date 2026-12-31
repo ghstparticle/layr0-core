@@ -746,6 +746,127 @@ fn quote_ends_value(rest: &str) -> bool {
     }
 }
 
+/// Whether an unescaped quote at `s[u]` looks like the opening quote of a following token (e.g.
+/// `api_key="Zx81..."` or `said "boom"`) rather than the closing quote of the current value.
+fn is_likely_opening_quote(s: &str, u: usize) -> bool {
+    let after = &s[u + 1..];
+    if quote_ends_value(after) || after.starts_with("/>") || after.starts_with('>') {
+        return false;
+    }
+    let before = s[..u].trim_end_matches([' ', '\t']);
+    before.len() < u
+        || matches!(
+            before.as_bytes().last(),
+            Some(b'=' | b':' | b'(' | b'[' | b'{' | b',' | b';' | b'|')
+        )
+}
+
+/// Find the byte offset of the closing `quote` in `s`.
+///
+/// Backslash escapes apply to `"` and `'` so values like `"my \"secret\" pass"` do not split at
+/// an escaped quote; backticks are matched literally. When no unescaped quote exists on the line
+/// (e.g. a secret ending in a literal backslash, `password="my secret pass phrase\"`), or when the
+/// first unescaped quote after an escaped quote opens a following token (e.g.
+/// `password="my secret pass phrase\" api_key="Zx81 kfQpLm"`), fall back to the last escaped
+/// quote seen before it so neither secret leaks.
+fn find_closing_quote(s: &str, quote: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let allow_escape = matches!(quote, b'"' | b'\'');
+    let mut escaped = false;
+    let mut last_escaped = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            if b == quote {
+                last_escaped = Some(i);
+            }
+            continue;
+        }
+        if allow_escape && b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if b == quote {
+            if let Some(esc) = last_escaped {
+                if !s[esc + 1..i].trim().is_empty() && is_likely_opening_quote(s, i) {
+                    return Some(esc);
+                }
+            }
+            return Some(i);
+        }
+    }
+    last_escaped
+}
+
+/// End of a trailing unquoted run starting immediately after a closing quote, stopping before
+/// any adjacent sensitive key assignment (such as `|api_key: <val>`) so it is never swallowed.
+fn post_quote_value_end(input: &str, start: usize, eol: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut scan = start;
+    while scan < eol {
+        let b = bytes[scan];
+        if b >= 0x80 {
+            let ch = input[scan..eol].chars().next().unwrap();
+            if ch.is_whitespace() || ('\u{e000}'..='\u{f8ff}').contains(&ch) {
+                break;
+            }
+            scan += ch.len_utf8();
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            break;
+        }
+        let is_id_start = b.is_ascii_alphanumeric() || b == b'_';
+        let preceded_by_id = scan > start
+            && (bytes[scan - 1].is_ascii_alphanumeric() || matches!(bytes[scan - 1], b'_' | b'-'));
+        if is_id_start && !preceded_by_id {
+            let mut key_end = scan;
+            while key_end < eol
+                && key_end - scan < 128
+                && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
+            {
+                key_end += 1;
+            }
+            if classify_assignment_key(&input[scan..key_end]) != AssignmentKeyKind::None {
+                let mut p = key_end;
+                if p < eol && matches!(bytes[p], b'"' | b'\'') {
+                    p += 1;
+                }
+                while p < eol && matches!(bytes[p], b' ' | b'\t') {
+                    p += 1;
+                }
+                if p < eol && matches!(bytes[p], b':' | b'=') {
+                    let is_path = bytes[p] == b':' && bytes.get(p + 1) == Some(&b':');
+                    if !is_path {
+                        let mut cut = scan;
+                        while cut > start
+                            && matches!(
+                                bytes[cut - 1],
+                                b'|' | b'>'
+                                    | b'<'
+                                    | b'/'
+                                    | b'\\'
+                                    | b'&'
+                                    | b';'
+                                    | b','
+                                    | b'"'
+                                    | b'\''
+                            )
+                        {
+                            cut -= 1;
+                        }
+                        return kv_value_end(input, start, cut);
+                    }
+                }
+            }
+            scan = key_end;
+            continue;
+        }
+        scan += 1;
+    }
+    kv_value_end(input, start, scan)
+}
+
 /// End of the value at `start` that has no quotes around it, or `start` if it is no secret.
 ///
 /// The value goes on to the next whitespace, because any character may be part of a secret. Only
@@ -1645,17 +1766,32 @@ fn scrub_kv_secret_assignments(
         if val_start < eol {
             let first = bytes[val_start];
             let close = matches!(first, b'"' | b'\'' | b'`')
-                .then(|| input[val_start + 1..eol].find(first as char))
+                .then(|| find_closing_quote(&input[val_start + 1..eol], first))
                 .flatten()
-                .map(|rel_close| val_start + 1 + rel_close)
-                .filter(|close| quote_ends_value(&input[close + 1..eol]));
+                .map(|rel_close| val_start + 1 + rel_close);
             if let Some(close) = close {
                 let inner = input[val_start + 1..close].trim();
-                if inner.len() >= 6
-                    && !inner.contains(sentinel)
-                    && !inner.bytes().all(|b| b == b'`')
-                {
-                    redact_end = Some(close + 1);
+                let not_sentinel_only = !is_sentinel_only(inner, sentinel);
+                let quoted_ok =
+                    inner.len() >= 6 && not_sentinel_only && !inner.bytes().all(|b| b == b'`');
+                if quote_ends_value(&input[close + 1..eol]) {
+                    if quoted_ok {
+                        redact_end = Some(close + 1);
+                    }
+                } else if not_sentinel_only {
+                    // When non-delimiter text follows a closing quote (e.g. `/>`, `>`, `|psql`,
+                    // literal `\n`, or `:Xk29...`), extend through the later of the closing quote
+                    // and the trailing unquoted run (stopping before any adjacent sensitive key
+                    // assignment) so quoted spaces are never split at the first word.
+                    let val_end = (close + 1).max(post_quote_value_end(input, close + 1, eol));
+                    let core = kv_value_core(&input[val_start..val_end]);
+                    if quoted_ok || (certain && core.len() >= 6) {
+                        redact_end = Some(val_end);
+                    } else if !certain && is_plain_words(core) {
+                        plain_until = val_end;
+                    } else if !certain && core.len() >= 8 {
+                        redact_end = Some(val_end);
+                    }
                 }
             } else {
                 let val_end = kv_value_end(input, val_start, eol);
@@ -2417,29 +2553,35 @@ async fn run_submit(args: ReportBugArgs) -> CliResult<i32> {
         "peer_mlkem768_pub_b64": args.pin_mlkem768,
         "peer_mldsa65_pub_b64": args.pin_mldsa65,
     });
-    let keys =
-        match resolve_peer_keys_with_evidence(&peer, &pins, args.allow_insecure_local_did).await {
-            Ok(keys) => keys,
-            Err(err) => {
-                if let Some(disabling_log) = err.disabling_webvh_log {
-                    daemon
-                        .call(&AgentOp::ObserveWebvhLog {
-                            peer_did: peer.as_str().to_string(),
-                            peer_webvh_log: WebvhLogBundle {
-                                did_jsonl: disabling_log.did_jsonl,
-                                witness_json: disabling_log.witness_json,
-                            },
-                        })
-                        .await?;
-                }
-                return Err(err
-                    .message
-                    .replace("peer_x25519_pub_b64", "--pin-x25519")
-                    .replace("peer_mlkem768_pub_b64", "--pin-mlkem768")
-                    .replace("peer_mldsa65_pub_b64", "--pin-mldsa65")
-                    .into());
+    let keys = match resolve_peer_keys_with_evidence(
+        &peer,
+        &pins,
+        args.allow_insecure_local_did,
+        daemon.egress(),
+    )
+    .await
+    {
+        Ok(keys) => keys,
+        Err(err) => {
+            if let Some(disabling_log) = err.disabling_webvh_log {
+                daemon
+                    .call(&AgentOp::ObserveWebvhLog {
+                        peer_did: peer.as_str().to_string(),
+                        peer_webvh_log: WebvhLogBundle {
+                            did_jsonl: disabling_log.did_jsonl,
+                            witness_json: disabling_log.witness_json,
+                        },
+                    })
+                    .await?;
             }
-        };
+            return Err(err
+                .message
+                .replace("peer_x25519_pub_b64", "--pin-x25519")
+                .replace("peer_mlkem768_pub_b64", "--pin-mlkem768")
+                .replace("peer_mldsa65_pub_b64", "--pin-mldsa65")
+                .into());
+        }
+    };
 
     if relay_url.is_none() {
         relay_url = Some(daemon.connect_relay(DEFAULT_MANAGED_RELAY_URL).await?);
@@ -2484,6 +2626,8 @@ async fn run_submit(args: ReportBugArgs) -> CliResult<i32> {
             peer_did: peer.as_str().to_string(),
             payload: serialized_bytes,
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
     {
@@ -3596,6 +3740,140 @@ mod tests {
         ] {
             assert_eq!(scrub_text(text).unwrap().text, text);
         }
+    }
+
+    #[test]
+    fn scrubber_redacts_quoted_multiword_secrets_followed_by_non_delimiters() {
+        for suffix in ["/>", ">", "|psql", "\\n"] {
+            for secret in ["my secret pass phrase", "correct horse battery"] {
+                let line = format!("password=\"{secret}\"{suffix}");
+                let res = scrub_text(&line).unwrap();
+                assert!(res.blocked, "expected blocked=true for {line}");
+                assert_eq!(res.text, "[REDACTED:secret_assignment]", "{line}");
+
+                let wrapped = format!("<db password=\"{secret}\"{suffix} after");
+                let wrapped_res = scrub_text(&wrapped).unwrap();
+                assert!(wrapped_res.blocked, "expected blocked=true for {wrapped}");
+                assert_eq!(
+                    wrapped_res.text, "<db [REDACTED:secret_assignment] after",
+                    "{wrapped}"
+                );
+            }
+        }
+
+        // Preserve existing coverage for short quoted prefix + unquoted continuation.
+        let colon = scrub_text("api_key: \"ab\":Xk29fjQ81zz").unwrap();
+        assert!(colon.blocked);
+        assert_eq!(colon.text, "[REDACTED:secret_assignment]");
+
+        // Bare key with quoted multi-word secret followed by `/>` is also redacted and blocked.
+        let bare = scrub_text("token: \"my secret pass phrase\"/>").unwrap();
+        assert!(bare.blocked);
+        assert_eq!(bare.text, "[REDACTED:secret_assignment]");
+
+        // Short quoted value with short non-delimiter suffix stays unredacted.
+        let short = scrub_text("password=\"a\":b").unwrap();
+        assert!(!short.blocked);
+        assert_eq!(short.text, "password=\"a\":b");
+
+        // Escaped quotes inside a quoted secret do not split the value early, and a secret ending
+        // in a literal backslash before its closing quote never leaks or orphans a following secret.
+        let escaped = scrub_text(r#"password="my \"secret phrase\" here"/>"#).unwrap();
+        assert!(escaped.blocked);
+        assert_eq!(escaped.text, "[REDACTED:secret_assignment]");
+
+        let trailing_bs = scrub_text(r#"password="my secret pass phrase\""#).unwrap();
+        assert!(trailing_bs.blocked);
+        assert_eq!(trailing_bs.text, "[REDACTED:secret_assignment]");
+
+        let trailing_bs_xml = scrub_text(r#"password="my secret pass phrase\"/>"#).unwrap();
+        assert!(trailing_bs_xml.blocked);
+        assert_eq!(trailing_bs_xml.text, "[REDACTED:secret_assignment]");
+
+        let paired_trailing_bs =
+            scrub_text(r#"password="my secret pass phrase\" api_key="Zx81 kfQpLm""#).unwrap();
+        assert!(paired_trailing_bs.blocked);
+        assert_eq!(
+            paired_trailing_bs.text,
+            "[REDACTED:secret_assignment] [REDACTED:secret_assignment]"
+        );
+        assert!(!paired_trailing_bs.text.contains("Zx81"));
+        assert!(!paired_trailing_bs.text.contains("kfQpLm"));
+
+        let paired_trailing_bs_pipe =
+            scrub_text(r#"password="my secret pass phrase\"|api_key="Zx81 kfQpLm""#).unwrap();
+        assert!(paired_trailing_bs_pipe.blocked);
+        assert_eq!(
+            paired_trailing_bs_pipe.text,
+            "[REDACTED:secret_assignment]|[REDACTED:secret_assignment]"
+        );
+
+        // Quoted secret containing an already-redacted built-in token must still redact the
+        // entire quoted value for both delimiter (EOF, `,`) and non-delimiter (`/>`, `|`) endings.
+        let fake_aws = format!("{}{}", "AKIA", "0123456789ABCDEF");
+        for (line, expected) in [
+            (
+                format!("password=\"hunter2pass {fake_aws} staple\""),
+                "[REDACTED:secret_assignment]",
+            ),
+            (
+                format!("password=\"hunter2pass {fake_aws} staple\","),
+                "[REDACTED:secret_assignment],",
+            ),
+            (
+                format!("<db password=\"hunter2pass {fake_aws} staple\"/>"),
+                "<db [REDACTED:secret_assignment]",
+            ),
+            (
+                format!("password=\"hunter2pass {fake_aws} staple\"|psql"),
+                "[REDACTED:secret_assignment]",
+            ),
+        ] {
+            let res = scrub_text(&line).unwrap();
+            assert!(res.blocked, "expected blocked=true for {line}");
+            assert_eq!(res.text, expected, "{line}");
+            assert!(!res.text.contains("hunter2pass"), "{line}");
+            assert!(!res.text.contains("staple"), "{line}");
+        }
+
+        // Sentinel-only quoted values keep their specific built-in redaction label (no regression
+        // on Authorization Bearer headers in JSON or plain text).
+        let fake_bearer = format!("{} {}", "Bearer", "supersecrettokenvalue1234567890");
+        let json_auth = format!(r#"{{"Authorization": "{fake_bearer}"}}"#);
+        let json_auth_res = scrub_text(&json_auth).unwrap();
+        assert!(json_auth_res.blocked);
+        assert_eq!(
+            json_auth_res.text,
+            r#"{"Authorization": "Bearer [REDACTED:bearer_token]"}"#
+        );
+        let quoted_auth = format!(r#"Authorization: "{fake_bearer}""#);
+        let quoted_auth_res = scrub_text(&quoted_auth).unwrap();
+        assert!(quoted_auth_res.blocked);
+        assert_eq!(
+            quoted_auth_res.text,
+            r#"Authorization: "Bearer [REDACTED:bearer_token]""#
+        );
+
+        // Adjacent key after a non-delimiter separator (`|`, `>`, `&`) must never be swallowed
+        // and leave the next secret value orphaned unredacted.
+        for sep in ["|", ">", "&"] {
+            let adjacent = format!("password=\"correct horse\"{sep}api_key: Zx81kfQpLm");
+            let res = scrub_text(&adjacent).unwrap();
+            assert!(res.blocked, "{adjacent}");
+            assert_eq!(
+                res.text,
+                format!("[REDACTED:secret_assignment]{sep}[REDACTED:secret_assignment]"),
+                "{adjacent}"
+            );
+            assert!(!res.text.contains("Zx81kfQpLm"), "{adjacent}");
+        }
+        let adjacent_eq = "password=\"correct horse\"|api_key = Zx81kfQpLm";
+        let adjacent_eq_res = scrub_text(adjacent_eq).unwrap();
+        assert!(adjacent_eq_res.blocked);
+        assert_eq!(
+            adjacent_eq_res.text,
+            "[REDACTED:secret_assignment]|[REDACTED:secret_assignment]"
+        );
     }
 
     #[test]

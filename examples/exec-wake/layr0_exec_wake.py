@@ -49,6 +49,8 @@ SECRET_ENV = (
     "LAYR0_WEBHOOK_SECRET",
     WEBHOOK_TOKEN,
 )
+# Only `layr0` itself needs these.
+IPC_TOKEN_ENV = ("LAYR0_IPC_TOKEN", "LAYR0_IPC_TOKEN_FILE")
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 
@@ -81,8 +83,9 @@ def fill(argv, count):
     return [PLACEHOLDER.sub(lambda match: values[match[1]], arg) for arg in argv]
 
 
-def child_env():
-    return {name: value for name, value in os.environ.items() if name not in SECRET_ENV}
+def child_env(also_hide=IPC_TOKEN_ENV):
+    hidden = (*SECRET_ENV, *also_hide)
+    return {name: value for name, value in os.environ.items() if name not in hidden}
 
 
 def parse_webhook_url(url):
@@ -225,7 +228,7 @@ def peek(stop, binary, after_seq, timeout):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env=child_env(),
+            env=child_env(also_hide=()),
             start_new_session=True,
         )
     except OSError as error:

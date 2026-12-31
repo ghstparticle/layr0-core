@@ -133,7 +133,16 @@ pub async fn authenticate_request(
         .map_err(|_| RelayError::Unauthorized("invalid sig2 keyid multihash".to_string()))?;
 
     // Resolve caller's `did:webvh` log WITHOUT inserting into cache yet (P1-1).
-    let resolved = did_resolver.resolve_without_caching(caller_did).await?;
+    let mut resolved = did_resolver.resolve_without_caching(caller_did).await?;
+    // The caller may have rotated its keys since its log was cached.
+    if resolved.from_cache
+        && !resolved.identity.deactivated
+        && resolved.identity.find_active_mldsa65(&kid).is_none()
+    {
+        if let Some(fresh) = did_resolver.refresh_cached(caller_did).await? {
+            resolved = fresh;
+        }
+    }
     if resolved.identity.deactivated {
         return Err(RelayError::Forbidden(
             "caller did:webvh is deactivated".to_string(),

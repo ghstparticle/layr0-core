@@ -1,6 +1,9 @@
 //! `layr0-mcp` library modules, shared between the `layr0 mcp` subcommand (KTD10)
 //! and the backwards-compatible `layr0-mcp` binary.
 
+// `tools::tool_list` is one `json!` literal; the default limit of 128 is too low for 26 tools.
+#![recursion_limit = "256"]
+
 pub mod aliases;
 pub mod idempotency;
 pub mod inbox;
@@ -24,6 +27,7 @@ use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::session_manager::SetupRole;
 
 use crate::tools::{AgentState, AppState, DaemonBridge};
+use crate::transport::oauth::{OAuthOptions, OAuthServer};
 
 /// Configuration for running the MCP server (used by both `layr0 mcp` and compat `layr0-mcp`).
 pub struct McpServerOptions {
@@ -51,6 +55,9 @@ pub struct McpServerOptions {
     /// from `--socket` / `LAYR0_AGENT_SOCKET` so pre-upgrade blocks in default `config_dir()`
     /// remain enforced).
     pub extra_read_only_blocklist_dirs: Vec<PathBuf>,
+    /// Serve HTTP behind OAuth 2.1 instead of the static bearer token. Needs `stdio: false` and a
+    /// `daemon_bridge`, so that this process, which a tunnel exposes, never holds a private key.
+    pub oauth: Option<OAuthOptions>,
 }
 
 /// Resolve the protocol operating mode: CLI flag > `LAYR0_MCP_PROTOCOL` > default `dual`.
@@ -68,6 +75,14 @@ pub fn resolve_protocol_mode(
 /// optional daemon custody bridge, and fail-closed env-var migration checks.
 pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::error::Error>> {
     layr0_sdk::install_pq_tls_provider();
+
+    if opts.oauth.is_some() && (opts.stdio || opts.daemon_bridge.is_none()) {
+        return Err(
+            "--oauth needs --http and a running `layr0 agent`, which keeps the private \
+                    keys out of this process"
+                .into(),
+        );
+    }
 
     let protocol_mode = match resolve_protocol_mode(
         opts.mcp_protocol.as_deref(),
@@ -107,12 +122,20 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
             }
         },
     };
+    if opts.oauth.is_some() {
+        transport::oauth::create_state_dir(&state_dir)?;
+    }
     let _owner_lock = match ownership::acquire(&state_dir) {
         Ok(lock) => lock,
         Err(e) => {
             eprintln!("{}: {e}", opts.binary_label);
             std::process::exit(3);
         }
+    };
+
+    let oauth = match &opts.oauth {
+        Some(options) => Some(Arc::new(OAuthServer::open(options, &state_dir)?)),
+        None => None,
     };
 
     let idempotency = match idempotency::Ledger::open(&state_dir) {
@@ -152,7 +175,7 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
         push::StdioPush::new(receiver)
     });
 
-    let api_token = if opts.stdio {
+    let api_token = if opts.stdio || oauth.is_some() {
         None
     } else {
         Some(load_or_generate_api_token_in(&state_dir))
@@ -222,12 +245,15 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
                         );
                         // Look up all keys at once: a did:webvh peer takes a network fetch, and
                         // one unreachable host must not delay the others.
+                        let egress = Arc::new(state.egress_policy());
                         let mut lookups = tokio::task::JoinSet::new();
                         for peer in &saved_peers {
                             let did = peer.did.clone();
                             let allow_local = state.allow_insecure_local_did;
+                            let egress = Arc::clone(&egress);
                             lookups.spawn(async move {
-                                let key = tools::resolve_peer_x25519(&did, allow_local).await;
+                                let key =
+                                    tools::resolve_peer_x25519(&did, allow_local, &egress).await;
                                 (did, key)
                             });
                         }
@@ -345,9 +371,31 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     }
 
     let bind_addr = format!("127.0.0.1:{}", opts.port);
-    let router = transport::http::build_router(app_state);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let actual_port = listener.local_addr()?.port();
+
+    if let Some(oauth) = oauth {
+        eprintln!(
+            "{}: OAuth mode on 127.0.0.1:{actual_port}. Point your HTTPS tunnel at this port.",
+            opts.binary_label
+        );
+        eprintln!("  Connector URL: {}", oauth.resource());
+        eprintln!(
+            "  Owner secret:  {} (print it with `layr0 mcp oauth-secret`)",
+            state_dir
+                .join(transport::oauth::OWNER_SECRET_FILE)
+                .display()
+        );
+        spawn_telemetry_summary();
+        // No port file: `layr0-mcp status` reads it to find a static-token server.
+        axum::serve(
+            listener,
+            transport::oauth::build_oauth_router(app_state, oauth),
+        )
+        .await?;
+        return Ok(());
+    }
+    let router = transport::http::build_router(app_state);
 
     if let Err(e) = fs::create_dir_all(&state_dir) {
         tracing::warn!("failed to create state dir {}: {e}", state_dir.display());
@@ -368,6 +416,13 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
         state_dir.join("api-token").display()
     );
 
+    spawn_telemetry_summary();
+
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+fn spawn_telemetry_summary() {
     tokio::spawn(async {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
         interval.tick().await;
@@ -376,9 +431,6 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
             protocol::telemetry::log_summary();
         }
     });
-
-    axum::serve(listener, router).await?;
-    Ok(())
 }
 
 pub fn load_or_generate_api_token() -> String {

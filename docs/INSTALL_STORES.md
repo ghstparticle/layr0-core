@@ -9,15 +9,16 @@ Layr0 is **local-custody by construction**: all signing and session private keys
 | Surface | Status Today | Notes |
 |---|---|---|
 | **Local static binary + SHA-256 installer** (`layr0.dev/install.sh`) | **Works today** | Plain HTTPS, fail-closed SHA-256 verification, zero npm, zero `gh`. |
-| **Local stdio MCP (`layr0 mcp`)** | **Works today** | 23 tools with explicit does/does-not descriptions, MCP 2025-03-26 `annotations`, and `untrusted_peer_data` provenance wrapping. |
+| **Local stdio MCP (`layr0 mcp`)** | **Works today** | 26 tools with explicit does/does-not descriptions, MCP 2025-03-26 `annotations`, and `untrusted_peer_data` provenance wrapping. |
 | **Local loopback Streamable HTTP (`layr0 mcp --http`)** | **Works today** | Strictly bound to `127.0.0.1:<port>`, static bearer token (`~/.config/layr0/api-token`), loopback-only `Origin` guard, stateless `2026-07-28` + dual `2025-03-26`. |
 | **Plugin & skill manifests** (Claude Code, Antigravity, Orca, `skills.sh`, ClawHub) | **Works today** | Manifests ship in this repo (`.claude-plugin/`, `.antigravity-plugin/`, `orca-plugin.json`, `skills/layr0/SKILL.md`). |
 | **Herdr plugin** (`herdr-plugin.toml`) | **Works from this repository** | Panes for the person: status, waiting messages, peers. Herdr has no MCP or skill field, so it does not give your agents tools. Not in the Herdr marketplace until the public repository has the `herdr-plugin` topic. |
-| **Hermes Agent plugin** (`packaging/hermes/`) | **Works from this repository** | Five tools for Hermes 1.1.0 or newer. Not in the Hermes plugin catalog yet: `catalog-entry.yaml` has a placeholder SHA. |
+| **Hermes Agent plugin** (`packaging/hermes/`) | **Works from this repository** | Five tools for Hermes 1.1.0 or newer. `catalog-entry.yaml` is stamped for `0.5.0` and ready to submit to the Hermes plugin catalog (not listed yet). |
 | **Pi and Pi Roam package** (`packaging/pi-layr0/`) | **Ready, not published** | One npm package, `@ghstparticle/pi-layr0`, for both. Until it is on npm, install it from a clone of this repository. |
-| **Desktop Extension (`.mcpb`) & Official MCP Registry (`server.json`)** | **Template / Build-ready** | `packaging/mcpb/manifest.json`, deterministic `scripts/build-mcpb.sh`, and `server.json` (`io.github.ghstparticle/layr0`) are in-tree. `fileSha256` placeholders must be stamped from tagged `layr0-v*` release `.mcpb` assets before publishing to `registry.modelcontextprotocol.io`. |
-| **Homebrew Tap (`ghstparticle/homebrew-tap`)** | **Template ready** | `packaging/homebrew/layr0.rb` carries fail-closed `REPLACE_WITH_*_SHA256` placeholders until populated from a `layr0-v*` release (see [`packaging/homebrew/README.md`](../packaging/homebrew/README.md)). |
-| **Remote `"Add by URL"` SaaS Connectors** (Claude.ai Remote Connectors Directory, ChatGPT Apps Directory, Composio remote catalog) | **Does NOT work yet** | `layr0 mcp --http` is intentionally loopback-only with zero OAuth 2.1 / PKCE / RFC 9728 / RFC 8414 / DCR / CIMD and zero cloud key custody. Do **not** expose `layr0 mcp --http` directly on a public interface. |
+| **Desktop Extension (`.mcpb`) & Official MCP Registry (`server.json`)** | **Ready, not published** | `packaging/mcpb/manifest.json`, deterministic `scripts/build-mcpb.sh`, and `server.json` (`io.github.ghstparticle/layr0`) are in-tree with `0.5.0` release `.mcpb` `fileSha256` digests stamped, ready to publish to `registry.modelcontextprotocol.io`. |
+| **Homebrew Tap (`ghstparticle/homebrew-tap`)** | **Works today** | `brew install ghstparticle/tap/layr0` (`0.5.0` formula with SHA-256 digests for macOS and Linux is live in `ghstparticle/homebrew-tap`; in-tree copy in [`packaging/homebrew/layr0.rb`](../packaging/homebrew/layr0.rb)). |
+| **Your own agent as a remote connector (`layr0 mcp --http --oauth`)** | **Works with your own HTTPS tunnel** | Opt-in. For ChatGPT and Claude custom connectors that you add by URL. OAuth 2.1 with PKCE `S256`, RFC 9728, RFC 8414, dynamic registration, and approval with a local owner secret. Still bound to `127.0.0.1`, and keys stay in `layr0 agent`. Tested against the protocol, not yet against each vendor's live product. See [`oauth-remote-mcp.md`](oauth-remote-mcp.md). |
+| **Public connector directories** (Claude.ai Connectors Directory, ChatGPT Apps Directory, Composio remote catalog) | **Does NOT work yet** | A directory entry needs one hosted, multi-tenant endpoint. Layr0 has none, because it would need cloud key custody. Do **not** expose `layr0 mcp --http` without `--oauth` on a public interface. |
 
 ---
 
@@ -47,7 +48,7 @@ layr0 status --json
 
 ### 1. Homebrew (`ghstparticle/homebrew-tap`)
 
-Once a `layr0-v*` release is published to `ghstparticle/homebrew-tap` from [`packaging/homebrew/layr0.rb`](../packaging/homebrew/layr0.rb):
+Install from `ghstparticle/homebrew-tap` (in-tree formula in [`packaging/homebrew/layr0.rb`](../packaging/homebrew/layr0.rb)):
 
 ```sh
 brew install ghstparticle/tap/layr0
@@ -331,12 +332,12 @@ For local processes that speak Streamable HTTP instead of stdio, `layr0 mcp --ht
 - Requires `Authorization: Bearer <64-hex-token>` from `~/.config/layr0/api-token` (`0600`) on `POST /mcp` and `POST /webhook`.
 - Rejects any non-loopback `Origin` header with `403 Forbidden`.
 - Returns `405 Method Not Allowed` on `GET /mcp` and `DELETE /mcp` (stateless POST-only Streamable HTTP; no SSE stream, no `Mcp-Session-Id`).
-- Does **not** provide OAuth 2.1, public TLS termination, or multi-tenant isolation.
+- Does **not** provide OAuth 2.1, public TLS termination, or multi-tenant isolation. For a remote app, add `--oauth` and a tunnel: [`oauth-remote-mcp.md`](oauth-remote-mcp.md).
 
 ---
 
-## Why There Is No Remote `"Add by URL"` Server Yet
+## Why There Is No Public Directory Entry Yet
 
-Remote connector directories (Claude.ai Connectors Directory, ChatGPT Apps Directory, Composio public catalog) require a public HTTPS endpoint on port `443` with OAuth 2.1 + PKCE (`S256`) + RFC 9728 Protected Resource Metadata + RFC 8414 Authorization Server Metadata + DCR/CIMD.
+You can connect ChatGPT or Claude to your own agent by URL with [`layr0 mcp --http --oauth`](oauth-remote-mcp.md). A listing in a public directory (Claude.ai Connectors Directory, ChatGPT Apps Directory, Composio public catalog) is different. It needs one hosted HTTPS endpoint that serves every user.
 
 Because `layr0 agent` keeps private keys strictly inside local hardware/OS custody (macOS Secure Enclave / Keychain or Linux dedicated-UID storage), `layr0 mcp` cannot be dropped directly behind a multi-tenant cloud URL without violating Layr0's core custody boundary. Any future remote endpoint will be shipped separately (either as a zero-custody public verification/discovery server with `readOnlyHint: true` tools, or as an explicit opt-in portable `did:webvh` onboarding tier with documented local Secure Enclave graduation).

@@ -14,6 +14,7 @@
 //! - Exclusive `flock` on `<state_dir>/lock` prevents two daemons on one state dir
 //!   and blocks `layr0 init` from overwriting a live identity.
 
+pub mod lifecycle;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -32,27 +33,29 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 use layr0_core::crypto::pq::{MlKem768DecapsulationKey, ML_KEM_768_EK_LEN};
-use layr0_core::crypto::sealed::{seal_envelope_with_signer, SealedEnvelopeV1, SealedRecipient};
+use layr0_core::crypto::sealed::{seal_envelope_with_msg_id, SealedEnvelopeV1, SealedRecipient};
 use layr0_core::error::ProofNetError;
 use layr0_core::identity::{
     IdentityKeypair, KeyIdMultihash, MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65Signature,
     SigningIdentity,
 };
+use layr0_core::message::contract::MessageId;
 use layr0_sdk::agent_card::AgentCard;
 use layr0_sdk::delegation_v2::{
     issue_delegation_dual_with_signer, issue_delegation_mldsa65_with_signer, DelegationV2Payload,
 };
-use layr0_sdk::error::Result as SdkResult;
+use layr0_sdk::error::{Result as SdkResult, SdkError};
 use layr0_sdk::httpsig::{
     sign_http_request_with_extra_headers, sign_http_request_with_signer, HttpSigHeaders,
 };
 use layr0_sdk::identity_v2::{
     build_v2_did_document_from_pubkeys_with_mlkem, encode_x25519_multibase,
 };
+use layr0_sdk::receipt::{Receipt, ReceiptStatus};
 use layr0_sdk::webvh::{
-    alias_proof_message, create_initial_entry, create_update_entry, parse_utc_iso8601,
-    serialize_did_jsonl, verify_did_log, PreRotatedUpdateKey, VerifiedDidLog, WebvhLogEntry,
-    SCID_PLACEHOLDER,
+    alias_proof_message, create_initial_entry_with_hashes, create_update_entry_with_hashes,
+    parse_utc_iso8601, serialize_did_jsonl, verify_did_log, PreRotatedUpdateKey,
+    UpdateKeyAlgorithm, VerifiedDidLog, WebvhLogEntry, SCID_PLACEHOLDER,
 };
 use layr0_sdk::MlDsa65Signer;
 
@@ -105,6 +108,15 @@ pub enum CustodyError {
 
     #[error("no identity found in {path}; run `layr0 init` first")]
     NotInitialized { path: String },
+
+    #[error("identity {did} has been revoked; its keys are destroyed and it can never sign again")]
+    Revoked { did: String },
+
+    #[error(
+        "an identity change is staged in {path} but not finished; run the same `layr0 rotate`, \
+         `layr0 revoke`, or `layr0 recover` command again to finish it"
+    )]
+    ChangePending { path: String },
 
     #[error("insecure file permissions on {path} (mode {mode:04o}; expected 0600)")]
     InsecurePermissions { path: String, mode: u32 },
@@ -205,6 +217,8 @@ pub enum MlDsa65CustodySigner {
     #[cfg(target_os = "macos")]
     SecureEnclave(macos::SecureEnclaveMlDsa65),
     Software(MlDsa65KeyPair),
+    /// The identity was revoked while the daemon ran. Only the public key is left.
+    Destroyed(MlDsa65PublicKey),
 }
 
 impl MlDsa65Signer for MlDsa65CustodySigner {
@@ -213,6 +227,7 @@ impl MlDsa65Signer for MlDsa65CustodySigner {
             #[cfg(target_os = "macos")]
             Self::SecureEnclave(se) => se.public_key(),
             Self::Software(kp) => kp.public_key(),
+            Self::Destroyed(public_key) => public_key,
         }
     }
 
@@ -221,6 +236,9 @@ impl MlDsa65Signer for MlDsa65CustodySigner {
             #[cfg(target_os = "macos")]
             Self::SecureEnclave(se) => se.sign(message),
             Self::Software(kp) => MlDsa65Signer::sign(kp, message),
+            Self::Destroyed(_) => Err(SdkError::Serialization(
+                "this identity has been revoked and its signing key destroyed".into(),
+            )),
         }
     }
 }
@@ -246,7 +264,22 @@ pub struct PublicIdentityRecord {
     /// `custody_level` is `SecureEnclave` or `Keychain` (zero plaintext keys on disk).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain_account: Option<String>,
+    /// The DID is deactivated and its private keys are destroyed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
+    /// Present only in `<state_dir>/pending/identity.cbor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<lifecycle::StagedMarker>,
+    /// Algorithm of the pre-rotated `did:webvh` next update key (`"ed25519"` or `"ml-dsa-65"`).
+    /// Non-secret metadata so `inspect` detects in-progress Ed25519 -> ML-DSA-65 upgrades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_update_key_alg: Option<UpdateKeyAlgorithm>,
 }
+
+/// Default `did:webvh` update key algorithm for `layr0 init` without `--pq-update-keys`
+/// (re-exported from [`layr0_sdk::webvh::DEFAULT_INIT_UPDATE_KEY_ALG`], now
+/// [`UpdateKeyAlgorithm::MlDsa65`]).
+pub use layr0_sdk::webvh::DEFAULT_INIT_UPDATE_KEY_ALG;
 
 /// Secret key material persisted either in macOS Keychain (`dev.layr0.agent`, zero
 /// secrets on disk) OR in `<state_dir>/keys.cbor` (mode `0600`) for Linux dedicated-UID
@@ -265,8 +298,173 @@ struct PersistedKeyBundle {
     mlkem768_dk_b64: Option<String>,
     /// Optional legacy Ed25519 seed (overlap only).
     legacy_ed25519_b64: Option<String>,
-    /// Single-use pre-rotated Ed25519 `did:webvh` next update key seed.
+    /// Single-use pre-rotated Ed25519 `did:webvh` next update key seed (32 bytes base64).
     next_update_key_b64: Option<String>,
+    /// Single-use pre-rotated ML-DSA-65 `did:webvh` next update key seed (32-byte FIPS 204
+    /// seed base64 — NEVER the 4,032-byte expanded secret key, keeping Keychain blobs tiny).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_update_mldsa65_seed_b64: Option<String>,
+    /// Encryption keys replaced by a rotation, kept only to open sealed mail already on its way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_kem: Vec<PersistedPreviousKem>,
+}
+
+/// Single-use pre-rotated `did:webvh` update key held in custody (32-byte seed, zeroized on drop).
+pub(crate) enum NextUpdateKey {
+    Ed25519(Box<SigningIdentity>),
+    MlDsa65(Box<MlDsa65KeyPair>),
+}
+
+impl fmt::Debug for NextUpdateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NextUpdateKey")
+            .field("algorithm", &self.algorithm())
+            .field("next_key_hash", &self.next_key_hash())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NextUpdateKey {
+    pub(crate) fn generate(alg: UpdateKeyAlgorithm) -> Result<Self, CustodyError> {
+        match alg {
+            UpdateKeyAlgorithm::Ed25519 => Ok(Self::Ed25519(Box::new(SigningIdentity::generate()))),
+            UpdateKeyAlgorithm::MlDsa65 => {
+                let kp = MlDsa65KeyPair::generate()
+                    .map_err(|e| CustodyError::Crypto(format!("ML-DSA-65 update keygen: {e}")))?;
+                Ok(Self::MlDsa65(Box::new(kp)))
+            }
+        }
+    }
+
+    pub(crate) fn algorithm(&self) -> UpdateKeyAlgorithm {
+        match self {
+            Self::Ed25519(_) => UpdateKeyAlgorithm::Ed25519,
+            Self::MlDsa65(_) => UpdateKeyAlgorithm::MlDsa65,
+        }
+    }
+
+    pub(crate) fn clone_key(&self) -> Result<Self, CustodyError> {
+        match self {
+            Self::Ed25519(si) => Ok(Self::Ed25519(Box::new(clone_signing_identity(si)?))),
+            Self::MlDsa65(kp) => {
+                let seed = kp.seed_bytes();
+                let cloned = MlDsa65KeyPair::from_seed(&seed).map_err(|e| {
+                    CustodyError::Crypto(format!("clone ML-DSA-65 update key: {e}"))
+                })?;
+                Ok(Self::MlDsa65(Box::new(cloned)))
+            }
+        }
+    }
+
+    pub(crate) fn to_prerotated(&self) -> Result<PreRotatedUpdateKey, CustodyError> {
+        Ok(match self.clone_key()? {
+            Self::Ed25519(si) => PreRotatedUpdateKey::from_signing_identity(*si),
+            Self::MlDsa65(kp) => PreRotatedUpdateKey::from_mldsa65(*kp),
+        })
+    }
+
+    pub(crate) fn next_key_hash(&self) -> String {
+        match self {
+            Self::Ed25519(si) => {
+                let did_key = si.to_did_key();
+                layr0_sdk::webvh::compute_next_key_hash(
+                    did_key.strip_prefix("did:key:").unwrap_or(&did_key),
+                )
+            }
+            Self::MlDsa65(kp) => {
+                layr0_sdk::webvh::compute_next_key_hash(&kp.public_key().to_multibase())
+            }
+        }
+    }
+
+    fn to_persisted_fields(&self) -> (Option<String>, Option<String>) {
+        match self {
+            Self::Ed25519(si) => (Some(si.signing_key_base64()), None),
+            Self::MlDsa65(kp) => {
+                let seed = kp.seed_bytes();
+                (None, Some(BASE64_STANDARD.encode(*seed)))
+            }
+        }
+    }
+
+    fn from_persisted_fields(
+        ed_b64: Option<&str>,
+        pq_seed_b64: Option<&str>,
+    ) -> Result<Option<Self>, CustodyError> {
+        match (ed_b64, pq_seed_b64) {
+            (Some(_), Some(_)) => Err(CustodyError::Crypto(
+                "key bundle contains both Ed25519 and ML-DSA-65 next update keys".into(),
+            )),
+            (Some(b64), None) => Ok(Some(Self::Ed25519(Box::new(
+                SigningIdentity::from_base64(b64)
+                    .map_err(|e| CustodyError::Crypto(format!("invalid update key: {e}")))?,
+            )))),
+            (None, Some(b64)) => {
+                let seed = Zeroizing::new(BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
+                    CustodyError::Codec(format!("decode next_update_mldsa65_seed_b64: {e}"))
+                })?);
+                let kp = MlDsa65KeyPair::from_seed_slice(&seed).map_err(|e| {
+                    CustodyError::Crypto(format!("invalid ML-DSA-65 update key seed: {e}"))
+                })?;
+                Ok(Some(Self::MlDsa65(Box::new(kp))))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// One replaced X25519 + ML-KEM-768 pair and the time after which it is erased.
+#[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+struct PersistedPreviousKem {
+    x25519_priv_b64: String,
+    mlkem768_dk_b64: String,
+    expires_at: u64,
+}
+
+struct PreviousKem {
+    x25519: IdentityKeypair,
+    mlkem768: MlKem768DecapsulationKey,
+    expires_at: u64,
+}
+
+impl PreviousKem {
+    fn from_persisted(p: &PersistedPreviousKem) -> Result<Self, CustodyError> {
+        Ok(Self {
+            x25519: IdentityKeypair::from_base64(&p.x25519_priv_b64)
+                .map_err(|e| CustodyError::Crypto(format!("invalid previous x25519 key: {e}")))?,
+            mlkem768: decode_mlkem768_dk(&p.mlkem768_dk_b64)?,
+            expires_at: p.expires_at,
+        })
+    }
+
+    fn to_persisted(&self) -> Result<PersistedPreviousKem, CustodyError> {
+        Ok(PersistedPreviousKem {
+            x25519_priv_b64: self.x25519.private_key_base64(),
+            mlkem768_dk_b64: encode_mlkem768_dk(&self.mlkem768)?,
+            expires_at: self.expires_at,
+        })
+    }
+}
+
+fn encode_mlkem768_dk(dk: &MlKem768DecapsulationKey) -> Result<String, CustodyError> {
+    let raw = dk
+        .key_bytes()
+        .map_err(|e| CustodyError::Crypto(format!("export mlkem768 dk: {e}")))?;
+    Ok(BASE64_STANDARD.encode(raw.as_ref()))
+}
+
+fn decode_mlkem768_dk(b64: &str) -> Result<MlKem768DecapsulationKey, CustodyError> {
+    let raw = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(b64.trim())
+            .map_err(|e| CustodyError::Codec(format!("decode mlkem768_dk_b64: {e}")))?,
+    );
+    MlKem768DecapsulationKey::from_bytes(&raw)
+        .map_err(|e| CustodyError::Crypto(format!("invalid mlkem768 key: {e}")))
+}
+
+fn now_unix() -> u64 {
+    Utc::now().timestamp().max(0) as u64
 }
 
 impl Drop for PersistedKeyBundle {
@@ -285,6 +483,9 @@ impl Drop for PersistedKeyBundle {
             s.zeroize();
         }
         if let Some(s) = &mut self.next_update_key_b64 {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.next_update_mldsa65_seed_b64 {
             s.zeroize();
         }
     }
@@ -313,8 +514,9 @@ pub struct CustodyIdentity {
     x25519: IdentityKeypair,
     mlkem768: MlKem768DecapsulationKey,
     mlkem768_pub: [u8; ML_KEM_768_EK_LEN],
+    previous_kem: Vec<PreviousKem>,
     legacy_ed25519: Option<SigningIdentity>,
-    next_update_identity: Option<SigningIdentity>,
+    next_update_identity: Option<NextUpdateKey>,
     entries: Vec<WebvhLogEntry>,
     verified_log: VerifiedDidLog,
     created_at: String,
@@ -393,6 +595,32 @@ impl CustodyIdentity {
         lock: &StateDirLock,
         opts: &InitIdentityOptions,
     ) -> Result<Self, CustodyError> {
+        Self::create_with_recovery(lock, opts, None)
+    }
+
+    /// [`Self::create_and_persist`], also committing the DID log to an offline recovery key.
+    /// Only the hash of that key is needed here (see [`lifecycle::RecoveryKeyFile`]).
+    pub fn create_with_recovery(
+        lock: &StateDirLock,
+        opts: &InitIdentityOptions,
+        recovery_key_hash: Option<&str>,
+    ) -> Result<Self, CustodyError> {
+        Self::create_with_recovery_and_alg(
+            lock,
+            opts,
+            recovery_key_hash,
+            DEFAULT_INIT_UPDATE_KEY_ALG,
+        )
+    }
+
+    /// [`Self::create_with_recovery`], choosing the `did:webvh` update-key algorithm
+    /// (`UpdateKeyAlgorithm::Ed25519` or `UpdateKeyAlgorithm::MlDsa65`).
+    pub fn create_with_recovery_and_alg(
+        lock: &StateDirLock,
+        opts: &InitIdentityOptions,
+        recovery_key_hash: Option<&str>,
+        update_key_alg: UpdateKeyAlgorithm,
+    ) -> Result<Self, CustodyError> {
         let state_dir = lock.state_dir();
         let pub_path = state_dir.join("identity.cbor");
         if pub_path.exists() && !opts.force {
@@ -410,11 +638,10 @@ impl CustodyIdentity {
         } else {
             None
         };
-        let initial_update_si = SigningIdentity::generate();
-        let next_update_si = SigningIdentity::generate();
-        let initial_update = PreRotatedUpdateKey::from_signing_identity(initial_update_si);
-        let next_update =
-            PreRotatedUpdateKey::from_signing_identity(clone_signing_identity(&next_update_si)?);
+        let initial_update = PreRotatedUpdateKey::generate_for(update_key_alg)
+            .map_err(|e| CustodyError::Crypto(format!("generate initial update key: {e}")))?;
+        let next_update_key = NextUpdateKey::generate(update_key_alg)?;
+        let next_update = next_update_key.to_prerotated()?;
 
         // P2 #8: When binding a legacy Ed25519 alias immediately (entry 2), timestamp
         // entry 1 at `now - 1s` and entry 2 at `now` so entry 2 is never in the future
@@ -450,10 +677,14 @@ impl CustodyIdentity {
             AgentCard::DEFAULT_WIRE_VERSIONS,
         );
 
-        let (resolved_did, entry1, _scid) = create_initial_entry(
+        let mut next_key_hashes = vec![next_update.next_key_hash()];
+        if let Some(hash) = recovery_key_hash {
+            next_key_hashes.push(lifecycle::validated_key_hash(hash)?);
+        }
+        let (resolved_did, entry1, _scid) = create_initial_entry_with_hashes(
             &preliminary_state,
             initial_update,
-            &next_update,
+            &next_key_hashes,
             &entry1_time,
             true,
             None,
@@ -476,8 +707,9 @@ impl CustodyIdentity {
             x25519,
             mlkem768,
             mlkem768_pub,
+            previous_kem: Vec::new(),
             legacy_ed25519,
-            next_update_identity: Some(next_update_si),
+            next_update_identity: Some(next_update_key),
             entries,
             verified_log,
             created_at: entry1_time,
@@ -492,6 +724,8 @@ impl CustodyIdentity {
             identity.next_update_identity = Some(fresh_next);
         }
 
+        // Replacing an identity also discards a change staged for the old one.
+        lifecycle::discard_pending(lock)?;
         identity.persist(lock, opts.accept_weak_custody)?;
         Ok(identity)
     }
@@ -504,8 +738,34 @@ impl CustodyIdentity {
         accept_weak_custody: bool,
         allowed_client_uids: &[u32],
     ) -> Result<Self, CustodyError> {
-        let state_dir = lock.state_dir();
+        lifecycle::finish_interrupted_commit(lock)?;
+        let mut identity = Self::load_from(
+            lock,
+            lock.state_dir(),
+            accept_weak_custody,
+            allowed_client_uids,
+        )?;
+        // They no longer open anything, so failing to erase them must not stop the agent.
+        if let Err(e) = identity.erase_expired_kem(lock, accept_weak_custody) {
+            tracing::warn!(error = %e, "failed to erase expired encryption keys");
+        }
+        Ok(identity)
+    }
+
+    /// Load the identity stored in `state_dir`: the locked directory itself, or a change staged
+    /// inside it.
+    fn load_from(
+        lock: &StateDirLock,
+        state_dir: &Path,
+        accept_weak_custody: bool,
+        allowed_client_uids: &[u32],
+    ) -> Result<Self, CustodyError> {
         let pub_record = Self::read_public_record(state_dir)?;
+        if pub_record.revoked {
+            return Err(CustodyError::Revoked {
+                did: pub_record.did,
+            });
+        }
 
         // Enforce custody consent: weak same-UID custody requires explicit opt-in
         // unless running in a dedicated-UID environment.
@@ -526,13 +786,10 @@ impl CustodyIdentity {
                 })?),
                 None => None,
             };
-        let next_update_identity = match &bundle.next_update_key_b64 {
-            Some(b64) => Some(
-                SigningIdentity::from_base64(b64)
-                    .map_err(|e| CustodyError::Crypto(format!("invalid update key: {e}")))?,
-            ),
-            None => None,
-        };
+        let next_update_identity = NextUpdateKey::from_persisted_fields(
+            bundle.next_update_key_b64.as_deref(),
+            bundle.next_update_mldsa65_seed_b64.as_deref(),
+        )?;
 
         let entries: Vec<WebvhLogEntry> = pub_record
             .did_jsonl
@@ -546,15 +803,19 @@ impl CustodyIdentity {
         let now_ts = Utc::now().timestamp();
         let verified_log = verify_did_log(&pub_record.did, &pub_record.did_jsonl, None, now_ts)
             .map_err(|e| CustodyError::Crypto(format!("verify stored did.jsonl: {e}")))?;
+        if verified_log.uses_pq_update_keys()
+            && next_update_identity
+                .as_ref()
+                .is_some_and(|k| k.algorithm() != UpdateKeyAlgorithm::MlDsa65)
+        {
+            return Err(CustodyError::Crypto(
+                "loaded Ed25519 next_update_key violates ML-DSA-65 no-downgrade invariant".into(),
+            ));
+        }
 
         let (mlkem768, mlkem768_pub, needs_mlkem_migration) = match &bundle.mlkem768_dk_b64 {
             Some(b64) => {
-                let dk_bytes =
-                    Zeroizing::new(BASE64_STANDARD.decode(b64.trim()).map_err(|e| {
-                        CustodyError::Codec(format!("decode mlkem768_dk_b64: {e}"))
-                    })?);
-                let dk = MlKem768DecapsulationKey::from_bytes(&dk_bytes)
-                    .map_err(|e| CustodyError::Crypto(format!("invalid mlkem768 key: {e}")))?;
+                let dk = decode_mlkem768_dk(b64)?;
                 let ek = dk
                     .encapsulation_key()
                     .map_err(|e| CustodyError::Crypto(format!("extract mlkem768 pubkey: {e}")))?;
@@ -589,6 +850,12 @@ impl CustodyIdentity {
             needs_mlkem_migration,
         )?;
 
+        let previous_kem = bundle
+            .previous_kem
+            .iter()
+            .map(PreviousKem::from_persisted)
+            .collect::<Result<Vec<_>, _>>()?;
+
         let mut identity = Self {
             state_dir: state_dir.to_path_buf(),
             did: pub_record.did,
@@ -597,6 +864,7 @@ impl CustodyIdentity {
             x25519,
             mlkem768,
             mlkem768_pub,
+            previous_kem,
             legacy_ed25519,
             next_update_identity,
             entries,
@@ -640,10 +908,24 @@ impl CustodyIdentity {
         now_unix_secs: u64,
         ttl_secs: u64,
     ) -> Result<SealedEnvelopeV1, CustodyError> {
-        seal_envelope_with_signer(
+        let id = MessageId::from_bytes(rand::random());
+        self.seal_pq_v1_message(recipient, id, plaintext, now_unix_secs, ttl_secs)
+    }
+
+    /// Like [`Self::seal_pq_v1_envelope`], with `id` as the signed `msg_id`.
+    pub fn seal_pq_v1_message(
+        &self,
+        recipient: SealedRecipient<'_>,
+        id: MessageId,
+        plaintext: &[u8],
+        now_unix_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<SealedEnvelopeV1, CustodyError> {
+        seal_envelope_with_msg_id(
             &self.did,
             recipient,
             plaintext,
+            *id.as_bytes(),
             now_unix_secs,
             ttl_secs,
             |transcript| {
@@ -658,13 +940,48 @@ impl CustodyIdentity {
     /// Typed op: decrypt a `sealed-pq-v1` envelope whose header, validity window, and
     /// ML-DSA-65 signature have already been verified, using this identity's persisted
     /// X25519 and ML-KEM-768 private keys (keys never leave custody).
+    ///
+    /// An envelope sealed to a key pair that a rotation replaced still opens until that pair
+    /// expires.
     pub fn decrypt_verified_sealed_pq_v1(
         &self,
         envelope: &SealedEnvelopeV1,
     ) -> Result<Vec<u8>, CustodyError> {
-        envelope
-            .decrypt_verified(self.x25519.secret(), &self.mlkem768)
+        let current = envelope.decrypt_verified(self.x25519.secret(), &self.mlkem768);
+        let now = now_unix();
+        current
+            .or_else(|e| {
+                self.previous_kem
+                    .iter()
+                    .filter(|k| k.expires_at > now)
+                    .find_map(|k| {
+                        envelope
+                            .decrypt_verified(k.x25519.secret(), &k.mlkem768)
+                            .ok()
+                    })
+                    .ok_or(e)
+            })
             .map_err(|e| CustodyError::Crypto(format!("decrypt_verified_sealed_pq_v1: {e}")))
+    }
+
+    /// Whether [`Self::erase_expired_kem`] has something to erase.
+    pub(crate) fn has_expired_kem(&self) -> bool {
+        let now = now_unix();
+        self.previous_kem.iter().any(|k| k.expires_at <= now)
+    }
+
+    /// Erase replaced encryption keys whose grace period is over, from memory and from storage.
+    pub(crate) fn erase_expired_kem(
+        &mut self,
+        lock: &StateDirLock,
+        accept_weak_custody: bool,
+    ) -> Result<(), CustodyError> {
+        if !self.has_expired_kem() {
+            return Ok(());
+        }
+        let now = now_unix();
+        self.previous_kem.retain(|k| k.expires_at > now);
+        self.persist(lock, accept_weak_custody)
     }
 
     pub fn legacy_did(&self) -> Option<String> {
@@ -689,6 +1006,19 @@ impl CustodyIdentity {
 
     pub fn verified_log(&self) -> &VerifiedDidLog {
         &self.verified_log
+    }
+
+    /// Algorithm of the pre-rotated next `did:webvh` update key, if one is held.
+    pub fn next_update_key_algorithm(&self) -> Option<UpdateKeyAlgorithm> {
+        self.next_update_identity
+            .as_ref()
+            .map(NextUpdateKey::algorithm)
+    }
+
+    /// Whether this identity uses (or has committed to) ML-DSA-65 `did:webvh` update keys.
+    pub fn uses_pq_update_keys(&self) -> bool {
+        self.verified_log.uses_pq_update_keys()
+            || self.next_update_key_algorithm() == Some(UpdateKeyAlgorithm::MlDsa65)
     }
 
     pub fn did_jsonl(&self) -> Result<String, CustodyError> {
@@ -854,6 +1184,26 @@ impl CustodyIdentity {
         Ok(BASE64_STANDARD.encode(sig.as_bytes()))
     }
 
+    /// Typed op: sign a receipt for a message that `sender_did` sent to this identity.
+    pub fn sign_receipt(
+        &self,
+        receipt_for: MessageId,
+        status: ReceiptStatus,
+        timestamp: u64,
+        sender_did: &str,
+    ) -> Result<String, CustodyError> {
+        let receipt = Receipt {
+            receipt_for,
+            status,
+            timestamp,
+            recipient_did: self.did.clone(),
+            sender_did: sender_did.to_string(),
+        };
+        receipt
+            .sign(&self.mldsa65)
+            .map_err(|e| CustodyError::Crypto(format!("sign_receipt: {e}")))
+    }
+
     /// Typed op: issue a COSE delegation (`COSE_Sign1` or overlap dual `COSE_Sign`).
     pub fn issue_delegation(
         &self,
@@ -930,20 +1280,16 @@ impl CustodyIdentity {
 
         // Persist candidate state BEFORE committing in-memory mutation so any I/O or
         // Keychain failure leaves `self.next_update_identity` completely intact!
+        let account = self.active_keychain_account();
         let (effective_level, effective_account) = persist_parts(
             lock,
-            &self.state_dir,
-            &self.did,
-            new_level,
-            &new_signer,
-            &self.x25519,
-            &self.mlkem768,
-            &self.mlkem768_pub,
-            self.legacy_ed25519.as_ref(),
-            Some(&fresh_next),
-            &cand_entries,
-            &self.created_at,
-            self.keychain_account.as_deref(),
+            &IdentityParts {
+                requested_level: new_level,
+                mldsa65: &new_signer,
+                next_update_identity: Some(&fresh_next),
+                entries: &cand_entries,
+                ..self.parts(account.as_deref())
+            },
             accept_weak_custody,
         )?;
 
@@ -972,20 +1318,14 @@ impl CustodyIdentity {
         let version_time = next_strict_version_time(&self.entries);
         let (cand_entries, cand_log, fresh_next) = self.build_legacy_alias_update(&version_time)?;
 
+        let account = self.active_keychain_account();
         let (effective_level, effective_account) = persist_parts(
             lock,
-            &self.state_dir,
-            &self.did,
-            self.custody_level,
-            &self.mldsa65,
-            &self.x25519,
-            &self.mlkem768,
-            &self.mlkem768_pub,
-            self.legacy_ed25519.as_ref(),
-            Some(&fresh_next),
-            &cand_entries,
-            &self.created_at,
-            self.keychain_account.as_deref(),
+            &IdentityParts {
+                next_update_identity: Some(&fresh_next),
+                entries: &cand_entries,
+                ..self.parts(account.as_deref())
+            },
             accept_weak_custody,
         )?;
 
@@ -1006,7 +1346,7 @@ impl CustodyIdentity {
     fn build_legacy_alias_update(
         &self,
         version_time: &str,
-    ) -> Result<(Vec<WebvhLogEntry>, VerifiedDidLog, SigningIdentity), CustodyError> {
+    ) -> Result<(Vec<WebvhLogEntry>, VerifiedDidLog, NextUpdateKey), CustodyError> {
         let legacy = self.legacy_ed25519.as_ref().ok_or_else(|| {
             CustodyError::Crypto("no legacy Ed25519 key configured on this identity".into())
         })?;
@@ -1031,15 +1371,61 @@ impl CustodyIdentity {
         &self,
         new_state: serde_json::Value,
         version_time: &str,
-    ) -> Result<(Vec<WebvhLogEntry>, VerifiedDidLog, SigningIdentity), CustodyError> {
+    ) -> Result<(Vec<WebvhLogEntry>, VerifiedDidLog, NextUpdateKey), CustodyError> {
+        self.build_state_update_with_recovery(new_state, version_time, None, false, false)
+    }
+
+    /// [`Self::build_state_update`], committing to `new_recovery_hash` (or preserving the
+    /// existing recovery key hash, or dropping it if `drop_recovery_key` is set) and optionally
+    /// upgrading the next update key to ML-DSA-65. Identities already using ML-DSA-65 update
+    /// keys stay on ML-DSA-65 unconditionally.
+    fn build_state_update_with_recovery(
+        &self,
+        new_state: serde_json::Value,
+        version_time: &str,
+        new_recovery_hash: Option<&str>,
+        upgrade_to_pq_update_keys: bool,
+        drop_recovery_key: bool,
+    ) -> Result<(Vec<WebvhLogEntry>, VerifiedDidLog, NextUpdateKey), CustodyError> {
+        // The staged entry may be published already. A second entry with the same number and
+        // the same update key would fork the log.
+        if let Some(path) = lifecycle::pending_path(&self.state_dir) {
+            return Err(CustodyError::ChangePending { path });
+        }
+        if new_recovery_hash.is_some() && drop_recovery_key {
+            return Err(CustodyError::Crypto(
+                "--recovery-key-out and --drop-recovery-key cannot be combined".into(),
+            ));
+        }
         let current_update_ref = self
             .next_update_identity
             .as_ref()
             .ok_or_else(|| CustodyError::Crypto("no pre-rotated update key available".into()))?;
-        let current_update_si = clone_signing_identity(current_update_ref)?;
-        let fresh_next_si = SigningIdentity::generate();
-        let fresh_next_key =
-            PreRotatedUpdateKey::from_signing_identity(clone_signing_identity(&fresh_next_si)?);
+        let existing_recovery = self.recovery_key_hashes()?;
+        let upgrading_ed_to_pq = current_update_ref.algorithm() == UpdateKeyAlgorithm::Ed25519
+            && upgrade_to_pq_update_keys;
+        if upgrading_ed_to_pq
+            && !existing_recovery.is_empty()
+            && new_recovery_hash.is_none()
+            && !drop_recovery_key
+        {
+            return Err(CustodyError::Crypto(
+                "this identity carries an existing Ed25519 recovery key hash that cannot be used \
+                 once ML-DSA-65 update keys activate; pass --recovery-key-out <FILE> to replace \
+                 it with an ML-DSA-65 recovery key, or --drop-recovery-key to remove it"
+                    .into(),
+            ));
+        }
+        let current_update = current_update_ref.to_prerotated()?;
+        let next_alg = if self.verified_log.uses_pq_update_keys()
+            || current_update_ref.algorithm() == UpdateKeyAlgorithm::MlDsa65
+            || upgrade_to_pq_update_keys
+        {
+            UpdateKeyAlgorithm::MlDsa65
+        } else {
+            UpdateKeyAlgorithm::Ed25519
+        };
+        let fresh_next_key = NextUpdateKey::generate(next_alg)?;
         let prev_vid = self
             .entries
             .last()
@@ -1047,25 +1433,82 @@ impl CustodyIdentity {
             .version_id
             .clone();
 
-        let new_entry = create_update_entry(
+        let mut next_key_hashes = vec![fresh_next_key.next_key_hash()];
+        match new_recovery_hash {
+            Some(hash) => next_key_hashes.push(lifecycle::validated_key_hash(hash)?),
+            None if drop_recovery_key => {}
+            None => next_key_hashes.extend(existing_recovery),
+        }
+        let new_entry = create_update_entry_with_hashes(
             &prev_vid,
             &new_state,
-            PreRotatedUpdateKey::from_signing_identity(current_update_si),
-            &fresh_next_key,
+            current_update,
+            &next_key_hashes,
             version_time,
         )
         .map_err(|e| CustodyError::Crypto(format!("create did:webvh update: {e}")))?;
 
         let mut candidate = self.entries.clone();
         candidate.push(new_entry);
+        if candidate.len() > lifecycle::MAX_ROTATION_DID_LOG_ENTRIES {
+            return Err(CustodyError::Crypto(format!(
+                "projected did.jsonl ({} entries) exceeds the {} entry rotation ceiling \
+                 ({} entries are reserved inside the {} entry hard limit for emergency \
+                 `layr0 revoke` and `layr0 recover`)",
+                candidate.len(),
+                lifecycle::MAX_ROTATION_DID_LOG_ENTRIES,
+                lifecycle::EMERGENCY_DID_LOG_HEADROOM_ENTRIES,
+                lifecycle::MAX_DID_LOG_ENTRIES,
+            )));
+        }
         let jsonl = serialize_did_jsonl(&candidate)
             .map_err(|e| CustodyError::Codec(format!("serialize did.jsonl: {e}")))?;
+        if jsonl.len() > lifecycle::MAX_ROTATION_DID_LOG_BYTES {
+            return Err(CustodyError::Crypto(format!(
+                "projected did.jsonl ({} bytes) exceeds the {} byte rotation ceiling \
+                 ({} KiB is reserved inside the {} byte hard limit for emergency \
+                 `layr0 revoke` and `layr0 recover`)",
+                jsonl.len(),
+                lifecycle::MAX_ROTATION_DID_LOG_BYTES,
+                lifecycle::EMERGENCY_DID_LOG_HEADROOM_BYTES / 1024,
+                lifecycle::MAX_DID_LOG_BYTES,
+            )));
+        }
         let ts = parse_utc_iso8601(version_time)
             .map_err(|e| CustodyError::Crypto(format!("parse versionTime: {e}")))?;
         let verified = verify_did_log(&self.did, &jsonl, None, ts)
             .map_err(|e| CustodyError::Crypto(format!("verify updated did.jsonl: {e}")))?;
 
-        Ok((candidate, verified, fresh_next_si))
+        Ok((candidate, verified, fresh_next_key))
+    }
+
+    /// The Keychain item that holds the active keys, if they are in the Keychain.
+    fn active_keychain_account(&self) -> Option<String> {
+        resolved_keychain_account(
+            self.custody_level,
+            &self.did,
+            self.keychain_account.as_deref(),
+        )
+    }
+
+    /// `keychain_account` is [`Self::active_keychain_account`], which the caller has to hold.
+    fn parts<'a>(&'a self, keychain_account: Option<&'a str>) -> IdentityParts<'a> {
+        IdentityParts {
+            state_dir: &self.state_dir,
+            did: &self.did,
+            requested_level: self.custody_level,
+            mldsa65: &self.mldsa65,
+            x25519: &self.x25519,
+            mlkem768: &self.mlkem768,
+            mlkem768_pub: &self.mlkem768_pub,
+            previous_kem: &self.previous_kem,
+            legacy_ed25519: self.legacy_ed25519.as_ref(),
+            next_update_identity: self.next_update_identity.as_ref(),
+            entries: &self.entries,
+            created_at: &self.created_at,
+            existing_keychain_account: keychain_account,
+            staged: None,
+        }
     }
 
     fn persist(
@@ -1073,22 +1516,9 @@ impl CustodyIdentity {
         lock: &StateDirLock,
         accept_weak_custody: bool,
     ) -> Result<(), CustodyError> {
-        let (effective_level, effective_account) = persist_parts(
-            lock,
-            &self.state_dir,
-            &self.did,
-            self.custody_level,
-            &self.mldsa65,
-            &self.x25519,
-            &self.mlkem768,
-            &self.mlkem768_pub,
-            self.legacy_ed25519.as_ref(),
-            self.next_update_identity.as_ref(),
-            &self.entries,
-            &self.created_at,
-            self.keychain_account.as_deref(),
-            accept_weak_custody,
-        )?;
+        let account = self.active_keychain_account();
+        let (effective_level, effective_account) =
+            persist_parts(lock, &self.parts(account.as_deref()), accept_weak_custody)?;
         self.custody_level = effective_level;
         self.keychain_account = effective_account;
         Ok(())
@@ -1101,23 +1531,47 @@ fn clone_signing_identity(si: &SigningIdentity) -> Result<SigningIdentity, Custo
         .map_err(|e| CustodyError::Crypto(format!("clone signing identity: {e}")))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Everything [`persist_parts`] writes.
+#[derive(Clone, Copy)]
+struct IdentityParts<'a> {
+    state_dir: &'a Path,
+    did: &'a str,
+    requested_level: CustodyLevel,
+    mldsa65: &'a MlDsa65CustodySigner,
+    x25519: &'a IdentityKeypair,
+    mlkem768: &'a MlKem768DecapsulationKey,
+    mlkem768_pub: &'a [u8; ML_KEM_768_EK_LEN],
+    previous_kem: &'a [PreviousKem],
+    legacy_ed25519: Option<&'a SigningIdentity>,
+    next_update_identity: Option<&'a NextUpdateKey>,
+    entries: &'a [WebvhLogEntry],
+    created_at: &'a str,
+    /// Keychain item that these keys replace. It is deleted once they are stored.
+    existing_keychain_account: Option<&'a str>,
+    staged: Option<&'a lifecycle::StagedMarker>,
+}
+
 fn persist_parts(
     _lock: &StateDirLock,
-    state_dir: &Path,
-    did: &str,
-    requested_level: CustodyLevel,
-    mldsa65: &MlDsa65CustodySigner,
-    x25519: &IdentityKeypair,
-    mlkem768: &MlKem768DecapsulationKey,
-    mlkem768_pub: &[u8; ML_KEM_768_EK_LEN],
-    legacy_ed25519: Option<&SigningIdentity>,
-    next_update_identity: Option<&SigningIdentity>,
-    entries: &[WebvhLogEntry],
-    created_at: &str,
-    existing_keychain_account: Option<&str>,
+    parts: &IdentityParts<'_>,
     accept_weak_custody: bool,
 ) -> Result<(CustodyLevel, Option<String>), CustodyError> {
+    let IdentityParts {
+        state_dir,
+        did,
+        requested_level,
+        mldsa65,
+        x25519,
+        mlkem768,
+        mlkem768_pub,
+        previous_kem,
+        legacy_ed25519,
+        next_update_identity,
+        entries,
+        created_at,
+        existing_keychain_account,
+        staged,
+    } = *parts;
     let did_jsonl = serialize_did_jsonl(entries)
         .map_err(|e| CustodyError::Codec(format!("serialize did.jsonl: {e}")))?;
     let kid = mldsa65.key_id().to_base58();
@@ -1131,21 +1585,32 @@ fn persist_parts(
             let seed = kp.seed_bytes();
             (None, Some(BASE64_STANDARD.encode(*seed)))
         }
+        MlDsa65CustodySigner::Destroyed(_) => {
+            return Err(CustodyError::Revoked {
+                did: did.to_string(),
+            });
+        }
     };
 
-    let mlkem768_dk_raw = mlkem768
-        .key_bytes()
-        .map_err(|e| CustodyError::Crypto(format!("export mlkem768 dk: {e}")))?;
-    let mlkem768_dk_b64 = Some(BASE64_STANDARD.encode(mlkem768_dk_raw.as_ref()));
+    let (next_update_key_b64, next_update_mldsa65_seed_b64) = match next_update_identity {
+        Some(k) => k.to_persisted_fields(),
+        None => (None, None),
+    };
+    let next_update_key_alg = next_update_identity.map(NextUpdateKey::algorithm);
 
     let bundle = PersistedKeyBundle {
         version: 1,
         se_data_rep_b64,
         mldsa65_seed_b64,
         x25519_priv_b64: x25519.private_key_base64(),
-        mlkem768_dk_b64,
+        mlkem768_dk_b64: Some(encode_mlkem768_dk(mlkem768)?),
         legacy_ed25519_b64: legacy_ed25519.map(|k| k.signing_key_base64()),
-        next_update_key_b64: next_update_identity.map(|k| k.signing_key_base64()),
+        next_update_key_b64,
+        next_update_mldsa65_seed_b64,
+        previous_kem: previous_kem
+            .iter()
+            .map(PreviousKem::to_persisted)
+            .collect::<Result<_, _>>()?,
     };
 
     let mut keys_cbor = Zeroizing::new(Vec::new());
@@ -1179,6 +1644,9 @@ fn persist_parts(
             did_jsonl: did_jsonl.clone(),
             created_at: created_at.to_string(),
             keychain_account,
+            revoked: false,
+            staged: staged.cloned(),
+            next_update_key_alg,
         };
         let mut pub_cbor = Vec::new();
         ciborium::into_writer(&pub_record, &mut pub_cbor)
@@ -1273,6 +1741,26 @@ fn persist_parts(
     }
 }
 
+/// The Keychain item that holds the keys of an identity, or `None` for keys in a file. Records
+/// from before `keychain_account` existed leave it out; their item has a fixed name.
+fn resolved_keychain_account(
+    level: CustodyLevel,
+    did: &str,
+    recorded: Option<&str>,
+) -> Option<String> {
+    match (recorded, level) {
+        (Some(account), _) => Some(account.to_string()),
+        (None, CustodyLevel::SecureEnclave | CustodyLevel::Keychain) => {
+            Some(format!("bundle:{did}"))
+        }
+        (None, CustodyLevel::DedicatedUid | CustodyLevel::WeakSameUid) => None,
+    }
+}
+
+/// Largest key bundle that is stored in, or read from, a Keychain item.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MAX_KEYCHAIN_BLOB_LEN: usize = 32 * 1024;
+
 /// Abstract Keychain store enabling platform-independent crash/rollback testing of
 /// Keychain custody mutations and legacy ML-KEM-768 migrations (P1-1).
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -1346,11 +1834,26 @@ where
     K: KeychainStore,
     W: FnOnce(&str) -> Result<(), CustodyError>,
 {
+    // Not `KeychainUnavailable`, which may be answered by writing the keys to a plaintext file.
+    if keys_cbor.len() > MAX_KEYCHAIN_BLOB_LEN {
+        return Err(KeychainCommitError::CommitFailed(CustodyError::Codec(
+            format!(
+                "the key bundle has {} bytes and a Keychain item holds at most \
+                 {MAX_KEYCHAIN_BLOB_LEN}",
+                keys_cbor.len()
+            ),
+        )));
+    }
     let new_account = select_non_colliding_keychain_account(base_account, existing_account);
     let prior_at_target = store.get(&new_account).ok().flatten();
 
-    if let Err(kc_err) = store.set(&new_account, keys_cbor) {
-        return Err(KeychainCommitError::KeychainUnavailable(kc_err));
+    match store.set(&new_account, keys_cbor) {
+        Ok(()) => {}
+        Err(e @ CustodyError::Keychain(_)) => {
+            return Err(KeychainCommitError::KeychainUnavailable(e));
+        }
+        // The request was wrong, not the Keychain.
+        Err(e) => return Err(KeychainCommitError::CommitFailed(e)),
     }
 
     if let Err(disk_err) = write_public_files(&new_account) {
@@ -1383,10 +1886,12 @@ fn load_key_bundle(
                     pub_record.custody_level
                 )));
             }
-            let account = pub_record
-                .keychain_account
-                .clone()
-                .unwrap_or_else(|| format!("bundle:{}", pub_record.did));
+            let account = resolved_keychain_account(
+                pub_record.custody_level,
+                &pub_record.did,
+                pub_record.keychain_account.as_deref(),
+            )
+            .ok_or_else(|| CustodyError::Keychain("no Keychain item for this identity".into()))?;
             let raw = macos::keychain_get(&account)?.ok_or_else(|| {
                 CustodyError::Keychain(format!(
                     "missing macOS Keychain item for account '{account}'"
@@ -1848,6 +2353,41 @@ mod tests {
             self.items.lock().remove(account);
             Ok(())
         }
+    }
+
+    /// The plaintext fallback is only for a Keychain that does not work.
+    #[test]
+    fn only_a_keychain_failure_counts_as_an_unavailable_keychain() {
+        struct Failing(fn() -> CustodyError);
+        impl KeychainStore for Failing {
+            fn get(&self, _: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CustodyError> {
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &[u8]) -> Result<(), CustodyError> {
+                Err((self.0)())
+            }
+            fn delete(&self, _: &str) -> Result<(), CustodyError> {
+                Ok(())
+            }
+        }
+        fn commit(store: &impl KeychainStore, len: usize) -> Result<String, KeychainCommitError> {
+            commit_keychain_bundle_and_public_files(store, "a", None, &vec![0; len], |_| Ok(()))
+        }
+        let store = MockKeychainStore::default();
+        assert!(matches!(
+            commit(&store, MAX_KEYCHAIN_BLOB_LEN + 1),
+            Err(KeychainCommitError::CommitFailed(CustodyError::Codec(_)))
+        ));
+        assert!(store.items.lock().is_empty());
+        commit(&store, MAX_KEYCHAIN_BLOB_LEN).unwrap();
+        assert!(matches!(
+            commit(&Failing(|| CustodyError::Codec("bad".into())), 1),
+            Err(KeychainCommitError::CommitFailed(_))
+        ));
+        assert!(matches!(
+            commit(&Failing(|| CustodyError::Keychain("locked".into())), 1),
+            Err(KeychainCommitError::KeychainUnavailable(_))
+        ));
     }
 
     #[test]

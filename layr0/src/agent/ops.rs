@@ -10,10 +10,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use layr0_core::message::contract::MessageId;
 use layr0_mcp::leases::{OnExpiry, PeerLease, Timestamp};
 use layr0_sdk::agent_card::{Capability, WakeMode};
+use layr0_sdk::receipt::ReceiptStatus;
 
 use crate::agent::policy::PeerMode;
+use layr0_sdk::webvh::UpdateKeyAlgorithm;
+
+use crate::custody::lifecycle::{RotateOptions, StagedChange};
 use crate::custody::CustodyLevel;
 
 /// Wire protocol version byte prefixed before every socket frame.
@@ -100,6 +105,12 @@ pub enum AgentOp {
         ///   if the peer is offline, has a pinned ML-KEM-768 key, and `policy.allow_sealed_fallback` is true.
         #[serde(default)]
         sealed: Option<bool>,
+        /// The message this one answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<MessageId>,
+        /// Ask the peer for a signed receipt.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        request_receipt: bool,
     },
 
     /// Drain decrypted inbound messages queued by the daemon's session manager.
@@ -114,6 +125,53 @@ pub enum AgentOp {
         from_did: String,
         #[serde(default)]
         max_messages: Option<usize>,
+    },
+
+    /// Take messages without removing them. Each stays hidden for `lease_secs` and is delivered
+    /// again if no [`Self::CompleteMessage`] arrives by then.
+    LeaseInbox {
+        #[serde(default)]
+        from_did: Option<String>,
+        #[serde(default)]
+        max_messages: Option<usize>,
+        lease_secs: u64,
+    },
+
+    /// Read messages and change nothing. Leased messages are left out.
+    PeekInbox {
+        #[serde(default)]
+        from_did: Option<String>,
+        #[serde(default)]
+        max_messages: Option<usize>,
+        /// Read the dead letters instead.
+        #[serde(default)]
+        dead_letters: bool,
+    },
+
+    /// Remove a message for good. Repeating it is harmless.
+    CompleteMessage {
+        message_id: MessageId,
+        /// Refuse if the message was leased again under another token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+        #[serde(default)]
+        outcome: Outcome,
+        /// Send a signed receipt. By default only if the sender asked for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<bool>,
+    },
+
+    /// Give a leased message back at once, or put a dead letter back into the inbox.
+    NackMessage {
+        message_id: MessageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+    },
+
+    /// Report on messages this daemon sent, newest first, and the verified receipts for them.
+    MessageStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
     },
 
     /// Block until a sender has a message newer than `after_seq`, or until `timeout_ms`
@@ -264,6 +322,14 @@ pub enum AgentOp {
         operator_secret: Option<String>,
     },
 
+    /// Rotate, revoke, or recover the identity (`layr0 rotate`, `revoke`, `recover`). Requires
+    /// `operator.sock`, and `operator_secret` if this daemon was started with one.
+    Lifecycle {
+        request: LifecycleRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_secret: Option<SecretString>,
+    },
+
     /// Operator approval or denial for a parked out-of-policy request.
     /// Requires `operator.sock` + either isolated operator UID or out-of-band `operator_secret`.
     Approve {
@@ -307,6 +373,12 @@ pub enum AgentOp {
         /// Optional ISO-4217 uppercase 3-letter currency bound to `owner_approval_json`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         action_currency: Option<String>,
+        /// The message this one answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<MessageId>,
+        /// Ask the peer for a signed receipt.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        request_receipt: bool,
     },
 
     /// Read the operator-provisioned read-only `<state_dir>/owner_delegation.json`
@@ -387,6 +459,7 @@ impl AgentOp {
             self,
             Self::Approve { .. }
                 | Self::WebvhUpdate { .. }
+                | Self::Lifecycle { .. }
                 | Self::SetWebhook { .. }
                 | Self::ClearWebhook
                 | Self::WebhookStatus
@@ -411,6 +484,11 @@ impl AgentOp {
             Self::Recv { .. } => "recv",
             Self::RecvFrom { .. } => "recv_from",
             Self::WaitInbox { .. } => "wait_inbox",
+            Self::LeaseInbox { .. } => "lease_inbox",
+            Self::PeekInbox { .. } => "peek_inbox",
+            Self::CompleteMessage { .. } => "complete_message",
+            Self::NackMessage { .. } => "nack_message",
+            Self::MessageStatus { .. } => "message_status",
             Self::SignHttpRequest { .. } => "sign_http_request",
             Self::SignBugStatusRequest { .. } => "sign_bug_status_request",
             Self::SignDirectorySearch { .. } => "sign_directory_search",
@@ -427,6 +505,7 @@ impl AgentOp {
             Self::RevokeInvite { .. } => "revoke_invite",
             Self::AnswerInvite { .. } => "answer_invite",
             Self::WebvhUpdate { .. } => "webvh_update",
+            Self::Lifecycle { request, .. } => request.op_name(),
             Self::Approve { .. } => "approve",
             Self::SendAuthorized { .. } => "send_authorized",
             Self::GetOwnerDelegation => "get_owner_delegation",
@@ -458,6 +537,62 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
+/// One step of an identity change. The client stages it, publishes the staged DID log, and then
+/// commits it. See [`crate::custody::lifecycle`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LifecycleRequest {
+    Inspect,
+    StageRotate {
+        options: RotateOptions,
+    },
+    StageRevoke,
+    StageRecover {
+        did: String,
+        base_did_jsonl: String,
+        recovery_key: SecretString,
+        #[serde(default)]
+        recovery_key_alg: UpdateKeyAlgorithm,
+        next_recovery_key_hash: String,
+        #[serde(default)]
+        next_update_key_alg: UpdateKeyAlgorithm,
+        kem_grace_days: u64,
+    },
+    /// `version_id` must be the staged one.
+    Commit {
+        version_id: String,
+    },
+}
+
+impl LifecycleRequest {
+    const fn op_name(&self) -> &'static str {
+        match self {
+            Self::Inspect => "lifecycle_inspect",
+            Self::StageRotate { .. } => "lifecycle_stage_rotate",
+            Self::StageRevoke => "lifecycle_stage_revoke",
+            Self::StageRecover { .. } => "lifecycle_stage_recover",
+            Self::Commit { .. } => "lifecycle_commit",
+        }
+    }
+}
+
+/// The identity as [`AgentOp::Lifecycle`] sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleState {
+    /// Lets a client notice that it reached the daemon of another state directory.
+    pub state_dir: String,
+    pub did: String,
+    pub kid: String,
+    pub did_jsonl: String,
+    pub revoked: bool,
+    /// True if the identity already uses (or has committed to) ML-DSA-65 `did:webvh` update keys.
+    #[serde(default)]
+    pub pq_update_keys: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<StagedChange>,
+}
+
 /// Allowed `did:webvh` log mutations.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -483,6 +618,158 @@ pub struct DaemonInboxMessage {
     /// carried a `layr0-authorized-message-v1` (`layr0-delegation-v1` / `layr0-approval-v1`) bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_auth_json: Option<String>,
+    /// Empty from daemons that predate the message contract.
+    #[serde(default)]
+    pub contract: InboxContract,
+}
+
+/// Identity and delivery state of a received message. See `docs/message-contract.md`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxContract {
+    /// What `CompleteMessage` and `in_reply_to` refer to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    #[serde(default)]
+    pub id_origin: IdOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<MessageId>,
+    #[serde(default)]
+    pub receipt_requested: bool,
+    /// How often the message was leased, this time included.
+    #[serde(default)]
+    pub delivery_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<Lease>,
+}
+
+impl InboxContract {
+    /// The fields as the CLI and the MCP tools print them.
+    pub fn to_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut out = serde_json::Map::new();
+        let Some(id) = self.message_id else {
+            return out;
+        };
+        out.insert("message_id".into(), id.to_string().into());
+        let origin = match self.id_origin {
+            IdOrigin::Sender => "sender",
+            IdOrigin::Local => "local",
+        };
+        out.insert("message_id_origin".into(), origin.into());
+        out.insert("receipt_requested".into(), self.receipt_requested.into());
+        if let Some(answered) = self.in_reply_to {
+            out.insert("in_reply_to".into(), answered.to_string().into());
+        }
+        if self.delivery_count > 0 {
+            out.insert("delivery_count".into(), self.delivery_count.into());
+        }
+        if let Some(lease) = &self.lease {
+            out.insert("lease_token".into(), lease.token.clone().into());
+            out.insert("leased_until".into(), lease.until.into());
+        }
+        out
+    }
+}
+
+/// Who chose a message id.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdOrigin {
+    /// The sender. The id was authenticated together with the message.
+    #[default]
+    Sender,
+    /// This daemon, because the sender gave none. It means nothing to the sender.
+    Local,
+}
+
+/// A claim on a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub token: String,
+    /// Unix seconds.
+    pub until: u64,
+}
+
+/// What an application did with a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    #[default]
+    Completed,
+    Rejected,
+}
+
+impl From<Outcome> for ReceiptStatus {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Completed => Self::Completed,
+            Outcome::Rejected => Self::Rejected,
+        }
+    }
+}
+
+/// What happened to the receipt when a message was completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptAction {
+    /// The daemon signs and sends it in the background.
+    Queued,
+    NotSent,
+    /// It was wanted, but the sender does not understand receipts.
+    UnsupportedByPeer,
+}
+
+/// A message this daemon sent, as reported by [`AgentOp::MessageStatus`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentMessage {
+    pub message_id: MessageId,
+    pub peer_did: String,
+    /// Unix seconds.
+    pub sent_at: u64,
+    pub receipt_requested: bool,
+    /// The latest receipt whose signature verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<SentReceipt>,
+}
+
+impl SentMessage {
+    /// The message as the CLI and the MCP tools print it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "message_id": self.message_id,
+            "to": self.peer_did,
+            "sent_at": self.sent_at,
+            "receipt_requested": self.receipt_requested,
+            "receipt": self.receipt,
+        })
+    }
+}
+
+/// What a sender should know if the peer may not get everything it asked for.
+/// `peer_has_contract` is that of [`AgentResponse::Sent`].
+pub fn contract_warning(
+    peer_has_contract: Option<bool>,
+    is_reply: bool,
+    wants_receipt: bool,
+) -> Option<String> {
+    let peer = match peer_has_contract {
+        Some(true) => return None,
+        Some(false) => "the peer does not understand the message contract",
+        None => "the peer is not known to understand the message contract",
+    };
+    let effect = match (is_reply, wants_receipt) {
+        (false, false) => return None,
+        (true, false) => "in_reply_to was not sent",
+        (false, true) => "a receipt may never come",
+        (true, true) => "in_reply_to was not sent, and a receipt may never come",
+    };
+    Some(format!("{peer}: {effect}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentReceipt {
+    pub status: ReceiptStatus,
+    /// Unix seconds, by the clock of the peer.
+    pub timestamp: u64,
 }
 
 /// One sender with undelivered messages, as reported by [`AgentOp::WaitInbox`]. Metadata only.
@@ -628,10 +915,34 @@ pub enum AgentResponse {
         /// `true` when delivered via an asynchronous `sealed-pq-v1` offline envelope.
         #[serde(default)]
         sealed: bool,
+        /// `None` from daemons that predate the message contract.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        /// Whether the peer understands the message contract. `None` if we cannot tell yet.
+        /// Unless it is `Some(true)`, `in_reply_to` was not sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_has_contract: Option<bool>,
     },
 
     Received {
         messages: Vec<DaemonInboxMessage>,
+    },
+
+    Completed {
+        message_id: MessageId,
+        /// It was completed before, and nothing was done now.
+        already_completed: bool,
+        receipt: ReceiptAction,
+    },
+
+    Nacked {
+        message_id: MessageId,
+        /// It was delivered too often and waits among the dead letters.
+        dead_letter: bool,
+    },
+
+    MessageStatus {
+        messages: Vec<SentMessage>,
     },
 
     Inbox {
@@ -678,6 +989,11 @@ pub enum AgentResponse {
 
     CardSigned {
         card_json: String,
+    },
+
+    /// Answer to [`AgentOp::Lifecycle`]: the state after the step.
+    Lifecycle {
+        state: Box<LifecycleState>,
     },
 
     WebvhUpdated {

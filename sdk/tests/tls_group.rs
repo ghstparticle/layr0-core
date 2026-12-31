@@ -12,139 +12,17 @@
 
 use std::sync::Arc;
 
-use ed25519_dalek::{Signer, SigningKey};
 use layr0_sdk::{install_pq_tls_provider, pq_tls_client_config};
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{NamedGroup, RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-// --- Minimal DER encoder for an ephemeral self-signed Ed25519 X.509 v3 cert ---
-
-fn der_len(len: usize) -> Vec<u8> {
-    if len < 0x80 {
-        vec![len as u8]
-    } else if len <= 0xFF {
-        vec![0x81, len as u8]
-    } else {
-        vec![0x82, (len >> 8) as u8, (len & 0xFF) as u8]
-    }
-}
-
-fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 3 + content.len());
-    out.push(tag);
-    out.extend_from_slice(&der_len(content.len()));
-    out.extend_from_slice(content);
-    out
-}
-
-fn der_seq(items: &[&[u8]]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for item in items {
-        body.extend_from_slice(item);
-    }
-    der_tlv(0x30, &body)
-}
-
-fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(1 + bytes.len());
-    body.push(0x00); // zero unused bits
-    body.extend_from_slice(bytes);
-    der_tlv(0x03, &body)
-}
-
-/// Generate an ephemeral Ed25519 root CA + leaf certificate for `localhost`
-/// (with Subject Alternative Name `DNS:localhost`) and the leaf PKCS#8 v1 key.
-fn ephemeral_localhost_ed25519_cert() -> (
-    CertificateDer<'static>,
-    CertificateDer<'static>,
-    PrivateKeyDer<'static>,
-) {
-    let ca_key = SigningKey::generate(&mut rand::rngs::OsRng);
-    let leaf_key = SigningKey::generate(&mut rand::rngs::OsRng);
-
-    // OID 1.3.101.112 (id-Ed25519)
-    let ed25519_oid = der_tlv(0x06, &[0x2B, 0x65, 0x70]);
-    let alg_id = der_seq(&[&ed25519_oid]);
-
-    // PKCS#8 v1 PrivateKeyInfo for leaf key
-    let version_0 = der_tlv(0x02, &[0x00]);
-    let inner_seed = der_tlv(0x04, &leaf_key.to_bytes());
-    let pkcs8_key_octet = der_tlv(0x04, &inner_seed);
-    let pkcs8_der = der_seq(&[&version_0, &alg_id, &pkcs8_key_octet]);
-
-    let make_name = |cn: &[u8]| {
-        let cn_oid = der_tlv(0x06, &[0x55, 0x04, 0x03]);
-        let cn_val = der_tlv(0x0C, cn);
-        let atv = der_seq(&[&cn_oid, &cn_val]);
-        let rdn = der_tlv(0x31, &atv);
-        der_seq(&[&rdn])
-    };
-    let ca_name = make_name(b"layr0-test-ca");
-    let leaf_name = make_name(b"localhost");
-
-    let x509_v3 = der_tlv(0xA0, &der_tlv(0x02, &[0x02])); // v3
-    let not_before = der_tlv(0x18, b"20200101000000Z");
-    let not_after = der_tlv(0x18, b"20991231235959Z");
-    let validity = der_seq(&[&not_before, &not_after]);
-
-    // 1. Self-signed CA certificate (BasicConstraints CA=true)
-    let ca_serial = der_tlv(0x02, &[0x01]);
-    let ca_spki = der_seq(&[&alg_id, &der_bit_string(&ca_key.verifying_key().to_bytes())]);
-    let bc_oid = der_tlv(0x06, &[0x55, 0x1D, 0x13]);
-    let bc_crit = der_tlv(0x01, &[0xFF]);
-    let bc_true_val = der_tlv(0x04, &der_seq(&[&der_tlv(0x01, &[0xFF])]));
-    let ca_bc_ext = der_seq(&[&bc_oid, &bc_crit, &bc_true_val]);
-    let ca_exts = der_tlv(0xA3, &der_seq(&[&ca_bc_ext]));
-    let ca_tbs = der_seq(&[
-        &x509_v3, &ca_serial, &alg_id, &ca_name, &validity, &ca_name, &ca_spki, &ca_exts,
-    ]);
-    let ca_sig = ca_key.sign(&ca_tbs);
-    let ca_cert = CertificateDer::from(der_seq(&[
-        &ca_tbs,
-        &alg_id,
-        &der_bit_string(&ca_sig.to_bytes()),
-    ]));
-
-    // 2. End-entity leaf certificate signed by CA (BasicConstraints CA=false, SAN=DNS:localhost)
-    let leaf_serial = der_tlv(0x02, &[0x02]);
-    let leaf_spki = der_seq(&[
-        &alg_id,
-        &der_bit_string(&leaf_key.verifying_key().to_bytes()),
-    ]);
-    let bc_false_val = der_tlv(0x04, &der_seq(&[])); // default cA=FALSE
-    let leaf_bc_ext = der_seq(&[&bc_oid, &bc_crit, &bc_false_val]);
-    let san_oid = der_tlv(0x06, &[0x55, 0x1D, 0x11]);
-    let dns_localhost = der_tlv(0x82, b"localhost");
-    let san_val = der_tlv(0x04, &der_seq(&[&dns_localhost]));
-    let san_ext = der_seq(&[&san_oid, &san_val]);
-    let leaf_exts = der_tlv(0xA3, &der_seq(&[&leaf_bc_ext, &san_ext]));
-    let leaf_tbs = der_seq(&[
-        &x509_v3,
-        &leaf_serial,
-        &alg_id,
-        &ca_name,
-        &validity,
-        &leaf_name,
-        &leaf_spki,
-        &leaf_exts,
-    ]);
-    let leaf_sig = ca_key.sign(&leaf_tbs);
-    let leaf_cert = CertificateDer::from(der_seq(&[
-        &leaf_tbs,
-        &alg_id,
-        &der_bit_string(&leaf_sig.to_bytes()),
-    ]));
-
-    (
-        ca_cert,
-        leaf_cert,
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
-    )
-}
+#[path = "support/test_ca.rs"]
+mod test_ca;
+use test_ca::TestCa;
 
 fn server_config_with_groups(
     cert: CertificateDer<'static>,
@@ -165,7 +43,9 @@ fn server_config_with_groups(
 #[tokio::test]
 async fn sdk_client_handshakes_with_x25519mlkem768_only_server() {
     install_pq_tls_provider();
-    let (ca_cert, leaf_cert, key) = ephemeral_localhost_ed25519_cert();
+    let ca = TestCa::new();
+    let ca_cert = ca.cert.clone();
+    let (leaf_cert, key) = ca.issue("localhost");
     let server_cfg =
         server_config_with_groups(leaf_cert, key, vec![aws_lc_rs::kx_group::X25519MLKEM768]);
     let acceptor = TlsAcceptor::from(server_cfg);
@@ -249,7 +129,9 @@ async fn sdk_client_handshakes_with_x25519mlkem768_only_server() {
 #[tokio::test]
 async fn sdk_client_negotiates_x25519mlkem768_against_dual_group_server() {
     install_pq_tls_provider();
-    let (ca_cert, leaf_cert, key) = ephemeral_localhost_ed25519_cert();
+    let ca = TestCa::new();
+    let ca_cert = ca.cert.clone();
+    let (leaf_cert, key) = ca.issue("localhost");
     // Place classical X25519 FIRST on the server so negotiating X25519MLKEM768
     // genuinely proves the SDK client prefers PQ over classical.
     let server_cfg = server_config_with_groups(

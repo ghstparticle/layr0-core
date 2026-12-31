@@ -102,8 +102,27 @@ pub fn create_initial_entry(
     portable: bool,
     witness: Option<WitnessParameter>,
 ) -> Result<(String, WebvhLogEntry, String)> {
+    create_initial_entry_with_hashes(
+        state_with_scid_placeholder,
+        initial_update_key,
+        &[next_update_key.next_key_hash()],
+        version_time,
+        portable,
+        witness,
+    )
+}
+
+/// [`create_initial_entry`], committing to several keys. Any one of `next_key_hashes` may sign
+/// the next entry, so an offline recovery key can be committed next to the operational one.
+pub fn create_initial_entry_with_hashes(
+    state_with_scid_placeholder: &Value,
+    initial_update_key: PreRotatedUpdateKey,
+    next_key_hashes: &[String],
+    version_time: &str,
+    portable: bool,
+    witness: Option<WitnessParameter>,
+) -> Result<(String, WebvhLogEntry, String)> {
     let update_mk = initial_update_key.multikey();
-    let next_hash = next_update_key.next_key_hash();
 
     let witness_val = witness
         .map(|w| {
@@ -117,7 +136,7 @@ pub fn create_initial_entry(
         method: Some(WEBVH_METHOD_V1.to_string()),
         scid: Some(SCID_PLACEHOLDER.to_string()),
         update_keys: Some(vec![update_mk.clone()]),
-        next_key_hashes: Some(vec![next_hash.clone()]),
+        next_key_hashes: Some(next_key_hashes.to_vec()),
         witness: witness_val.clone(),
         watchers: None,
         portable: Some(portable),
@@ -146,7 +165,7 @@ pub fn create_initial_entry(
         method: Some(WEBVH_METHOD_V1.to_string()),
         scid: Some(scid.clone()),
         update_keys: Some(vec![update_mk]),
-        next_key_hashes: Some(vec![next_hash]),
+        next_key_hashes: Some(next_key_hashes.to_vec()),
         witness: witness_val,
         watchers: None,
         portable: Some(portable),
@@ -164,7 +183,7 @@ pub fn create_initial_entry(
     let entry_hash = compute_jcs_entry_hash(&entry_for_hash)?;
     let version_id = format!("1-{entry_hash}");
 
-    // 4. Sign the entry (with final `versionId`, without `proof`) using single-use `eddsa-jcs-2022`.
+    // 4. Sign the entry (with final `versionId`, without `proof`) using the single-use update key.
     let entry_for_sign = json!({
         "versionId": version_id,
         "versionTime": version_time,
@@ -200,6 +219,65 @@ pub fn create_update_entry(
     next_update_key: &PreRotatedUpdateKey,
     version_time: &str,
 ) -> Result<WebvhLogEntry> {
+    create_update_entry_with_hashes(
+        prev_version_id,
+        new_state,
+        current_update_key,
+        &[next_update_key.next_key_hash()],
+        version_time,
+    )
+}
+
+/// [`create_update_entry`], committing to several keys. Any one of `next_key_hashes` may sign
+/// the next entry.
+pub fn create_update_entry_with_hashes(
+    prev_version_id: &str,
+    new_state: &Value,
+    current_update_key: PreRotatedUpdateKey,
+    next_key_hashes: &[String],
+    version_time: &str,
+) -> Result<WebvhLogEntry> {
+    if next_key_hashes.is_empty() {
+        return Err(SdkError::Serialization(
+            "an update entry must commit to at least one next key".into(),
+        ));
+    }
+    build_next_entry(
+        prev_version_id,
+        new_state,
+        current_update_key,
+        next_key_hashes,
+        None,
+        version_time,
+    )
+}
+
+/// Build the entry that permanently deactivates the DID: `deactivated: true` and no further
+/// update keys. [`verify_did_log`](crate::webvh::verify_did_log) accepts no entry after it.
+pub fn create_deactivation_entry(
+    prev_version_id: &str,
+    final_state: &Value,
+    current_update_key: PreRotatedUpdateKey,
+    version_time: &str,
+) -> Result<WebvhLogEntry> {
+    build_next_entry(
+        prev_version_id,
+        final_state,
+        current_update_key,
+        &[],
+        Some(true),
+        version_time,
+    )
+}
+
+fn build_next_entry(
+    prev_version_id: &str,
+    new_state: &Value,
+    current_update_key: PreRotatedUpdateKey,
+    next_key_hashes: &[String],
+    deactivated: Option<bool>,
+    version_time: &str,
+) -> Result<WebvhLogEntry> {
     let prev_num: u64 = prev_version_id
         .split_once('-')
         .and_then(|(n, _)| n.parse().ok())
@@ -214,11 +292,11 @@ pub fn create_update_entry(
         method: None,
         scid: None,
         update_keys: Some(vec![current_update_key.multikey()]),
-        next_key_hashes: Some(vec![next_update_key.next_key_hash()]),
+        next_key_hashes: Some(next_key_hashes.to_vec()),
         witness: None,
         watchers: None,
         portable: None,
-        deactivated: None,
+        deactivated,
         ttl: None,
     };
 

@@ -1,6 +1,5 @@
-# Submit as plugin-catalog/layr0.yaml in NousResearch/hermes-agent. Before that, replace `sha` with a commit of the
-# public repository that contains packaging/hermes. The zeros are a placeholder: no such commit exists, so an install
-# fails.
+# Submit as plugin-catalog/layr0.yaml in NousResearch/hermes-agent. Keep `sha` pinned to the tagged commit of
+# ghstparticle/layr0-core matching `version` (which contains packaging/hermes).
 name: layr0
 title: Layr0
 repo: https://github.com/ghstparticle/layr0-core

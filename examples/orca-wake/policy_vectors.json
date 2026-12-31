@@ -269,7 +269,7 @@
     },
     {
       "name": "every key with its right type",
-      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_uids = [501]\nallowed_gids = [20]\noperator_uids = [0, 4294967295]\nallowed_cmd_prefixes = [\"/email/\"]\nallowed_audiences = []\nmax_ttl_secs = 60\nbound_from = \"a@example.com\"\nallowed_mailboxes = [\"a@example.com\"]\nmultimail_service_did = \"did:key:z6MkOther\"\nallowed_http_hosts = [\"*\"]\nallowed_relay_urls = []\napproval_timeout_secs = 30\nallow_sealed_fallback = false\ntrusted_owner_roots = []\nallow_inline_did_logs = false\n",
+      "toml": "peer_mode = \"allowlist\"\nallowed_peers = [\"PEER\"]\nallowed_uids = [501]\nallowed_gids = [20]\noperator_uids = [0, 4294967295]\nallowed_cmd_prefixes = [\"/email/\"]\nallowed_audiences = []\nmax_ttl_secs = 60\nbound_from = \"a@example.com\"\nallowed_mailboxes = [\"a@example.com\"]\nmultimail_service_did = \"did:key:z6MkOther\"\nallowed_http_hosts = [\"*\"]\nallowed_relay_urls = []\nallow_private_dns_endpoints = [\"relay.example.com\"]\nhttps_proxy = \"http://proxy.example.com:3128\"\napproval_timeout_secs = 30\nallow_sealed_fallback = false\ntrusted_owner_roots = []\nallow_inline_did_logs = false\n",
       "admitted": true,
       "trust_withheld": false
     },

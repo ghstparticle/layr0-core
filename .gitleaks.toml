@@ -1,46 +1,271 @@
+# The first version with allowlists that target single rules.
+minVersion = "v8.25.0"
+
 # Without this, a custom config replaces gitleaks' built-in rules and the scan
 # detects nothing.
 [extend]
 useDefault = true
 
-# Audited non-secrets. Each entry is anchored to the whole detected value, so it
-# never hides a different value on the same line or in the same file. Do not add
-# path entries: a real credential in a test file must still be reported.
-[allowlist]
-description = "Public identifiers and published or synthetic test values"
+# Audited non-secrets. Every entry names the exact file AND the exact detected
+# value, and applies only to `generic-api-key`. A different value in the same
+# file, or the same value in another file, is still reported.
+# scripts/tests/test_gitleaks_config.py rejects anything looser. Never add a real
+# credential here: revoke it instead.
+
+[[allowlists]]
+description = "Public did:key from the did:key method specification, used as the example DID"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^README\.md$''',
+  '''^mcp/README\.md$''',
+  '''^mcp/docs/agent-guide\.md$''',
+  '''^mcp/docs/operator-guide\.md$''',
+  '''^relay/src/did_resolver\.rs$''',
+  '''^relay/tests/relay_e2e_security\.rs$''',
+  '''^src/identity/keypair\.rs$''',
+]
+regexTarget = "secret"
 regexes = [
-  # Complete Ed25519 did:key identifier: a public key (multicodec 0xed01).
-  '''^z6Mk[1-9A-HJ-NP-Za-km-z]{44}$''',
-  # The same kind of identifier, wrapped by the terminal in the demo recording.
+  '''^z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK$''',
+]
+
+[[allowlists]]
+description = "Public did:key of the example peer in the MCP guides"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^mcp/README\.md$''',
+  '''^mcp/docs/agent-guide\.md$''',
+  '''^mcp/docs/operator-guide\.md$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkpM4nc8KaK6JnuoFjPPQVjnRCuEEFQUYAhnKhVkse9FeX$''',
+]
+
+[[allowlists]]
+description = "Public did:key identifiers of the two reserved end-to-end test inboxes"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^sdk/examples/reserved_inbox_preflight\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkmE8BnQT1FHGv6FyoRtLWNPTRZQp1V1HyyZ1QL3WbFRct$''',
+  '''^z6MkoHtQk7HaDRqbpfjVJthuBNoAssmniTAM1rfM8UPoFqpd$''',
+]
+
+[[allowlists]]
+description = "Public did:key witness identifiers in the did:webvh specification vectors"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^sdk/tests/webvh_spec_vectors\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6Mkkc51mg2vpQzKWAbWQZupeGYhowaBjYkmvcKMTqteqHB4$''',
+  '''^z6MkuDdJdKLCgwZuQuEi9xG6LVgJJ9Tebr74CXPYPSumqgJs$''',
+  '''^z6MkoSWmQyp4fTk4ZQy4KUsss9dFX51XfEUzKKKj1J1JUsrF$''',
+]
+
+[[allowlists]]
+description = "Public did:key in the demo recording, cut short by terminal wrapping"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^demo/layr0-reference-agent\.cast$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^z6MkoHtQk7HaDRqbpfjVJthuBNoAssmn$''',
+]
 
-  # Made-up did:key identifiers in tests.
-  '''^z6MkAlicePinnedV2$''',
-  '''^zSpoofedLayr0$''',
+[[allowlists]]
+description = "Public did:key in a did:webvh fuzz seed"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^stress/fuzz/corpus/r_webvh_log/alias_and_rotation$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MktTWUswpS4uJPCUBs25moTug1se51xq2AsbosDZRiLc7C$''',
+]
 
-  # Mutated did:key identifiers in the fuzz corpus.
+[[allowlists]]
+description = "Public did:key of the witness in a did:webvh fuzz seed"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^stress/fuzz/corpus/r_webvh_log/witnessed$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkkBVL2VBgsBTuF5PCbd2J9eK8LyhG2pLvsx8HyeqW8ncD$''',
+]
+
+[[allowlists]]
+description = "did:key text mutated by the fuzzer"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^stress/fuzz/corpus/r_signed_ucan/1b3eb977870dd261b8eead692cc64a3c920610fa$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^z3MkehRgf7yJb$''',
+]
+
+[[allowlists]]
+description = "did:key text mutated by the fuzzer"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^stress/fuzz/corpus/r_signed_ucan/87e5eb2cab8e5b22dbb8d2bdd4e3d8943316149f$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^z6MkehRgf7AuyJbgaGfGfYsAdoA$''',
-  '''^z6MkehRgf7yJdgaGfYsdo/sKBEdP3dj2CYhowcdQjqSJgvVdcaud$''',
+]
+
+[[allowlists]]
+description = "did:key text mutated by the fuzzer"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^stress/fuzz/corpus/r_signed_ucan/bc4ab1b23bc670004913ce058c4ac81ffc117183$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^z7Mke7yJGfYsdoAYhowQdcjqSvuacVgJsKdBPke/$''',
+]
 
-  # Published C2SP httpsig-pq v1.0.1 conformance seed.
+[[allowlists]]
+description = "did:key text mutated by the fuzzer"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^stress/fuzz/corpus/r_signed_ucan/e50076ffa0ef8d6fa93d121304f5efcf64c170fd$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkehRgf7yJdgaGfYsdo/sKBEdP3dj2CYhowcdQjqSJgvVdcaud$''',
+]
+
+[[allowlists]]
+description = "Made-up did:key in the downgrade test"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^tests/downgrade\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkAlicePinnedV2$''',
+]
+
+[[allowlists]]
+description = "Made-up did:key in the header-spoofing test"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^layr0/tests/ops_policy\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^zSpoofedLayr0$''',
+]
+
+[[allowlists]]
+description = "Made-up did:key identifiers in former unit tests, now only in git history"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^mcp/src/tools\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkGraduateTestPeer$''',
+  '''^z6MkUnknownPeerTestDID$''',
+]
+
+[[allowlists]]
+description = "Made-up did:key and base64 of the text 'different-key', now only in git history"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^reference-agent/src/lib\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z6MkABCDEFGHIJ1234567890$''',
+  '''^ZGlmZmVyZW50LWtleQ==$''',
+]
+
+[[allowlists]]
+description = "Published seed of the C2SP httpsig-pq v1.0.1 conformance vector"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^tests/golden/c2sp_httpsig_pq_mldsa65\.json$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^40342eccce31032955f04c14256fa8cb6b6269bdc22d6ee62fd00d9338759773$''',
+]
 
-  # Expected outputs in tests/golden/handshake_v2_transcript.json, derived from
-  # the fixed seeds in that file.
+[[allowlists]]
+description = "Expected outputs derived from the one-byte toy seeds in the same file"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^tests/golden/handshake_v2_transcript\.json$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^ed2dbcf6f4e95cf3e80faf7e270b613815968c61bf520be44671778c1dae3d58$''',
   '''^43933d2a477b9265d07c0976980a95769c1b8851e16c3d68415efd558af5f2a4$''',
   '''^3c7dcff01453d2242e849680eccaad772fa749b502419ecf4266a2946c3f6156$''',
+]
 
-  # Code and prose, not values: a Rust type name and an algorithm name.
+[[allowlists]]
+description = "Rust type name, not a value"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^src/crypto/session\.rs$''',
+  '''^tests/pq_handshake\.rs$''',
+]
+regexTarget = "secret"
+regexes = [
   '''^V2HybridSecrets$''',
-  '''^ChaCha20-Poly1305$''',
+]
 
-  # Former test inputs, now only in git history, which CI also scans. The last is
-  # base64 of "different-key".
-  '''^z6MkABCDEFGHIJ1234567890$''',
-  '''^z6MkGraduateTestPeer$''',
-  '''^z6MkUnknownPeerTestDID$''',
-  '''^ZGlmZmVyZW50LWtleQ==$''',
+[[allowlists]]
+description = "Algorithm name in prose, not a value"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^CLAUDE\.md$''',
+  '''^CONTEXT\.md$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^ChaCha20-Poly1305$''',
+]
+
+[[allowlists]]
+description = "Public ML-DSA-65 did:key verificationMethod prefixes in golden test vectors, cut by gitleaks chunk boundary"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = [
+  '''^test-vectors/webvh-mldsa65-update-proofs\.json$''',
+]
+regexTarget = "secret"
+regexes = [
+  '''^z5FbUQa4xY94TBNLP9JBfg9bxRexgd7jH5Kora8qXreEP6f9pzc3XQh4yhTRE5JFNhyWnzxx12ev27zboxE33fh5aHd95CrK9DhY5MdCFUNPqwSn9knwKPZDasB3FSXwg4XbHPcErj63iCo3RUdzVGrqjZPJLeEXmtZSDcNbMk7KbaoyA2Ctn2yhH2CjhKzkLXVaE8hcwWTeJ1WAZHd7cDqdRvxux148PsCMk58NtUYf68bwRsDCK9TNkc2K4YUe3qMCogZo3tm4oLwQedwTNwJBbhxhUBBfUztG4HfJBboMVwzV5KmWLPQGbcQeHfayEZre8oZ6sv7gy1Psd3AJizEx1LANSwJUxjGxDyZu1gkdHg9MdjerVnoiyHWmJejKEEnMmJsx4atRyCGSExbwuKR5M3mqWNK484Li93T3h4BTNzq2meC35HExzFZuTieAqUh8oGMWvRAZdMvWuAdDiHwmiTioB6ZNojPkDzAHYDiKC88Ne3UR19P3PT9gPCxm2rYMYUJQf3tnjeE4RdVr3diCAm7Lp95hhoX4zMTFhFRcZ52a39GHQJ3jTChRwwHAcYb6NYHDXTYLuWCdqvJo3KsvEm5YR7jtXYj4bBRzQWjXajwzMSoL4uNuxt15LzuzcNywuMmnMLYtwwG1KDS2mqtjKzA8fXb5eHoRLizsfoQUnx3i4Yt32PXbrgvs4P6B37AsTXraXm4AU9RXSSTq1azScpwipGqg2cLxJ5A6XLNcDyRACDmJNP4uh6pNR7oE87a7KVVwMdZadmerUSKGQC7JFAWaCTs4FnvcuFjgmM76QpgurX7pbD7jcdMWMXcR21kNsmAmKsrGrM1ffueZfFVTGc8ZuRdPHEHY6uZ8KQco6qqq5WBrxGp6UXj4xophXMD2raviE8X7A6J8onQbcgFJsmQcGebmKk6vZaL1CipBiK4gTD33sgMdMhJeD6LZD6EFukafL88KQYx1bSi5Hd8gAq7M55sEfuLnLikAmMmio8AmAzGardSyL1mgvUWJ9JPisznw1ZYEYmg8Da1TqFPCYo6fBvRB4X2dQETP2AaCqn2EvEcUMKNVgK3ku5vfrc8n9H4JWURkBGNML3uW7qUofQhkDYe6ZJBRkmHT1wX7kmrogrR176CCWhTDFPCzkwbRuKxTjt8H1snEt5fMqAWJLZFUXKhEb6gp1i3m3EEcAgdxoYCc9YWHBrJ2zFVPmQ7oCn3zML7doSNkt$''',
+  '''^z5Fbnw7GvG1hso1zqiLdNBnyJdTrWwbMzwW9aDuG2wqSduPBQVVHh9b3d59EQV5MdWQTXmKuPnTA2Dk4Q7JAcgoUjCoG1cSieW6hSy5T9URk84VDNfxxv6cd3Waaf71JnHmKpi6SwHGLRjQp4fPYvPxECY9BwrVzdh1VScApywkobizPcYHUwtmWa3uPgPece1SrwSB4h7pjRhB6deT8Xq3icuBhaasTha87Y3oVMEnbXukeNpxLjoVqt4JAMbCKxwyK7GZAqpd$''',
 ]

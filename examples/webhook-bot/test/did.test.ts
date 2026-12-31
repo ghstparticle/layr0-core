@@ -178,7 +178,7 @@ test("resolver: refuses redirects and oversized logs, and never follows either",
   });
   const big = resolver(async () => new Response(endless));
   await assert.rejects(big.dids.resolve(did), /too large/);
-  assert.ok(pulled < 10, "stopped reading early");
+  assert.ok(pulled <= 18, "stopped reading early");
 
   const good = resolver(async () => new Response(log));
   assert.equal((await good.dids.resolve(did)).keys.did, did);
@@ -202,4 +202,14 @@ test("resolver: caches keys for five minutes and failures for thirty seconds", a
   clock.now += 5 * 60_000;
   assert.equal((await dids.resolve(did)).cached, false);
   assert.equal(clock.fetches, 4);
+});
+
+test("did:webvh: verifies mldsa65-jcs-2026 golden negatives fail closed", async () => {
+  const vectors = JSON.parse(
+    readFileSync(`${import.meta.dirname}/../../../test-vectors/webvh-mldsa65-update-proofs.json`, "utf8"),
+  );
+  for (const neg of vectors.negatives) {
+    const jsonl = neg.entries.map((e: unknown) => JSON.stringify(e)).join("\n") + "\n";
+    await assert.rejects(verifyDidLog(neg.did, jsonl, vectors.now_unix_secs), neg.name);
+  }
 });

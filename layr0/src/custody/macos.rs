@@ -36,14 +36,11 @@ use layr0_core::identity::{MlDsa65PublicKey, MlDsa65Signature};
 use layr0_sdk::error::{Result as SdkResult, SdkError};
 use layr0_sdk::MlDsa65Signer;
 
-use crate::custody::CustodyError;
+use crate::custody::{CustodyError, MAX_KEYCHAIN_BLOB_LEN};
 
 /// Generous upper bound for CryptoKit `SecureEnclave.MLDSA65.PrivateKey.dataRepresentation`
 /// (measured 2,177 bytes on macOS 27.2.1 Apple Silicon).
 const MAX_SE_DATA_REP_LEN: usize = 8192;
-
-/// Maximum Keychain bundle blob size (32 KiB).
-const MAX_KEYCHAIN_BLOB_LEN: usize = 32 * 1024;
 
 /// Keychain service name for Layr0 agent custody items.
 pub const KEYCHAIN_SERVICE: &str = "dev.layr0.agent";
@@ -316,16 +313,16 @@ impl MlDsa65Signer for SecureEnclaveMlDsa65 {
 /// Store a secret blob in macOS Keychain (`AfterFirstUnlockThisDeviceOnly`).
 pub fn keychain_set(account: &str, data: &[u8]) -> Result<(), CustodyError> {
     if data.len() > MAX_KEYCHAIN_BLOB_LEN {
-        return Err(CustodyError::Keychain(format!(
+        return Err(CustodyError::Codec(format!(
             "keychain blob length {} exceeds cap {}",
             data.len(),
             MAX_KEYCHAIN_BLOB_LEN
         )));
     }
     let svc = CString::new(KEYCHAIN_SERVICE)
-        .map_err(|_| CustodyError::Keychain("invalid keychain service".into()))?;
+        .map_err(|_| CustodyError::Codec("invalid keychain service".into()))?;
     let acct = CString::new(account)
-        .map_err(|_| CustodyError::Keychain("invalid keychain account".into()))?;
+        .map_err(|_| CustodyError::Codec("invalid keychain account".into()))?;
     let rc = with_prompt_warning(|| unsafe {
         layr0_keychain_set(svc.as_ptr(), acct.as_ptr(), data.as_ptr(), data.len())
     });

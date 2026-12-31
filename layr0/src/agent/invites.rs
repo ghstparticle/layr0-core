@@ -22,6 +22,7 @@ use layr0_mcp::tools::{
     forget_trust_in, load_blocklist_at, resolve_peer_keys_with_evidence, stored_trust_level_in,
 };
 
+use super::contract::Outbound;
 use super::ops::{AgentResponse, InviteInfo, SecretString, WebvhLogBundle};
 use super::policy_edit::{PeerEdit, PolicyEditError};
 use super::relay_http::RelayClientError;
@@ -365,22 +366,23 @@ impl AgentDaemon {
         }
         let no_pins = serde_json::json!({});
         let insecure = self.allow_insecure_local_relay;
-        let keys = match resolve_peer_keys_with_evidence(&peer, &no_pins, insecure).await {
-            Ok(keys) => keys,
-            Err(e) => {
-                // The DID was deactivated or has no keys left. A peer that is still registered
-                // under its old keys is retired, as when `layr0 send` finds this out.
-                if let Some(log) = e.disabling_webvh_log {
-                    let log = WebvhLogBundle {
-                        did_jsonl: log.did_jsonl,
-                        witness_json: log.witness_json,
-                    };
-                    self.op_observe_webvh_log(creds, peer_did.clone(), log)
-                        .await;
+        let keys =
+            match resolve_peer_keys_with_evidence(&peer, &no_pins, insecure, &self.egress).await {
+                Ok(keys) => keys,
+                Err(e) => {
+                    // The DID was deactivated or has no keys left. A peer that is still registered
+                    // under its old keys is retired, as when `layr0 send` finds this out.
+                    if let Some(log) = e.disabling_webvh_log {
+                        let log = WebvhLogBundle {
+                            did_jsonl: log.did_jsonl,
+                            witness_json: log.witness_json,
+                        };
+                        self.op_observe_webvh_log(creds, peer_did.clone(), log)
+                            .await;
+                    }
+                    return refuse("peer_keys_unavailable", e.message);
                 }
-                return refuse("peer_keys_unavailable", e.message);
-            }
-        };
+            };
         if keys.mlkem768_b64.is_none() {
             return refuse(
                 "missing_peer_mlkem768_key",
@@ -413,7 +415,12 @@ impl AgentDaemon {
         }
         let payload = pair_accept_payload(&token);
         match self
-            .op_send(creds, peer_did.clone(), &payload, Some(true))
+            .op_send(
+                creds,
+                peer_did.clone(),
+                Outbound::plain(&payload),
+                Some(true),
+            )
             .await
         {
             AgentResponse::Sent { .. } => {
@@ -535,9 +542,9 @@ impl AgentDaemon {
     }
 
     /// An unreadable blocklist blocks everyone here.
-    fn is_blocklisted(&self, did: &str) -> bool {
+    pub(super) fn is_blocklisted(&self, did: &str) -> bool {
         self.read_blocklisted(did).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "refusing invites because the blocklist is unreadable");
+            tracing::warn!(error = %e, "treating everyone as blocked because the blocklist is unreadable");
             true
         })
     }

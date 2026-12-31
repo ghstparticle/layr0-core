@@ -17,18 +17,26 @@
 
 pub mod approval_nonce;
 pub mod audit;
+mod contract;
 mod inbox;
+pub mod inbox_store;
 pub mod invites;
+pub mod ipc_token;
+mod lifecycle;
+mod message_ledger;
 pub mod ops;
 pub mod owner_auth;
 mod peers;
 pub mod policy;
 pub mod policy_edit;
+pub mod profiles;
 pub mod relay_http;
 mod relay_ws;
 pub mod sealed_replay;
 pub mod socket;
 pub mod webvh_tips;
+
+pub(crate) use lifecycle::inspect as inspect_identity;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -61,6 +69,7 @@ use layr0_core::crypto::session::SessionAction;
 use layr0_core::error::ProofNetError;
 use layr0_core::identity::fingerprint::Fingerprint;
 use layr0_core::identity::MlDsa65PublicKey;
+use layr0_core::message::contract::MessageId;
 use layr0_core::message::fragment::{FRAGMENT_IDLE_TIMEOUT, MAX_ASSEMBLY_LIFETIME};
 use layr0_core::protocol::wire::{
     CookieChallengePacket, HandshakeInitPQ, TypeSixHeader, WireDecode, WireEncode,
@@ -79,20 +88,24 @@ use layr0_sdk::delegation_v1::{
     MAX_PARENT_CANDIDATES_V1,
 };
 use layr0_sdk::delegation_v2::{parse_proof_multihash, DelegationV2Payload, PolicyPredicate};
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HEADER_LAYR0_SESSION, HTTPSIG_MAX_REQUEST_TTL_SECS};
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
 use layr0_sdk::standalone::UDP_FRAGMENT_BUDGET;
 use layr0_sdk::webvh::resolve::MAX_LOG_ENTRIES as MAX_WEBVH_LOG_ENTRIES;
 use layr0_sdk::webvh::scid::validate_sha256_multihash_b58;
 use layr0_sdk::webvh::{
-    fetch_verified_did_log as sdk_fetch_verified_did_log,
-    fetch_verified_did_log_with_timeout as sdk_fetch_verified_did_log_with_timeout, verify_did_log,
-    DidLogFetchError, ParsedWebvhDid, VerifiedDidLog,
+    fetch_verified_did_log_with_egress, verify_did_log, DidLogFetchError, ParsedWebvhDid,
+    VerifiedDidLog, DID_LOG_FETCH_TIMEOUT,
 };
 use layr0_sdk::ValidatedPeerDid;
 
 use crate::agent::approval_nonce::{ApprovalNonceError, ApprovalNonceStore};
 use crate::agent::audit::AuditLog;
+use crate::agent::contract::{Outbound, Unframed};
+use crate::agent::inbox_store::InboxStore;
+use crate::agent::ipc_token::IpcToken;
+use crate::agent::message_ledger::MessageLedger;
 use crate::agent::ops::{
     AgentOp, AgentResponse, DaemonInboxMessage, WebvhLogBundle, WebvhUpdateAction,
 };
@@ -116,7 +129,7 @@ use crate::agent::relay_ws::{
 pub use crate::agent::relay_ws::{DEFAULT_RELAY_WS_RECONCILE_SECS, MAX_RELAY_WS_RECONCILE_SECS};
 use crate::agent::sealed_replay::{SealedReplayCache, SealedReplayError};
 use crate::agent::socket::{
-    extract_peer_credentials, read_cbor_frame, write_cbor_frame, PeerCredentials,
+    extract_peer_credentials, read_request_frame, write_cbor_frame, PeerCredentials,
 };
 use crate::agent::webvh_tips::{TipUpdateOptions, WebvhTipError, WebvhTipStore};
 use crate::custody::{
@@ -148,6 +161,17 @@ pub const DEFAULT_RELAY_ACTIVE_WINDOW: Duration = Duration::from_secs(30);
 const MAX_INBOUND_QUEUE: usize = 4096;
 /// Maximum tracked unknown-sender `session_setup` message IDs before dropping excess immediately.
 const MAX_UNREGISTERED_SETUP_STRIKES: usize = 2048;
+/// Least time between two fetches of a pinned peer's DID log that a key mismatch sets off. A
+/// message that arrives in between stays on the relay and is judged after the next fetch.
+const PINNED_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+/// How long a `0x07` that needs an unreachable DID log stays on the relay. By then the sender has
+/// long since started another handshake.
+const DEFERRED_SETUP_TTL: Duration = Duration::from_secs(600);
+/// How often to look for peers with a live session whose DID log is due for another look.
+const LIVE_PEER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a session made with a replaced X25519 key still decrypts. A session does not live
+/// longer than this anyway.
+const SESSION_DRAIN_WINDOW: Duration = Duration::from_secs(180);
 /// Number of poll cycles before an unregistered sender's `session_setup` is dropped & ACKed.
 const UNREGISTERED_SETUP_DROP_THRESHOLD: u8 = 2;
 /// Maximum pages traversed per relay poll pass when paginating with `after_id` (P1).
@@ -267,8 +291,8 @@ pub struct PersistedPinEntry {
     pub min_wire: u16,
 }
 
-/// Maximum size of a `did.jsonl` or `did-witness.json` payload accepted in `WebvhLogBundle`.
-const MAX_RPC_WEBVH_LOG_BYTES: usize = 256 * 1024;
+/// Maximum size of a `did.jsonl` or `did-witness.json` payload accepted in `WebvhLogBundle` (`1 MiB`).
+const MAX_RPC_WEBVH_LOG_BYTES: usize = layr0_sdk::webvh::MAX_DID_LOG_BYTES;
 /// Maximum non-empty entries accepted in a `did.jsonl` supplied over RPC.
 const MAX_RPC_WEBVH_LOG_ENTRIES: usize = 100;
 
@@ -435,6 +459,9 @@ pub struct AgentDaemonConfig {
     pub trusted_owner_roots: Vec<String>,
     /// Time source for peer leases and invites.
     pub clock: Clock,
+    /// When set, every request on `agent.sock` must carry this token, and `operator.sock` serves
+    /// only operator operations and `Status`.
+    pub ipc_token: Option<IpcToken>,
 }
 
 /// Time source for peer leases and invites, in Unix seconds. Tests replace it to pass an expiry
@@ -491,6 +518,7 @@ impl AgentDaemonConfig {
             relay_ws_ping_interval: DEFAULT_RELAY_WS_PING_INTERVAL,
             trusted_owner_roots: Vec::new(),
             clock: Clock::default(),
+            ipc_token: None,
         }
     }
 }
@@ -534,6 +562,18 @@ struct SealedTransientStrike {
     witness_cooldown: bool,
 }
 
+/// What a fetch of a pinned peer's DID log, set off by a key mismatch, established.
+#[derive(Clone)]
+enum PeerRefresh {
+    /// The log is valid and never moved backwards. These are its ML-DSA-65 keys, and the peer book
+    /// follows it.
+    Current(Vec<MlDsa65PublicKey>),
+    /// The DID is deactivated, or its log is invalid, forked, or rolled back.
+    Rejected(&'static str),
+    /// The log could not be read now. Nothing is known, so nothing may be dropped.
+    Later,
+}
+
 enum SenderKeyResolution {
     /// Verified ML-DSA-65 signing keys plus optional `versionId` history to durably pin into
     /// `webvh_tips.cbor` once the envelope's signature verifies.
@@ -551,6 +591,50 @@ enum SenderKeyResolution {
     /// so rapid client polling during brief outages never discards valid sealed mail.
     TransientWitnessUnavailable,
     DeferredBudget,
+}
+
+enum SealedSenderError {
+    /// None of the sender's keys made the signature.
+    WrongKey,
+    Refused(&'static str),
+}
+
+impl SealedSenderError {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::WrongKey => "sealed_pq_v1 signature verification failed",
+            Self::Refused(reason) => reason,
+        }
+    }
+}
+
+fn verify_sealed_sender(
+    sealed: &SealedEnvelopeV1,
+    self_did: &str,
+    keys: &[MlDsa65PublicKey],
+    now: u64,
+) -> Result<(), SealedSenderError> {
+    for pk in keys {
+        match sealed.verify_header_and_signature(self_did, Some(&sealed.sender_did), pk, now) {
+            Ok(()) => return Ok(()),
+            // These do not depend on the key.
+            Err(ProofNetError::SealedEnvelopeExpired { .. }) => {
+                return Err(SealedSenderError::Refused("sealed_pq_v1 envelope expired"));
+            }
+            Err(ProofNetError::SealedEnvelopeNotYetValid { .. }) => {
+                return Err(SealedSenderError::Refused(
+                    "sealed_pq_v1 envelope issued in the future",
+                ));
+            }
+            Err(ProofNetError::SealedEnvelopeInvalid(_)) => {
+                return Err(SealedSenderError::Refused(
+                    "sealed_pq_v1 header validation failed",
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    Err(SealedSenderError::WrongKey)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -604,11 +688,16 @@ enum SealedOutcome {
 }
 
 struct StagedSealedEnvelope {
+    key: StagedKey,
+    /// `None` for a receipt, which does not go to the inbox.
+    unframed: Option<Unframed>,
+}
+
+struct StagedKey {
     relay_id: String,
     sender_did: String,
     msg_id: [u8; 16],
     exp: u64,
-    msg: DaemonInboxMessage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -924,6 +1013,9 @@ struct PollDidFetchState {
     reserved_dids: HashSet<String>,
     /// True once the sealed page scan reached the end of the relay inbox (not truncated early).
     scanned_to_end: bool,
+    /// Pinned peers whose log was fetched after the current page of the inbox. Every message on
+    /// that page is older than the fetch, so one answer holds for all of them.
+    page_refreshes: HashMap<String, PeerRefresh>,
 }
 
 impl PollDidFetchState {
@@ -936,6 +1028,7 @@ impl PollDidFetchState {
             reserved_order,
             reserved_dids,
             scanned_to_end: false,
+            page_refreshes: HashMap::new(),
         }
     }
 
@@ -1094,6 +1187,8 @@ pub struct AgentDaemon {
     listen_addr: SocketAddr,
     /// Settings fixed at startup. Its peer settings are emptied: `peer_policy` holds those.
     policy: PolicyConfig,
+    /// From `policy`, validated at startup.
+    egress: EgressPolicy,
     /// `peer_mode`, `allowed_peers`, and `peer_leases` in force. Use [`AgentDaemon::evaluate_peer`].
     peer_policy: parking_lot::RwLock<PolicyConfig>,
     /// Held while `peer_policy` is read from disk and installed, so that an older read can never
@@ -1104,6 +1199,7 @@ pub struct AgentDaemon {
     invites: Mutex<invites::InviteStore>,
     invite_sweep: Mutex<invites::InviteSweep>,
     clock: Clock,
+    ipc_token: Option<IpcToken>,
     approvals: ApprovalRegistry,
     audit: AuditLog,
     daemon_uid: u32,
@@ -1160,7 +1256,15 @@ pub struct AgentDaemon {
     peers_by_did: Mutex<HashMap<String, PeerBookEntry>>,
     did_by_peer_id: Mutex<HashMap<u32, String>>,
     next_peer_id: AtomicU32,
-    inbound_queue: Mutex<VecDeque<DaemonInboxMessage>>,
+    /// Lock ordering: before `sealed_replay` and `message_ledger`.
+    inbound_queue: Mutex<InboxStore>,
+    message_ledger: Mutex<MessageLedger>,
+    /// A message from the relay that could not be written yet. Lock ordering: before
+    /// `inbound_queue`.
+    unstored_message: Mutex<Option<contract::UnstoredMessage>>,
+    received_receipts: Mutex<contract::ReceivedReceipts>,
+    /// Wakes the task that verifies and sends receipts.
+    receipt_notify: Notify,
     inbox_tracker: Mutex<inbox::InboxTracker>,
     inbox_notify: Notify,
     handshake_notify: Notify,
@@ -1170,7 +1274,16 @@ pub struct AgentDaemon {
     socket_path: PathBuf,
     operator_socket_path: PathBuf,
     tick_interval: Duration,
-    x25519_secret_bytes: Zeroizing<[u8; 32]>,
+    /// Written only while `peers_by_did` is locked, together with the hint keys derived from it.
+    x25519_secret_bytes: parking_lot::RwLock<Zeroizing<[u8; 32]>>,
+    /// When each pinned peer's DID log was last fetched because of a message, and the outcome.
+    pinned_refreshes: Mutex<HashMap<String, (Instant, PeerRefresh)>>,
+    /// `0x07` envelopes waiting for a DID log, and since when.
+    deferred_setups: Mutex<HashMap<String, Instant>>,
+    /// Peers to handshake with again after our own X25519 key changed.
+    rehandshakes: Mutex<Vec<(String, PeerId)>>,
+    /// The DID is deactivated and the keys are gone. Set once, never cleared.
+    revoked: AtomicBool,
 }
 
 impl AgentDaemon {
@@ -1206,6 +1319,9 @@ impl AgentDaemon {
         policy
             .validate_disjoint_uids(daemon_uid)
             .map_err(CustodyError::Codec)?;
+        let egress = policy
+            .egress_policy()
+            .map_err(|e| CustodyError::Codec(format!("invalid policy.toml: {e}")))?;
 
         let operator_secret = if policy.has_isolated_operator(daemon_uid) {
             None
@@ -1227,6 +1343,7 @@ impl AgentDaemon {
                 identity.did()
             )));
         }
+        lifecycle::warn_if_pending(&config.state_dir);
         let x25519_for_sm = identity.clone_x25519_for_session_manager()?;
         let x25519_secret_bytes = Zeroizing::new(
             BASE64_STANDARD
@@ -1237,6 +1354,12 @@ impl AgentDaemon {
         );
 
         let session_manager = SessionManager::with_require_pq(x25519_for_sm, config.require_pq);
+        session_manager.set_message_contract(true);
+        let message_ledger = MessageLedger::load(&config.state_dir, identity.did().to_string());
+        let mut inbox_store =
+            InboxStore::load(config.state_dir.join("inbox"), identity.did().to_string());
+        // A crash may have come between recording a completion and deleting the message.
+        inbox_store.drop_completed(|id, from| message_ledger.is_done(id, Some(from)));
         let restored_peers = load_persisted_peers(&config.state_dir, &session_manager)?;
         let webvh_tips = WebvhTipStore::load(&config.state_dir)?;
         let reconcile = webvh_tips.reconcile_with_persisted_peers(&restored_peers)?;
@@ -1427,7 +1550,7 @@ impl AgentDaemon {
         let (operator_relay_url, initial_relay_client) = match config.relay_url {
             Some(ref raw_url) => {
                 let (client, _status) =
-                    DaemonRelayClient::connect(raw_url, config.allow_insecure_local_relay)
+                    DaemonRelayClient::connect(raw_url, config.allow_insecure_local_relay, &egress)
                         .await
                         .map_err(|e| {
                             CustodyError::Io(format!("connect --relay-url '{raw_url}': {e}"))
@@ -1453,12 +1576,14 @@ impl AgentDaemon {
             udp: Arc::new(udp),
             listen_addr,
             policy,
+            egress,
             peer_policy: parking_lot::RwLock::new(peer_policy),
             peer_reload_lock: Mutex::new(()),
             reported_leases: Mutex::default(),
             invites: Mutex::new(invites),
             invite_sweep: Mutex::default(),
             clock: config.clock,
+            ipc_token: config.ipc_token,
             approvals: ApprovalRegistry::new(),
             audit,
             daemon_uid,
@@ -1503,7 +1628,11 @@ impl AgentDaemon {
             peers_by_did: Mutex::new(peers_by_did),
             did_by_peer_id: Mutex::new(did_by_peer_id),
             next_peer_id,
-            inbound_queue: Mutex::new(VecDeque::new()),
+            inbound_queue: Mutex::new(inbox_store),
+            message_ledger: Mutex::new(message_ledger),
+            unstored_message: Mutex::default(),
+            received_receipts: Mutex::default(),
+            receipt_notify: Notify::new(),
             inbox_tracker: Mutex::new(inbox::InboxTracker::default()),
             inbox_notify: Notify::new(),
             handshake_notify: Notify::new(),
@@ -1511,7 +1640,11 @@ impl AgentDaemon {
             socket_path: config.socket_path,
             operator_socket_path: config.operator_socket_path,
             tick_interval: config.tick_interval,
-            x25519_secret_bytes,
+            x25519_secret_bytes: parking_lot::RwLock::new(x25519_secret_bytes),
+            pinned_refreshes: Mutex::default(),
+            deferred_setups: Mutex::default(),
+            rehandshakes: Mutex::default(),
+            revoked: AtomicBool::new(false),
         }))
     }
 
@@ -1533,6 +1666,14 @@ impl AgentDaemon {
 
     pub fn boot_id(&self) -> &str {
         &self.boot_id
+    }
+
+    pub async fn did(&self) -> String {
+        self.identity.read().await.did().to_string()
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers_by_did.lock().len()
     }
 }
 
@@ -1686,6 +1827,13 @@ impl AgentDaemon {
             bind_unix_socket_safely(&self.socket_path, agent_mode, &self.policy.allowed_gids)?;
         let operator_listener = bind_unix_socket_safely(&self.operator_socket_path, 0o600, &[])?;
 
+        let sockets = [&self.socket_path, &self.operator_socket_path]
+            .map(|path| socket_inode(path).map(|inode| (path.clone(), inode)))
+            .into_iter()
+            .flatten()
+            .collect();
+        let connections = Arc::new(Connections::default());
+
         let (shutdown_tx, mut agent_shutdown) = tokio::sync::watch::channel(false);
 
         // 1. UDP packet receiver (wire v2 handshakes, cookie challenges, rekeys, encrypted data)
@@ -1727,8 +1875,44 @@ impl AgentDaemon {
             }
         });
 
+        // Reads DID logs, which can take seconds, so the tick above must not wait for it.
+        let freshness_daemon = Arc::clone(self);
+        let mut freshness_shutdown = shutdown_tx.subscribe();
+        let freshness_task = tokio::spawn(async move {
+            loop {
+                let pass = async {
+                    tokio::time::sleep(LIVE_PEER_CHECK_INTERVAL).await;
+                    freshness_daemon.refresh_live_peers().await;
+                };
+                tokio::select! {
+                    _ = freshness_shutdown.changed() => break,
+                    () = pass => {}
+                }
+            }
+        });
+
+        // Signs, sends and verifies receipts, which needs the network, too.
+        let receipt_daemon = Arc::clone(self);
+        let mut receipt_shutdown = shutdown_tx.subscribe();
+        let receipt_task = tokio::spawn(async move {
+            loop {
+                let pass = async {
+                    tokio::select! {
+                        () = receipt_daemon.receipt_notify.notified() => {}
+                        () = tokio::time::sleep(contract::RECEIPT_INTERVAL) => {}
+                    }
+                    receipt_daemon.run_receipts().await;
+                };
+                tokio::select! {
+                    _ = receipt_shutdown.changed() => break,
+                    () = pass => {}
+                }
+            }
+        });
+
         // 3. Agent socket RPC accept loop (`SocketChannel::Agent`)
         let agent_daemon = Arc::clone(self);
+        let agent_connections = Arc::clone(&connections);
         let agent_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1737,9 +1921,9 @@ impl AgentDaemon {
                         match res {
                             Ok((stream, _addr)) => {
                                 let d = Arc::clone(&agent_daemon);
-                                tokio::spawn(async move {
+                                agent_connections.track(tokio::spawn(async move {
                                     d.handle_unix_connection(SocketChannel::Agent, stream).await;
-                                });
+                                }));
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "agent.sock accept error");
@@ -1752,6 +1936,7 @@ impl AgentDaemon {
 
         // 4. Operator-only socket RPC accept loop (`SocketChannel::Operator`, mode 0600)
         let op_daemon = Arc::clone(self);
+        let operator_connections = Arc::clone(&connections);
         let mut op_shutdown = shutdown_tx.subscribe();
         let op_task = tokio::spawn(async move {
             loop {
@@ -1761,9 +1946,9 @@ impl AgentDaemon {
                         match res {
                             Ok((stream, _addr)) => {
                                 let d = Arc::clone(&op_daemon);
-                                tokio::spawn(async move {
+                                operator_connections.track(tokio::spawn(async move {
                                     d.handle_unix_connection(SocketChannel::Operator, stream).await;
-                                });
+                                }));
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "operator.sock accept error");
@@ -1930,7 +2115,15 @@ impl AgentDaemon {
                 .store(false, Ordering::Release);
         });
 
-        let mut tasks = vec![udp_task, tick_task, agent_task, op_task, relay_task];
+        let mut tasks = vec![
+            udp_task,
+            tick_task,
+            freshness_task,
+            receipt_task,
+            agent_task,
+            op_task,
+            relay_task,
+        ];
 
         // 6. Background WebSocket `/v2/inbox` push supervisor (enabled by default; opt out via
         //    `LAYR0_RELAY_WS=0`). Treats push frames strictly as wake hints for task #5's
@@ -2000,6 +2193,7 @@ impl AgentDaemon {
                     let outcome = run_ws_session(
                         &relay_url,
                         ws_daemon.allow_insecure_local_relay,
+                        &ws_daemon.egress,
                         ws_daemon.relay_ws_ping_interval,
                         &ws_daemon.identity,
                         &hooks,
@@ -2072,6 +2266,8 @@ impl AgentDaemon {
             daemon: Arc::clone(self),
             shutdown_tx,
             tasks,
+            connections,
+            sockets,
         })
     }
 
@@ -2156,6 +2352,28 @@ impl AgentDaemon {
 
     fn peer_did_for_id(&self, peer_id: PeerId) -> Option<String> {
         self.did_by_peer_id.lock().get(&peer_id.0).cloned()
+    }
+
+    /// Admit direct handshakes from a peer. Hold `peers_by_did`, so that the hint key can never be
+    /// derived from an X25519 key of ours that a rotation is replacing.
+    fn register_v2_responder(
+        &self,
+        peer_id: PeerId,
+        peer_pub: x25519_dalek::PublicKey,
+        did: &str,
+        addr: Option<SocketAddr>,
+    ) {
+        let secret = x25519_dalek::StaticSecret::from(**self.x25519_secret_bytes.read());
+        if let Ok(shared) = kdf::compute_static_shared(&secret, &peer_pub) {
+            let shared = Zeroizing::new(shared);
+            self.v2_peer_dir.register_peer(
+                peer_id,
+                peer_pub,
+                Some(did.to_string()),
+                addr.unwrap_or(self.listen_addr),
+                Zeroizing::new(mac::compute_hint_key(&shared)),
+            );
+        }
     }
 
     /// Retire a peer id: stop admitting its handshakes, drop its crypto session,
@@ -2265,6 +2483,9 @@ impl AgentDaemon {
     async fn run_session_tick(&self) {
         self.finish_pairings();
         self.enforce_leases();
+        self.expire_message_leases();
+        self.erase_expired_kem().await;
+        self.run_rehandshakes().await;
         let actions = self.session_manager.tick();
         for (peer_id, action) in actions {
             match action {
@@ -2415,25 +2636,12 @@ impl AgentDaemon {
                         let Some(from_did) = self.authorize_session_peer(peer_id, src) else {
                             return;
                         };
-                        let wire_version = self
-                            .session_manager
-                            .session_wire_version(peer_id)
-                            .unwrap_or(WIRE_VERSION_2);
-                        let msg = DaemonInboxMessage {
-                            from_did: from_did.clone(),
-                            payload,
-                            received_at: Utc::now().to_rfc3339(),
-                            wire_version,
-                            sealed: false,
-                            owner_auth_json: None,
-                        };
-                        let mut q = self.inbound_queue.lock();
-                        while q.len() >= MAX_INBOUND_QUEUE {
-                            q.pop_front();
+                        let received = self
+                            .receive_wire_message(&from_did, peer_id, payload, raw, false)
+                            .await;
+                        if let Err(contract::NotReceived::Refused(reason)) = received {
+                            tracing::warn!(%src, reason, "dropped a decrypted message");
                         }
-                        q.push_back(msg);
-                        drop(q);
-                        self.note_wire_arrival(&from_did);
                     }
                     Ok(InboundOutcome::FragmentBuffered(peer_id)) => {
                         let did = self.authorize_session_peer(peer_id, src);
@@ -2475,8 +2683,9 @@ impl AgentDaemon {
             }
         };
 
-        let raw_req = match read_cbor_frame(&mut stream).await {
-            Ok(bytes) => bytes,
+        let (token, raw_req) = match read_request_frame(&mut stream, self.ipc_token.is_some()).await
+        {
+            Ok(frame) => frame,
             Err(e) => {
                 let _ = self.audit.record(
                     creds.pid,
@@ -2527,6 +2736,18 @@ impl AgentDaemon {
             return;
         }
 
+        if let Err((decision, message)) = self.check_ipc_token(channel, token.as_ref()) {
+            let _ = self
+                .audit
+                .record(creds.pid, creds.uid, "socket_auth", decision, None);
+            let resp = AgentResponse::Error {
+                code: "unauthorized".to_string(),
+                message: message.to_string(),
+            };
+            let _ = send_response(&mut stream, &resp).await;
+            return;
+        }
+
         let op: AgentOp = match ciborium::from_reader(raw_req.as_slice()) {
             Ok(op) => op,
             Err(e) => {
@@ -2548,6 +2769,31 @@ impl AgentDaemon {
 
         let resp = self.handle_op_on_channel(channel, creds, op).await;
         let _ = send_response(&mut stream, &resp).await;
+    }
+
+    /// Returns the audit decision and the message for the client if the request is refused.
+    fn check_ipc_token(
+        &self,
+        channel: SocketChannel,
+        presented: Option<&IpcToken>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let Some(expected) = &self.ipc_token else {
+            return Ok(());
+        };
+        match (channel, presented) {
+            (SocketChannel::Operator, None) => Ok(()),
+            (SocketChannel::Operator, Some(_)) => Err((
+                "denied_ipc_token_on_operator_socket",
+                "operator.sock does not accept agent IPC tokens",
+            )),
+            (SocketChannel::Agent, Some(token)) if token == expected => Ok(()),
+            (SocketChannel::Agent, Some(_)) => Err(("denied_wrong_ipc_token", "wrong IPC token")),
+            (SocketChannel::Agent, None) => Err((
+                "denied_missing_ipc_token",
+                "this agent requires an IPC token; pass --ipc-token-file or set \
+                 LAYR0_IPC_TOKEN_FILE",
+            )),
+        }
     }
 
     /// Execute one typed [`AgentOp`] on `SocketChannel::Agent` (backwards-compatible helper).
@@ -2605,6 +2851,48 @@ impl AgentDaemon {
                 message: format!(
                     "operation '{op_name}' is restricted to the operator socket (operator.sock)"
                 ),
+            };
+        }
+
+        // Without this, a caller with no token could use operator.sock instead.
+        if self.ipc_token.is_some()
+            && channel == SocketChannel::Operator
+            && !op.requires_operator_channel()
+            && !matches!(op, AgentOp::Status)
+        {
+            let _ = self.audit.record(
+                creds.pid,
+                creds.uid,
+                op_name,
+                "denied_agent_channel_required",
+                Some("agent op rejected on operator.sock because agent.sock requires a token"),
+            );
+            return AgentResponse::Error {
+                code: "agent_channel_required".to_string(),
+                message: format!("operation '{op_name}' requires agent.sock and its IPC token"),
+            };
+        }
+
+        // Messages that were decrypted before the revocation can still be read.
+        if self.revoked.load(Ordering::SeqCst)
+            && !matches!(
+                op,
+                AgentOp::Status
+                    | AgentOp::Recv { .. }
+                    | AgentOp::RecvFrom { .. }
+                    | AgentOp::WaitInbox { .. }
+                    | AgentOp::LeaseInbox { .. }
+                    | AgentOp::PeekInbox { .. }
+                    | AgentOp::CompleteMessage { .. }
+                    | AgentOp::NackMessage { .. }
+                    | AgentOp::MessageStatus { .. }
+                    | AgentOp::Lifecycle { .. }
+            )
+        {
+            self.audit_peer_op(&creds, op_name, "denied_revoked", None);
+            return AgentResponse::Error {
+                code: "identity_revoked".to_string(),
+                message: "this identity has been revoked; its keys are destroyed".to_string(),
             };
         }
 
@@ -2685,7 +2973,16 @@ impl AgentDaemon {
                 peer_did,
                 payload,
                 sealed,
-            } => self.op_send(creds, peer_did, &payload, sealed).await,
+                in_reply_to,
+                request_receipt,
+            } => {
+                let outbound = Outbound::Message {
+                    payload: &payload,
+                    in_reply_to,
+                    request_receipt,
+                };
+                self.op_send(creds, peer_did, outbound, sealed).await
+            }
 
             AgentOp::Recv { max_messages } => self.op_recv(creds, None, max_messages).await,
 
@@ -2693,6 +2990,46 @@ impl AgentDaemon {
                 from_did,
                 max_messages,
             } => self.op_recv(creds, Some(&from_did), max_messages).await,
+
+            AgentOp::LeaseInbox {
+                from_did,
+                max_messages,
+                lease_secs,
+            } => {
+                self.op_lease_inbox(creds, from_did.as_deref(), max_messages, lease_secs)
+                    .await
+            }
+
+            AgentOp::PeekInbox {
+                from_did,
+                max_messages,
+                dead_letters,
+            } => {
+                self.op_peek_inbox(creds, from_did.as_deref(), max_messages, dead_letters)
+                    .await
+            }
+
+            AgentOp::CompleteMessage {
+                message_id,
+                lease_token,
+                outcome,
+                receipt,
+            } => self.op_complete_message(
+                creds,
+                message_id,
+                lease_token.as_deref(),
+                outcome,
+                receipt,
+            ),
+
+            AgentOp::NackMessage {
+                message_id,
+                lease_token,
+            } => self.op_nack_message(creds, message_id, lease_token.as_deref()),
+
+            AgentOp::MessageStatus { message_id } => {
+                self.op_message_status(creds, message_id).await
+            }
 
             AgentOp::EnsurePeer {
                 peer_did,
@@ -3182,6 +3519,14 @@ impl AgentDaemon {
                 self.op_answer_invite(creds, peer_did, token).await
             }
 
+            AgentOp::Lifecycle {
+                request,
+                operator_secret,
+            } => {
+                self.op_lifecycle(creds, op_name, request, operator_secret)
+                    .await
+            }
+
             AgentOp::WebvhUpdate {
                 action,
                 operator_secret,
@@ -3305,6 +3650,8 @@ impl AgentDaemon {
                 action_resource,
                 action_amount_minor,
                 action_currency,
+                in_reply_to,
+                request_receipt,
             } => {
                 self.op_send_authorized(
                     creds,
@@ -3319,6 +3666,8 @@ impl AgentDaemon {
                     action_resource,
                     action_amount_minor,
                     action_currency,
+                    in_reply_to,
+                    request_receipt,
                 )
                 .await
             }
@@ -3402,7 +3751,9 @@ impl AgentDaemon {
             }
         }
 
-        match DaemonRelayClient::connect(&relay_url, self.allow_insecure_local_relay).await {
+        match DaemonRelayClient::connect(&relay_url, self.allow_insecure_local_relay, &self.egress)
+            .await
+        {
             Ok((client, status)) => {
                 let normalized = client.base_url().to_string();
                 *self.relay_client.write() = Some(client);
@@ -3474,86 +3825,6 @@ impl AgentDaemon {
             }
             Err(e) => fail(e.daemon_error_code(), e.to_string()),
         }
-    }
-
-    /// Drain queued messages, all of them or only those sent by `from_did`.
-    async fn op_recv(
-        &self,
-        creds: PeerCredentials,
-        from_did: Option<&str>,
-        max_messages: Option<usize>,
-    ) -> AgentResponse {
-        let op_name = if from_did.is_some() {
-            "recv_from"
-        } else {
-            "recv"
-        };
-        let wanted = |m: &DaemonInboxMessage| from_did.is_none_or(|did| did == m.from_did);
-        let limit = max_messages.unwrap_or(100).min(1000);
-        if self.current_relay_client().is_some() {
-            let polled = self.poll_relay_inbox(true, Some(limit), from_did).await;
-            self.invalidate_sealed_peek();
-            if let Err(e) = polled {
-                if !self.inbound_queue.lock().iter().any(wanted) {
-                    let _ = self.audit.record(
-                        creds.pid,
-                        creds.uid,
-                        op_name,
-                        "error",
-                        Some(&e.to_string()),
-                    );
-                    return AgentResponse::Error {
-                        code: "relay_recv_failed".to_string(),
-                        message: e.to_string(),
-                    };
-                }
-                tracing::warn!(error = %e, "relay poll failed; draining already-buffered messages");
-            }
-        }
-
-        let raw_messages = {
-            let mut q = self.inbound_queue.lock();
-            let mut drained = Vec::new();
-            let mut kept = VecDeque::with_capacity(q.len());
-            for m in q.drain(..) {
-                // Defense-in-depth: never deliver a queued message from a peer denied by
-                // policy.allowed_peers.
-                if !matches!(self.evaluate_peer(&m.from_did), PolicyDecision::Allowed) {
-                    let _ = self.audit.record(
-                        creds.pid,
-                        creds.uid,
-                        op_name,
-                        "denied_policy",
-                        Some(&format!(
-                            "from={} reason=sender denied by allowed_peers",
-                            sanitize_audit_token(&m.from_did, 160)
-                        )),
-                    );
-                    continue;
-                }
-                if drained.len() < limit && wanted(&m) {
-                    drained.push(m);
-                } else {
-                    kept.push_back(m);
-                }
-            }
-            *q = kept;
-            drained
-        };
-
-        let mut messages = Vec::with_capacity(raw_messages.len());
-        for msg in raw_messages {
-            messages.push(self.verify_inbound_owner_auth(msg).await);
-        }
-
-        let _ = self.audit.record(
-            creds.pid,
-            creds.uid,
-            op_name,
-            "allowed",
-            Some(&format!("count={}", messages.len())),
-        );
-        AgentResponse::Received { messages }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3705,11 +3976,6 @@ impl AgentDaemon {
         };
 
         let effective_peer_pub = verified_bundle.as_ref().map_or(peer_pub, |b| b.x25519_pub);
-
-        let our_secret = x25519_dalek::StaticSecret::from(*self.x25519_secret_bytes);
-        let hint_key = kdf::compute_static_shared(&our_secret, &effective_peer_pub)
-            .ok()
-            .map(|shared| Zeroizing::new(mac::compute_hint_key(&shared)));
 
         // Serialize snapshot -> durable write (`webvh_tips.cbor` + `peers.cbor`) -> in-memory
         // commit under `peers_persist_lock` so concurrent saves can never reorder/clobber newer
@@ -3969,15 +4235,12 @@ impl AgentDaemon {
                                                 self.did_by_peer_id
                                                     .lock()
                                                     .insert(peer_id.0, peer_did.clone());
-                                                if let Some(hint_key) = hint_key {
-                                                    self.v2_peer_dir.register_peer(
-                                                        peer_id,
-                                                        effective_peer_pub,
-                                                        Some(peer_did.clone()),
-                                                        parsed_addr.unwrap_or(self.listen_addr),
-                                                        hint_key,
-                                                    );
-                                                }
+                                                self.register_v2_responder(
+                                                    peer_id,
+                                                    effective_peer_pub,
+                                                    &peer_did,
+                                                    parsed_addr,
+                                                );
                                                 if maybe_version_ids.is_some() {
                                                     self.sender_key_cache.lock().remove(&peer_did);
                                                 }
@@ -4003,6 +4266,15 @@ impl AgentDaemon {
             } => {
                 if had_previous {
                     self.pending_fragment_envelopes.lock().clear_peer(&peer_did);
+                } else if self.follows_did_log(&peer_did) {
+                    // A new pin comes with a log to start from. A log that a client supplies for
+                    // a known peer does not count, or an old one could hide a revocation. This
+                    // was not a fetch of ours, so it starts no cooldown.
+                    if let Some(at) = Instant::now().checked_sub(PINNED_REFRESH_COOLDOWN) {
+                        self.pinned_refreshes
+                            .lock()
+                            .insert(peer_did.clone(), (at, PeerRefresh::Later));
+                    }
                 }
                 peer_id
             }
@@ -4287,11 +4559,13 @@ impl AgentDaemon {
         self.session_manager.peer_session_state(peer_id) == Some(SessionState::ResponderUnconfirmed)
     }
 
-    async fn op_send(
+    /// Encrypt and send under the given id. Called by `op_send`.
+    async fn transmit(
         &self,
         creds: PeerCredentials,
         peer_did: String,
-        payload: &[u8],
+        id: MessageId,
+        outbound: Outbound<'_>,
         sealed: Option<bool>,
     ) -> AgentResponse {
         match self.evaluate_peer(&peer_did) {
@@ -4355,16 +4629,22 @@ impl AgentDaemon {
                     peer_did,
                     peer_pub.to_bytes(),
                     mlkem768_pk,
-                    payload,
+                    id,
+                    outbound,
                     wire_version,
                 )
                 .await;
         }
 
         if let Some(addr) = addr {
+            let has_contract = self.session_contract(&peer_did, peer_id);
+            let plaintext = match Self::wire_plaintext(id, outbound, has_contract) {
+                Ok(plaintext) => plaintext,
+                Err(response) => return *response,
+            };
             let packets = match self.session_manager.prepare_outbound_fragmented(
                 peer_id,
-                payload,
+                &plaintext,
                 UDP_FRAGMENT_BUDGET,
             ) {
                 Ok(pkts) => pkts,
@@ -4398,17 +4678,19 @@ impl AgentDaemon {
                 "send",
                 "allowed",
                 Some(&format!(
-                    "peer={peer_did} transport=udp bytes={} pkts={}",
-                    payload.len(),
+                    "peer={peer_did} transport=udp bytes={} pkts={} message_id={id}",
+                    outbound.len(),
                     packets.len()
                 )),
             );
             return AgentResponse::Sent {
                 peer_did,
-                bytes_sent: payload.len(),
+                bytes_sent: outbound.len(),
                 packets_sent: packets.len(),
                 wire_version,
                 sealed: false,
+                message_id: Some(id),
+                peer_has_contract: Some(has_contract),
             };
         }
 
@@ -4594,7 +4876,8 @@ impl AgentDaemon {
                             peer_did,
                             peer_pub.to_bytes(),
                             mlkem768_pk,
-                            payload,
+                            id,
+                            outbound,
                             wire_version,
                         )
                         .await;
@@ -4634,16 +4917,21 @@ impl AgentDaemon {
                 format!("session not ready or encryption failed: {e}"),
             )
         };
+        let has_contract = self.session_contract(&peer_did, peer_id);
+        let plaintext = match Self::wire_plaintext(id, outbound, has_contract) {
+            Ok(plaintext) => plaintext,
+            Err(response) => return *response,
+        };
         // Each packet is encrypted just before it is sent. A large message can take longer than
         // the receiver keeps the old keys after a rekey.
-        let packets =
-            match self
-                .session_manager
-                .outbound_fragments(peer_id, payload, relay.fragment_budget())
-            {
-                Ok(packets) => packets,
-                Err(e) => return encrypt_error(e),
-            };
+        let packets = match self.session_manager.outbound_fragments(
+            peer_id,
+            &plaintext,
+            relay.fragment_budget(),
+        ) {
+            Ok(packets) => packets,
+            Err(e) => return encrypt_error(e),
+        };
         let started = Instant::now();
         let mut packets_sent = 0;
         for packet in packets {
@@ -4653,7 +4941,7 @@ impl AgentDaemon {
                     format!(
                         "relay is too slow for a message of {} bytes: it was not sent within {} seconds, \
                          the longest a receiver holds an unfinished message",
-                        payload.len(),
+                        outbound.len(),
                         MAX_ASSEMBLY_LIFETIME.as_secs()
                     ),
                 );
@@ -4680,17 +4968,19 @@ impl AgentDaemon {
             "send",
             "allowed",
             Some(&format!(
-                "peer={peer_did} transport=relay bytes={} pkts={}",
-                payload.len(),
+                "peer={peer_did} transport=relay bytes={} pkts={} message_id={id}",
+                outbound.len(),
                 packets_sent
             )),
         );
         AgentResponse::Sent {
             peer_did,
-            bytes_sent: payload.len(),
+            bytes_sent: outbound.len(),
             packets_sent,
             wire_version,
             sealed: false,
+            message_id: Some(id),
+            peer_has_contract: Some(has_contract),
         }
     }
 
@@ -4702,9 +4992,15 @@ impl AgentDaemon {
         peer_did: String,
         peer_x25519_pk: [u8; 32],
         peer_mlkem768_pk: [u8; ML_KEM_768_EK_LEN],
-        payload: &[u8],
+        id: MessageId,
+        outbound: Outbound<'_>,
         wire_version: u16,
     ) -> AgentResponse {
+        let has_contract = self.message_ledger.lock().has_contract(&peer_did);
+        let plaintext = match Self::sealed_plaintext(id, outbound, has_contract) {
+            Ok(plaintext) => plaintext,
+            Err(response) => return *response,
+        };
         let now = Utc::now().timestamp().max(0) as u64;
         let recipient = SealedRecipient {
             did: &peer_did,
@@ -4712,8 +5008,15 @@ impl AgentDaemon {
             mlkem768_pk: &peer_mlkem768_pk,
         };
         let envelope = {
-            let id = self.identity.read().await;
-            match id.seal_pq_v1_envelope(recipient, payload, now, DEFAULT_SEALED_TTL_SECS) {
+            let identity = self.identity.read().await;
+            let sealed = identity.seal_pq_v1_message(
+                recipient,
+                id,
+                &plaintext,
+                now,
+                DEFAULT_SEALED_TTL_SECS,
+            );
+            match sealed {
                 Ok(env) => env,
                 Err(e) => {
                     let _ = self.audit.record(
@@ -4757,16 +5060,18 @@ impl AgentDaemon {
             "send",
             "allowed",
             Some(&format!(
-                "peer={peer_did} transport=relay_sealed_pq_v1 bytes={} pkts=1",
-                payload.len()
+                "peer={peer_did} transport=relay_sealed_pq_v1 bytes={} pkts=1 message_id={id}",
+                outbound.len()
             )),
         );
         AgentResponse::Sent {
             peer_did,
-            bytes_sent: payload.len(),
+            bytes_sent: outbound.len(),
             packets_sent: 1,
             wire_version,
             sealed: true,
+            message_id: Some(id),
+            peer_has_contract: has_contract.then_some(true),
         }
     }
 
@@ -4934,10 +5239,7 @@ impl AgentDaemon {
             if let Some(recv_limit) = sealed_recv_limit {
                 let (q_len, q_wanted) = {
                     let q = self.inbound_queue.lock();
-                    let wanted = q
-                        .iter()
-                        .filter(|m| sealed_from.is_none_or(|did| did == m.from_did))
-                        .count();
+                    let wanted = q.waiting_from(sealed_from);
                     (q.len(), wanted)
                 };
                 let sealed_budget = recv_limit
@@ -5041,7 +5343,12 @@ impl AgentDaemon {
         // decrypting data messages on the same page.
         for env in &setup_envelopes {
             if self
-                .process_relay_session_setup(&relay, env, &mut page_acks)
+                .process_relay_session_setup(
+                    &relay,
+                    env,
+                    &mut page_acks,
+                    &mut non_sealed_did_fetches,
+                )
                 .await
             {
                 handled += 1;
@@ -5099,14 +5406,19 @@ impl AgentDaemon {
                     stop_wire_paging = true;
                     break;
                 }
-                if self
-                    .pending_fragment_envelopes
-                    .lock()
-                    .contains_envelope(&env.id)
+                if !self.store_held_message(&mut page_acks) {
+                    stop_wire_paging = true;
+                    break;
+                }
+                if page_acks.contains(&env.id)
+                    || self
+                        .pending_fragment_envelopes
+                        .lock()
+                        .contains_envelope(&env.id)
                 {
                     continue;
                 }
-                if self.process_relay_data_message(env, &mut page_acks) {
+                if self.process_relay_data_message(env, &mut page_acks).await {
                     handled += 1;
                 }
                 if page_acks.len() >= MAX_RELAY_ACK_BATCH {
@@ -5172,10 +5484,7 @@ impl AgentDaemon {
                 );
                 let (q_len, q_wanted) = {
                     let q = self.inbound_queue.lock();
-                    let wanted = q
-                        .iter()
-                        .filter(|m| sealed_from.is_none_or(|did| did == m.from_did))
-                        .count();
+                    let wanted = q.waiting_from(sealed_from);
                     (q.len(), wanted)
                 };
                 let mut sealed_budget = recv_limit
@@ -5667,6 +5976,7 @@ impl AgentDaemon {
                 break;
             }
 
+            did_fetch_state.page_refreshes.clear();
             let last_id = page.messages.last().map(|m| m.id.clone());
             let mut stop_paging = false;
             let mut page_acks: Vec<String> = Vec::new();
@@ -5679,7 +5989,12 @@ impl AgentDaemon {
                 match env.msg_type.as_str() {
                     "session_setup" => {
                         if self
-                            .process_relay_session_setup(relay, &env, &mut page_acks)
+                            .process_relay_session_setup(
+                                relay,
+                                &env,
+                                &mut page_acks,
+                                did_fetch_state,
+                            )
                             .await
                         {
                             handled += 1;
@@ -5708,6 +6023,14 @@ impl AgentDaemon {
                             stop_paging = true;
                             break;
                         }
+                        if !self.store_held_message(&mut page_acks) {
+                            stop_paging = true;
+                            break;
+                        }
+                        if page_acks.contains(&env.id) {
+                            // Part of the message that was just stored.
+                            continue;
+                        }
                         if self
                             .pending_fragment_envelopes
                             .lock()
@@ -5717,7 +6040,7 @@ impl AgentDaemon {
                             // on the relay until final fragment completes reassembly (P2-2).
                             continue;
                         }
-                        if self.process_relay_data_message(&env, &mut page_acks) {
+                        if self.process_relay_data_message(&env, &mut page_acks).await {
                             handled += 1;
                         }
                     }
@@ -5862,18 +6185,42 @@ impl AgentDaemon {
             *stop_paging = true;
         }
 
-        let batch_keys: Vec<(String, [u8; 16], u64)> = candidates
+        // The messages are stored first. After a crash in between, the relay still has the
+        // envelopes, and the inbox recognizes the messages.
+        let mut stored: Vec<(StagedKey, Option<MessageId>)> = Vec::with_capacity(candidates.len());
+        for item in candidates {
+            let id = match &item.unframed {
+                Some(unframed) => self.store_message(&mut q, unframed, false),
+                None => Ok(None),
+            };
+            match id {
+                Ok(id) => stored.push((item.key, id)),
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot store a sealed message; it and those after it stay on the relay");
+                    *stop_paging = true;
+                    break;
+                }
+            }
+        }
+        if stored.is_empty() {
+            return 0;
+        }
+        let batch_keys: Vec<(String, [u8; 16], u64)> = stored
             .iter()
-            .map(|c| (c.sender_did.clone(), c.msg_id, c.exp))
+            .map(|(key, _)| (key.sender_did.clone(), key.msg_id, key.exp))
             .collect();
+        let roll_back = |q: &mut InboxStore, stored: &[(StagedKey, Option<MessageId>)]| {
+            for id in stored.iter().filter_map(|(_, id)| *id) {
+                q.remove(id);
+            }
+        };
 
         let mut replay = self.sealed_replay.lock();
         match replay.record_batch_and_persist(&batch_keys, now) {
             Ok(()) => {
-                let count = candidates.len();
-                for item in candidates {
-                    q.push_back(item.msg);
-                    Self::push_pending_ack(page_acks, item.relay_id);
+                let count = stored.len();
+                for (key, _) in stored {
+                    Self::push_pending_ack(page_acks, key.relay_id);
                 }
                 *handled += count;
                 count
@@ -5882,40 +6229,38 @@ impl AgentDaemon {
                 // Rare concurrent duplicate inside batch: fall back per-item so non-replayed
                 // messages still commit while the duplicate is audited and ACKed.
                 let mut count = 0usize;
-                for item in candidates {
-                    if q.len() >= MAX_INBOUND_QUEUE {
-                        *stop_paging = true;
-                        break;
-                    }
-                    match replay.record_and_persist(&item.sender_did, item.msg_id, item.exp, now) {
+                for (at, (key, id)) in stored.iter().enumerate() {
+                    match replay.record_and_persist(&key.sender_did, key.msg_id, key.exp, now) {
                         Ok(()) => {
-                            q.push_back(item.msg);
-                            Self::push_pending_ack(page_acks, item.relay_id);
+                            Self::push_pending_ack(page_acks, key.relay_id.clone());
                             *handled += 1;
                             count += 1;
                         }
                         Err(SealedReplayError::ReplayDetected) => {
+                            if let Some(id) = id {
+                                q.remove(*id);
+                            }
                             self.record_relay_sealed_replay(
-                                &item.relay_id,
-                                &item.sender_did,
-                                &item.msg_id,
+                                &key.relay_id,
+                                &key.sender_did,
+                                &key.msg_id,
                             );
-                            Self::push_pending_ack(page_acks, item.relay_id);
+                            Self::push_pending_ack(page_acks, key.relay_id.clone());
                         }
-                        Err(SealedReplayError::CapacityExceeded { .. }) => {
-                            self.record_relay_poison(
-                                &item.relay_id,
-                                &item.sender_did,
-                                "sealed_pq_v1 replay cache at capacity",
-                            );
-                            *stop_paging = true;
-                            break;
-                        }
-                        Err(SealedReplayError::Persistence(_)) => {
-                            tracing::error!(
-                                msg_id = %sanitize_audit_token(&item.relay_id, 64),
-                                "failed to persist sealed_replay.cbor; leaving envelope un-acked for retry"
-                            );
+                        Err(e) => {
+                            if matches!(e, SealedReplayError::CapacityExceeded { .. }) {
+                                self.record_relay_poison(
+                                    &key.relay_id,
+                                    &key.sender_did,
+                                    "sealed_pq_v1 replay cache at capacity",
+                                );
+                            } else {
+                                tracing::error!(
+                                    msg_id = %sanitize_audit_token(&key.relay_id, 64),
+                                    "failed to persist sealed_replay.cbor; leaving envelope un-acked for retry"
+                                );
+                            }
+                            roll_back(&mut q, &stored[at..]);
                             *stop_paging = true;
                             break;
                         }
@@ -5923,22 +6268,22 @@ impl AgentDaemon {
                 }
                 count
             }
-            Err(SealedReplayError::CapacityExceeded { .. }) => {
-                if let Some(first) = candidates.first() {
-                    self.record_relay_poison(
-                        &first.relay_id,
-                        &first.sender_did,
-                        "sealed_pq_v1 replay cache at capacity",
+            Err(e) => {
+                roll_back(&mut q, &stored);
+                if matches!(e, SealedReplayError::CapacityExceeded { .. }) {
+                    if let Some((first, _)) = stored.first() {
+                        self.record_relay_poison(
+                            &first.relay_id,
+                            &first.sender_did,
+                            "sealed_pq_v1 replay cache at capacity",
+                        );
+                    }
+                } else {
+                    tracing::error!(
+                        count = stored.len(),
+                        "failed to persist sealed_replay.cbor batch; leaving envelopes un-acked for retry"
                     );
                 }
-                *stop_paging = true;
-                0
-            }
-            Err(SealedReplayError::Persistence(_)) => {
-                tracing::error!(
-                    count = candidates.len(),
-                    "failed to persist sealed_replay.cbor batch; leaving envelopes un-acked for retry"
-                );
                 *stop_paging = true;
                 0
             }
@@ -5950,6 +6295,7 @@ impl AgentDaemon {
         relay: &DaemonRelayClient,
         env: &crate::agent::relay_http::RelayInboxEnvelope,
         pending_acks: &mut Vec<String>,
+        did_fetch_state: &mut PollDidFetchState,
     ) -> bool {
         let raw = match BASE64_STANDARD.decode(env.payload.trim()) {
             Ok(b) if !b.is_empty() => b,
@@ -5983,7 +6329,7 @@ impl AgentDaemon {
                     .lock()
                     .get(&env.from)
                     .map(|e| (e.peer_id, e.x25519_pub));
-                let Some((peer_id, peer_pub)) = peer_info else {
+                let Some((mut peer_id, peer_pub)) = peer_info else {
                     // Unregistered sender: allow 1 poll grace window in case both
                     // daemons are connecting concurrently, then drop & ACK so a
                     // stranger cannot wedge the inbox.
@@ -6022,14 +6368,46 @@ impl AgentDaemon {
 
                 // Delegate glare tie-breaking directly to `SessionManager::accept_v2_handshake_init`
                 // (lower static X25519 pubkey wins initiator).
-                match self.session_manager.accept_v2_handshake_init(
-                    &raw,
-                    &peer_pub,
-                    peer_id,
-                    Some(&env.from),
-                    OversightMode::Autonomous,
-                    None,
-                ) {
+                let accept = |peer_id, peer_pub: &x25519_dalek::PublicKey| {
+                    self.session_manager.accept_v2_handshake_init(
+                        &raw,
+                        peer_pub,
+                        peer_id,
+                        Some(&env.from),
+                        OversightMode::Autonomous,
+                        None,
+                    )
+                };
+                let mut accepted = accept(peer_id, &peer_pub);
+                if matches!(accepted, Err(ProofNetError::InvalidSetupMac(_)))
+                    && self.follows_did_log(&env.from)
+                {
+                    // Not made with the X25519 key we pinned. The peer may have rotated it.
+                    let reason = match self.refresh_pinned_peer(&env.from, did_fetch_state).await {
+                        PeerRefresh::Later if self.may_defer_setup(&env.id) => return false,
+                        PeerRefresh::Later => "0x07 from a peer whose DID log stays unreachable",
+                        PeerRefresh::Rejected(reason) => reason,
+                        PeerRefresh::Current(_) => "0x07 not made with a key in the peer's DID log",
+                    };
+                    let current = self
+                        .peers_by_did
+                        .lock()
+                        .get(&env.from)
+                        .filter(|e| e.x25519_pub != peer_pub)
+                        .map(|e| (e.peer_id, e.x25519_pub));
+                    if let Some((new_id, new_pub)) = current {
+                        peer_id = new_id;
+                        accepted = accept(new_id, &new_pub);
+                    }
+                    if matches!(accepted, Err(ProofNetError::InvalidSetupMac(_))) {
+                        self.deferred_setups.lock().remove(&env.id);
+                        self.record_relay_poison(&env.id, &env.from, reason);
+                        Self::push_pending_ack(pending_acks, env.id.clone());
+                        return false;
+                    }
+                }
+                self.deferred_setups.lock().remove(&env.id);
+                match accepted {
                     Ok(resp_pkt) => {
                         if let Some(entry) = self.peers_by_did.lock().get_mut(&env.from) {
                             entry.answered_init = Some(raw.clone());
@@ -6201,7 +6579,7 @@ impl AgentDaemon {
         }
     }
 
-    fn process_relay_data_message(
+    async fn process_relay_data_message(
         &self,
         env: &crate::agent::relay_http::RelayInboxEnvelope,
         pending_acks: &mut Vec<String>,
@@ -6250,21 +6628,9 @@ impl AgentDaemon {
                     Self::push_pending_ack(pending_acks, env.id.clone());
                     return false;
                 }
-                let wire_version = self
-                    .session_manager
-                    .session_wire_version(peer_id)
-                    .unwrap_or(WIRE_VERSION_2);
-                let msg = DaemonInboxMessage {
-                    from_did: env.from.clone(),
-                    payload,
-                    received_at: Utc::now().to_rfc3339(),
-                    wire_version,
-                    sealed: false,
-                    owner_auth_json: None,
-                };
-                self.inbound_queue.lock().push_back(msg);
-                self.note_wire_arrival(&env.from);
-
+                let received = self
+                    .receive_wire_message(&env.from, peer_id, payload, &raw, true)
+                    .await;
                 // P2-2: ACK all deferred fragment envelopes for this message AND this final
                 // envelope ONLY AFTER the complete reassembled message is enqueued!
                 let mut ids_to_ack = if let Some(header) = &type6_header {
@@ -6275,6 +6641,16 @@ impl AgentDaemon {
                     Vec::new()
                 };
                 ids_to_ack.push(env.id.clone());
+                match received {
+                    Ok(()) => {}
+                    Err(contract::NotReceived::Refused(reason)) => {
+                        self.record_relay_poison(&env.id, &env.from, reason);
+                    }
+                    Err(contract::NotReceived::Unstored(unframed)) => {
+                        self.hold_message(*unframed, ids_to_ack);
+                        return false;
+                    }
+                }
                 for id in ids_to_ack {
                     Self::push_pending_ack(pending_acks, id);
                 }
@@ -6493,12 +6869,27 @@ impl AgentDaemon {
         // 4. Obtain sender's trusted ML-DSA-65 public key(s): pinned peer key first,
         //    falling back to bounded, negative-cached, SSRF-safe `did:webvh` log verification
         //    for unpinned allowed peers (P1-2).
-        let pinned_key = self
-            .peers_by_did
-            .lock()
-            .get(&env.from)
-            .and_then(|e| e.mldsa65_pub.clone());
-        let (candidate_keys, pending_tip_version_ids) = match pinned_key {
+        let mut pinned_key = self.pinned_signing_key(&env.from);
+        if pinned_key.is_some()
+            && purpose == SealedPurpose::Deliver
+            && self.pinned_peer_is_stale(&env.from)
+        {
+            // Without this, a stolen key of a revoked peer would match the pin for ever. If the
+            // log cannot be read, the pin still counts.
+            let _ = self.refresh_pinned_peer(&env.from, did_fetch_state).await;
+            pinned_key = self.pinned_signing_key(&env.from);
+            if pinned_key.is_none() {
+                self.record_relay_poison(
+                    &env.id,
+                    &env.from,
+                    "sealed_pq_v1 sender is deactivated or withdrew its signing key",
+                );
+                Self::push_pending_ack(pending_acks, env.id.clone());
+                return SealedOutcome::Settled;
+            }
+        }
+        let is_pinned = pinned_key.is_some();
+        let (mut candidate_keys, pending_tip_version_ids) = match pinned_key {
             Some(pk) => {
                 did_fetch_state.release_reservation(&env.from);
                 self.sealed_transient_strikes.lock().remove(&env.id);
@@ -6624,33 +7015,39 @@ impl AgentDaemon {
         // 5. Verify header, clock skew/TTL, and ML-DSA-65 signature BEFORE touching replay cache
         //    or performing ML-KEM-768 decapsulation / AEAD decryption.
         let now = Utc::now().timestamp().max(0) as u64;
-        let mut verified = false;
-        let mut last_reason = "sealed_pq_v1 signature verification failed";
-        for pk in &candidate_keys {
-            match sealed.verify_header_and_signature(&self_did, Some(&env.from), pk, now) {
-                Ok(()) => {
-                    verified = true;
-                    break;
+        let mut verdict = verify_sealed_sender(&sealed, &self_did, &candidate_keys, now);
+        if is_pinned
+            && matches!(verdict, Err(SealedSenderError::WrongKey))
+            && self.follows_did_log(&env.from)
+        {
+            // Not signed with the key we pinned. The sender may have rotated it, so read its log
+            // before the message is dropped for good.
+            if purpose == SealedPurpose::InviteSweep {
+                return SealedOutcome::Deferred;
+            }
+            match self.refresh_pinned_peer(&env.from, did_fetch_state).await {
+                PeerRefresh::Current(keys) => {
+                    // The owner may have pinned a key by hand in the meantime.
+                    if self.follows_did_log(&env.from) {
+                        candidate_keys = keys;
+                        verdict = verify_sealed_sender(&sealed, &self_did, &candidate_keys, now);
+                    }
                 }
-                Err(ProofNetError::SealedEnvelopeExpired { .. }) => {
-                    last_reason = "sealed_pq_v1 envelope expired";
-                    break;
+                PeerRefresh::Rejected(reason) => {
+                    verdict = Err(SealedSenderError::Refused(reason));
                 }
-                Err(ProofNetError::SealedEnvelopeNotYetValid { .. }) => {
-                    last_reason = "sealed_pq_v1 envelope issued in the future";
-                    break;
-                }
-                Err(ProofNetError::SealedEnvelopeInvalid(_)) => {
-                    last_reason = "sealed_pq_v1 header validation failed";
-                    break;
-                }
-                Err(_) => {
-                    last_reason = "sealed_pq_v1 signature verification failed";
+                PeerRefresh::Later => {
+                    tracing::debug!(
+                        msg_id = %sanitize_audit_token(&env.id, 64),
+                        "sealed_pq_v1 key mismatch and the sender's DID log is not readable now; \
+                         leaving un-acked"
+                    );
+                    return SealedOutcome::Deferred;
                 }
             }
         }
-        if !verified {
-            self.record_relay_poison(&env.id, &env.from, last_reason);
+        if let Err(e) = verdict {
+            self.record_relay_poison(&env.id, &env.from, e.reason());
             Self::push_pending_ack(pending_acks, env.id.clone());
             return SealedOutcome::Settled;
         }
@@ -6674,7 +7071,7 @@ impl AgentDaemon {
             .contains(&sealed.sender_did, &sealed.msg_id, now)
             || staged_sealed
                 .iter()
-                .any(|s| s.sender_did == sealed.sender_did && s.msg_id == sealed.msg_id);
+                .any(|s| s.key.sender_did == sealed.sender_did && s.key.msg_id == sealed.msg_id);
         if is_replay {
             self.record_relay_sealed_replay(&env.id, &env.from, &sealed.msg_id);
             Self::push_pending_ack(pending_acks, env.id.clone());
@@ -6733,20 +7130,19 @@ impl AgentDaemon {
 
         // 8. Stage decrypted envelope for synchronous, TOCTOU-free batch commit into
         //    `sealed_replay.cbor` + `inbound_queue` BEFORE ACKing (P2-3 + P3-4).
-        let sender_did = sealed.sender_did;
+        let signed_id = MessageId::from_bytes(sealed.msg_id);
+        let unframed = match self.unframe(&env.from, &self_did, plaintext, Some(signed_id), &[]) {
+            Ok(unframed) => unframed,
+            Err(reason) => return settled(self, reason, pending_acks),
+        };
         staged_sealed.push(StagedSealedEnvelope {
-            relay_id: env.id.clone(),
-            sender_did: sender_did.clone(),
-            msg_id: sealed.msg_id,
-            exp: sealed.exp,
-            msg: DaemonInboxMessage {
-                from_did: sender_did,
-                payload: plaintext,
-                received_at: Utc::now().to_rfc3339(),
-                wire_version: WIRE_VERSION_2,
-                sealed: true,
-                owner_auth_json: None,
+            key: StagedKey {
+                relay_id: env.id.clone(),
+                sender_did: sealed.sender_did,
+                msg_id: sealed.msg_id,
+                exp: sealed.exp,
             },
+            unframed,
         });
         SealedOutcome::Settled
     }
@@ -6769,6 +7165,105 @@ impl AgentDaemon {
             }
         }
         cache.insert(sender_did.to_string(), (entry, Instant::now()));
+    }
+
+    fn pinned_signing_key(&self, did: &str) -> Option<MlDsa65PublicKey> {
+        self.peers_by_did
+            .lock()
+            .get(did)
+            .and_then(|e| e.mldsa65_pub.clone())
+    }
+
+    /// Whether our keys for a peer come from its DID log. Keys that the owner pinned by hand are
+    /// never replaced by the log, so there is no point in reading it for them.
+    fn follows_did_log(&self, did: &str) -> bool {
+        self.peers_by_did
+            .lock()
+            .get(did)
+            .is_some_and(|e| e.key_source == PeerKeySource::VerifiedWebvhLog)
+    }
+
+    /// Whether a pinned peer's log is due for another look, to notice a revocation. It is if this
+    /// process has not seen the log yet: a restart must not extend the trust in an old pin.
+    fn pinned_peer_is_stale(&self, did: &str) -> bool {
+        self.follows_did_log(did)
+            && self
+                .pinned_refreshes
+                .lock()
+                .get(did)
+                .is_none_or(|(at, _)| at.elapsed() >= SENDER_KEY_CACHE_TTL)
+    }
+
+    /// The outcome of a pinned peer's last refresh, during [`PINNED_REFRESH_COOLDOWN`].
+    fn recent_refresh(&self, did: &str) -> Option<PeerRefresh> {
+        let refreshes = self.pinned_refreshes.lock();
+        let (at, outcome) = refreshes.get(did)?;
+        (at.elapsed() < PINNED_REFRESH_COOLDOWN).then(|| outcome.clone())
+    }
+
+    /// Read a pinned peer's DID log again and bring its pins up to date.
+    ///
+    /// A mismatch can be provoked by anyone who can put a message in front of us, so this costs
+    /// at most one fetch per peer and [`PINNED_REFRESH_COOLDOWN`], and shares the per-poll fetch
+    /// budget and timeout with first-contact senders.
+    async fn refresh_pinned_peer(
+        &self,
+        did: &str,
+        fetch_state: &mut PollDidFetchState,
+    ) -> PeerRefresh {
+        if let Some(known) = fetch_state.page_refreshes.get(did) {
+            return known.clone();
+        }
+        if self.recent_refresh(did).is_some() {
+            // The message may be newer than that fetch.
+            return PeerRefresh::Later;
+        }
+        {
+            // Cached keys are older than the message that did not match.
+            let mut cache = self.sender_key_cache.lock();
+            if matches!(
+                cache.get(did),
+                Some((SenderKeyCacheEntry::Verified { .. }, _))
+            ) {
+                cache.remove(did);
+            }
+        }
+        let outcome = match self.resolve_sender_mldsa65_keys(did, fetch_state).await {
+            SenderKeyResolution::Keys { keys, .. } => PeerRefresh::Current(keys),
+            SenderKeyResolution::UntrustedOrInvalid(reason) => PeerRefresh::Rejected(reason),
+            // No request was made.
+            SenderKeyResolution::DeferredBudget | SenderKeyResolution::TransientCached => {
+                return PeerRefresh::Later;
+            }
+            SenderKeyResolution::TransientUnavailable
+            | SenderKeyResolution::TransientWitnessUnavailable => PeerRefresh::Later,
+        };
+        {
+            let mut refreshes = self.pinned_refreshes.lock();
+            // An entry older than this says no more than a missing one.
+            refreshes.retain(|_, (at, _)| at.elapsed() < SENDER_KEY_CACHE_TTL);
+            refreshes.insert(did.to_string(), (Instant::now(), outcome.clone()));
+        }
+        if !matches!(outcome, PeerRefresh::Later) {
+            fetch_state
+                .page_refreshes
+                .insert(did.to_string(), outcome.clone());
+        }
+        outcome
+    }
+
+    /// Whether a `0x07` may stay on the relay until its sender's DID log can be read.
+    fn may_defer_setup(&self, envelope_id: &str) -> bool {
+        let mut deferred = self.deferred_setups.lock();
+        if let Some(since) = deferred.get(envelope_id) {
+            return since.elapsed() < DEFERRED_SETUP_TTL;
+        }
+        deferred.retain(|_, since| since.elapsed() < DEFERRED_SETUP_TTL);
+        if deferred.len() >= MAX_UNREGISTERED_SETUP_STRIKES {
+            return false;
+        }
+        deferred.insert(envelope_id.to_string(), Instant::now());
+        true
     }
 
     async fn resolve_sender_mldsa65_keys(
@@ -6835,14 +7330,15 @@ impl AgentDaemon {
         }
         self.deferred_did_fetches.lock().remove(sender_did);
 
-        let verified = match sdk_fetch_verified_did_log_with_timeout(
+        let verified = match fetch_verified_did_log_with_egress(
             &validated_did,
             self.allow_insecure_local_relay,
+            &self.egress,
             SENDER_DID_FETCH_TIMEOUT,
         )
         .await
         {
-            Ok(log) => log,
+            Ok(fetched) => fetched.log,
             Err(DidLogFetchError::Unavailable(_)) => {
                 self.insert_sender_key_cache(sender_did, SenderKeyCacheEntry::Negative);
                 return SenderKeyResolution::TransientUnavailable;
@@ -7065,6 +7561,9 @@ impl AgentDaemon {
                         retire_session = true;
                         let new_x = active_x25519[0];
                         updated.x25519_pub = x25519_dalek::PublicKey::from(new_x);
+                        updated.awaiting_confirm = false;
+                        updated.last_handshake_init_at = None;
+                        updated.repeatable_init = None;
                         reregister_x25519 = true;
                     }
 
@@ -7237,23 +7736,13 @@ impl AgentDaemon {
                         let peer_addr = updated.addr;
                         book.insert(did.to_string(), *updated);
                         if retire_session {
-                            let _ = self.session_manager.remove_peer(peer_id);
+                            // The peer may have sent messages under this session before it
+                            // rotated, or since. Decrypt those, and send no more under it.
                             self.v2_peer_dir.remove_peer(peer_id);
+                            self.session_manager
+                                .drain_peer(peer_id, SESSION_DRAIN_WINDOW);
                             if reregister_x25519 {
-                                let our_secret =
-                                    x25519_dalek::StaticSecret::from(*self.x25519_secret_bytes);
-                                if let Ok(shared) =
-                                    kdf::compute_static_shared(&our_secret, &new_x25519)
-                                {
-                                    let hint_key = Zeroizing::new(mac::compute_hint_key(&shared));
-                                    self.v2_peer_dir.register_peer(
-                                        peer_id,
-                                        new_x25519,
-                                        Some(did.to_string()),
-                                        peer_addr.unwrap_or(self.listen_addr),
-                                        hint_key,
-                                    );
-                                }
+                                self.register_v2_responder(peer_id, new_x25519, did, peer_addr);
                             }
                         }
                         self.sender_key_cache.lock().remove(did);
@@ -7707,21 +8196,26 @@ impl AgentDaemon {
             .map_err(DidFetchFailure::Integrity)?;
         let validated_did = ValidatedPeerDid::parse(did)
             .map_err(|_| DidFetchFailure::Integrity("did:webvh identifier is invalid"))?;
-        let verified = sdk_fetch_verified_did_log(&validated_did, self.allow_insecure_local_relay)
-            .await
-            .map_err(|e| match e {
-                DidLogFetchError::Blocked(_) => {
-                    DidFetchFailure::Integrity("did:webvh blocked by SSRF policy")
-                }
-                DidLogFetchError::Unavailable(_) => DidFetchFailure::Transient,
-                DidLogFetchError::WitnessFetchFailed(_)
-                | DidLogFetchError::WitnessUnavailable(_) => {
-                    DidFetchFailure::Integrity("did:webvh required did-witness.json fetch failed")
-                }
-                DidLogFetchError::Invalid(_) => {
-                    DidFetchFailure::Integrity("did.jsonl verification failed")
-                }
-            })?;
+        let verified = fetch_verified_did_log_with_egress(
+            &validated_did,
+            self.allow_insecure_local_relay,
+            &self.egress,
+            DID_LOG_FETCH_TIMEOUT,
+        )
+        .await
+        .map(|fetched| fetched.log)
+        .map_err(|e| match e {
+            DidLogFetchError::Blocked(_) => {
+                DidFetchFailure::Integrity("did:webvh blocked by SSRF policy")
+            }
+            DidLogFetchError::Unavailable(_) => DidFetchFailure::Transient,
+            DidLogFetchError::WitnessFetchFailed(_) | DidLogFetchError::WitnessUnavailable(_) => {
+                DidFetchFailure::Integrity("did:webvh required did-witness.json fetch failed")
+            }
+            DidLogFetchError::Invalid(_) => {
+                DidFetchFailure::Integrity("did.jsonl verification failed")
+            }
+        })?;
         self.apply_verified_did_log(did, &verified, true)
             .map_err(|e| match e {
                 WebvhApplyError::PinViolation(_) => {
@@ -7888,6 +8382,8 @@ impl AgentDaemon {
         action_resource: Option<String>,
         action_amount_minor: Option<u64>,
         action_currency: Option<String>,
+        in_reply_to: Option<MessageId>,
+        request_receipt: bool,
     ) -> AgentResponse {
         let bundle = match owner_delegation_json {
             Some(ref raw) => match parse_delegation_bundle_json(raw) {
@@ -7998,7 +8494,12 @@ impl AgentDaemon {
             }
         };
 
-        self.op_send(creds, peer_did, &wrapped, sealed).await
+        let outbound = Outbound::Message {
+            payload: &wrapped,
+            in_reply_to,
+            request_receipt,
+        };
+        self.op_send(creds, peer_did, outbound, sealed).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8760,7 +9261,7 @@ impl AgentDaemon {
 /// 3. Bind under a process-wide mutex-guarded `umask` (`0o077` for `0600`, `0o007` for `0660`)
 ///    so the socket inode is NEVER momentarily world-readable between `bind` and `chmod`,
 ///    without stripping owner execute (`0o100`) from concurrent directory creations.
-fn bind_unix_socket_safely(
+pub(crate) fn bind_unix_socket_safely(
     path: &Path,
     mode: u32,
     allowed_gids: &[u32],
@@ -8902,11 +9403,35 @@ fn ensure_or_validate_socket_parent_dir(
     Ok(())
 }
 
+/// Device and inode of the socket at `path`.
+pub(crate) fn socket_inode(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.file_type()
+        .is_socket()
+        .then(|| (meta.dev(), meta.ino()))
+}
+
+/// Tasks that serve open client connections. Dropping this leaves them running.
+#[derive(Default)]
+struct Connections(Mutex<Vec<tokio::task::JoinHandle<()>>>);
+
+impl Connections {
+    fn track(&self, task: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.0.lock();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+}
+
 /// Handle to a running [`AgentDaemon`] background server; cleans up on shutdown.
 pub struct DaemonHandle {
     pub daemon: Arc<AgentDaemon>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    connections: Arc<Connections>,
+    /// Sockets this handle bound, with the inode each had then.
+    sockets: Vec<(PathBuf, (u64, u64))>,
 }
 
 impl DaemonHandle {
@@ -8922,17 +9447,49 @@ impl DaemonHandle {
         self.daemon.listen_addr()
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
+        self.stop_tasks().await;
+        let _ = fs::remove_file(self.daemon.socket_path());
+        let _ = fs::remove_file(self.daemon.operator_socket_path());
+    }
+
+    async fn stop_tasks(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.daemon
             .background_relay_poller_running
             .store(false, Ordering::Release);
-        for task in self.tasks {
-            task.abort();
-            let _ = task.await;
+        for task in std::mem::take(&mut self.tasks) {
+            // `task_ended` may have taken the result, and a second await would panic.
+            if !task.is_finished() {
+                task.abort();
+                let _ = task.await;
+            }
         }
-        let _ = fs::remove_file(self.daemon.socket_path());
-        let _ = fs::remove_file(self.daemon.operator_socket_path());
+    }
+
+    /// Like [`DaemonHandle::shutdown`], for a process that keeps running: also ends the open
+    /// client connections, which would otherwise hold `<state_dir>/lock`, and removes a socket
+    /// only if it is still the one this handle bound. Requests get `grace` to finish.
+    pub(crate) async fn shutdown_and_release(mut self, grace: Duration) {
+        self.stop_tasks().await;
+        for (path, inode) in &self.sockets {
+            if socket_inode(path) == Some(*inode) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let deadline = tokio::time::Instant::now() + grace;
+        let connections = std::mem::take(&mut *self.connections.0.lock());
+        for mut task in connections {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+
+    /// Resolves when a background task ends, which happens before shutdown only if it panicked.
+    pub(crate) async fn task_ended(&mut self) {
+        let _ = futures_util::future::select_all(self.tasks.iter_mut()).await;
     }
 }
 
@@ -9649,6 +10206,8 @@ fn validate_sender_webvh_url(
 }
 
 #[cfg(test)]
+mod message_contract_tests;
+#[cfg(test)]
 mod relay_handshake_tests;
 
 #[cfg(test)]
@@ -9763,7 +10322,7 @@ mod tests {
 
         fn init(&self, daemon: &AgentDaemon) -> Vec<u8> {
             let _ = self.sm.remove_peer(self.daemon_id);
-            let secret = x25519_dalek::StaticSecret::from(*daemon.x25519_secret_bytes);
+            let secret = x25519_dalek::StaticSecret::from(**daemon.x25519_secret_bytes.read());
             self.sm
                 .initiate_v2_handshake(
                     &x25519_dalek::PublicKey::from(&secret),
@@ -9858,7 +10417,9 @@ mod tests {
         daemon
             .inbound_queue
             .lock()
-            .drain(..)
+            .take(None, usize::MAX)
+            .into_iter()
+            .map(|m| m.into_message())
             .map(|m| (m.from_did, m.payload))
             .collect()
     }
@@ -10268,7 +10829,7 @@ mod tests {
         }
 
         let respond = |remote: &RemotePeer, init: &[u8]| {
-            let secret = x25519_dalek::StaticSecret::from(*daemon.x25519_secret_bytes);
+            let secret = x25519_dalek::StaticSecret::from(**daemon.x25519_secret_bytes.read());
             remote
                 .sm
                 .accept_v2_handshake_init(
@@ -10338,7 +10899,7 @@ mod tests {
         let inner = Arc::get_mut(&mut daemon).unwrap();
         inner.session_manager = SessionManager::new_with_clock(
             layr0_core::identity::IdentityKeypair::from_base64(
-                &BASE64_STANDARD.encode(*inner.x25519_secret_bytes),
+                &BASE64_STANDARD.encode(**inner.x25519_secret_bytes.read()),
             )
             .unwrap(),
             layr0_core::crypto::session::SessionConfig::default(),
@@ -11331,6 +11892,8 @@ mod tests {
                     peer_did: ALICE.to_string(),
                     payload: payload.clone(),
                     sealed: Some(false),
+                    in_reply_to: None,
+                    request_receipt: false,
                 },
             )
             .await;

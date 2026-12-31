@@ -2770,6 +2770,8 @@ async fn p2_1_p2_2_p2_3_legacy_messages_symlink_custody_and_orphan_send_authoriz
             action_resource: None,
             action_amount_minor: None,
             action_currency: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();

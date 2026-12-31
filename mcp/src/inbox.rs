@@ -124,6 +124,7 @@ mod tests {
             payload: "x".repeat(bytes),
             received_at: "1".into(),
             owner_auth: None,
+            contract: Default::default(),
         }
     }
 

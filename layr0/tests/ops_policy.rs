@@ -666,6 +666,8 @@ async fn two_daemons_wire_v2_handshake_send_recv_and_pin_persistence() {
             peer_did: id_b.did().to_string(),
             payload: b"quantum-safe hello from A".to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1212,8 +1214,9 @@ async fn proxy_strips_spoofed_caller_did_headers_and_injects_daemon_did() {
     // 2. Caller attempts to spoof X-Layr0-DID -> MUST be stripped and replaced (no duplicate).
     {
         let mut c = TcpStream::connect(proxy.listen_addr).await.unwrap();
+        let spoofed = "X-Layr0-DID: did:example:spoofed";
         let req = format!(
-            "GET {target_url} HTTP/1.1\r\nHost: {target_addr}\r\nProxy-Authorization: Bearer {token}\r\nX-Layr0-DID: did:key:zSpoofedLayr0\r\n\r\n"
+            "GET {target_url} HTTP/1.1\r\nHost: {target_addr}\r\nProxy-Authorization: Bearer {token}\r\n{spoofed}\r\n\r\n"
         );
         c.write_all(req.as_bytes()).await.unwrap();
         let mut out = Vec::new();

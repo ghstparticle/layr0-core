@@ -164,3 +164,48 @@ cargo publish -p layr0 --locked
 - **PyPI (`layr0` Python bindings):** Tag `py-v<version>` on
   `ghstparticle/layr0-core` to trigger `.github/workflows/release-pypi.yml`
   (OIDC Trusted Publishing; see [`docs/PYPI_TRUSTED_PUBLISHER.md`](PYPI_TRUSTED_PUBLISHER.md)).
+
+## 5. Post-Release GitHub & Website Sync (Tier A / Tier B)
+
+After a release ships, keep public GitHub surfaces and `ghstparticle.com` in
+sync using a two-tier cadence so routine releases never stall on copy edits
+while material site prose stays calm and proof-first.
+
+### Tier A — Engineering Auto-Maintains (Every Release, No Editorial Pass)
+
+Update these surfaces directly as part of every release:
+
+- **GitHub Release & packaging artifacts:** Verify all release assets and
+  `.sha256` digests, update `ghstparticle/homebrew-tap`, and stamp verified
+  checksums into `server.json` and `packaging/*`.
+- **GitHub org profile:** Update `ghstparticle/.github/profile/README.md` with
+  current release version pins and public repository links.
+- **Machine-readable website metadata:** Sync version pins across
+  `ghstparticle.com` JSON-LD, `llms.txt`, and `.well-known/agent-skills/`.
+- **CLI reference docs:** Sync `/layr0/docs` CLI and flag reference pages with
+  shipped command output.
+- **Version-pin discipline:** Keep minor version numbers out of body paragraphs
+  on `/`, `/layr0`, and `/layr0/higgs` (at most a single metadata line per page)
+  so routine releases require zero prose rewrites.
+
+### Tier B — Editorial Review (`ghstparticle.com` Prose)
+
+Trigger a Tier B handoff whenever a release introduces any of the following:
+
+- a newly live install channel,
+- a major user-facing capability,
+- a new live demo, or
+- a changed security or positioning claim.
+
+Prepare a crisp 5-line editorial brief covering:
+
+1. **Newly live verified URLs and channels** (confirmed reachable after publish).
+2. **User-facing change** in 1–2 sentences.
+3. **What is explicitly NOT live yet** (pending registries, staged channels, or
+   unreleased surfaces).
+4. **Affected pages** on `ghstparticle.com` (for example `/`, `/layr0`, or
+   `/layr0/higgs`).
+5. **Release tag / reference link** for verification.
+
+Wait for minimal editorial copy edits before modifying `/` or `/layr0` prose so
+the site remains calm, accurate, and proof-first.

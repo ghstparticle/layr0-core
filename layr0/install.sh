@@ -4,10 +4,10 @@
 #
 # Usage:
 #   curl -fsSL https://layr0.dev/install.sh | sh
-#   curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.1.0
+#   curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.5.0
 #
 # Options:
-#   --version <ver>            Pin a specific version (e.g. 0.1.0, v0.1.0, or layr0-v0.1.0)
+#   --version <ver>            Pin a specific version (e.g. 0.5.0, v0.5.0, or layr0-v0.5.0)
 #   --install-dir <dir>        Override installation directory (default: ~/.local/bin)
 #   --print-env-resolution     Print resolved INSTALL_DIR and GITHUB_API_URL and exit
 #   --print-release-resolution Print resolved release metadata and asset URLs and exit
@@ -16,16 +16,21 @@
 # Environment seams:
 #   LAYR0_INSTALL_DIR          Destination bin dir (default: ~/.local/bin)
 #   PROOFNET_INSTALL_DIR       Deprecated alias (honored if LAYR0_INSTALL_DIR unset; fails closed if both set and differ)
-#   LAYR0_VERSION              Pin a specific version (e.g. 0.1.0); overridden by --version
+#   LAYR0_VERSION              Pin a specific version (e.g. 0.5.0); overridden by --version
 #   LAYR0_RELEASE_BASE_URL     Override release asset base URL (offline/smoke test seam)
+#   LAYR0_LATEST_RELEASE_URL   Override latest-release redirect URL (test seam)
 #   GITHUB_API_URL             Override GitHub API base URL (default: https://api.github.com)
 
 set -eu
 
 REPO="ghstparticle/layr0-core"
 REPO_URL="https://github.com/${REPO}"
+LATEST_RELEASE_URL_EXPLICIT="${LAYR0_LATEST_RELEASE_URL:+1}"
+LATEST_RELEASE_URL="${LAYR0_LATEST_RELEASE_URL:-${REPO_URL}/releases/latest}"
+GITHUB_API_URL_EXPLICIT="${GITHUB_API_URL:+1}"
 GITHUB_API_URL="${GITHUB_API_URL:-https://api.github.com}"
 GITHUB_API_URL="${GITHUB_API_URL%/}"
+[ "$GITHUB_API_URL" != "https://api.github.com" ] || GITHUB_API_URL_EXPLICIT=""
 
 MODE="install"
 CLI_VERSION=""
@@ -38,7 +43,7 @@ Usage: install.sh [OPTIONS]
 Install the single static \`layr0\` binary from ${REPO_URL} with SHA-256 verification.
 
 Options:
-  --version <ver>            Pin a release version (e.g. 0.1.0)
+  --version <ver>            Pin a release version (e.g. 0.5.0)
   --install-dir <dir>        Destination bin directory (default: ~/.local/bin)
   --print-env-resolution     Print resolved INSTALL_DIR and GITHUB_API_URL and exit
   --print-release-resolution Print resolved release tag, target, and URLs and exit
@@ -48,6 +53,7 @@ Environment variables:
   LAYR0_INSTALL_DIR          Destination bin dir (default: ~/.local/bin)
   LAYR0_VERSION              Pin release version (overridden by --version)
   LAYR0_RELEASE_BASE_URL     Override release asset base URL (https:// or loopback http://)
+  LAYR0_LATEST_RELEASE_URL   Override latest-release redirect URL (https:// or loopback http://)
   GITHUB_API_URL             Override GitHub API base URL (default: https://api.github.com)
 EOF
 }
@@ -62,7 +68,8 @@ Fallback build from source (requires Rust toolchain):
   cargo install --git ${REPO_URL} layr0 --locked
 
 Or pin an explicit release version:
-  curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.1.0
+  curl -fsSL https://layr0.dev/install.sh -o install.sh
+  # inspect install.sh, then run: sh install.sh --version 0.5.0
 EOF
 }
 
@@ -165,6 +172,10 @@ validate_url_scheme() {
       echo "Error: refusing URL with embedded credentials: $1" >&2
       exit 1
       ;;
+    *\\*|*[[:space:]]*)
+      echo "Error: refusing malformed URL: $1" >&2
+      exit 1
+      ;;
   esac
   case "$1" in
     https://*)
@@ -182,37 +193,260 @@ validate_url_scheme() {
   esac
 }
 
-curl_fetch() {
-  fetch_url="$1"
-  shift
-  validate_url_scheme "$fetch_url"
-  case "$fetch_url" in
-    https://*)
-      curl --proto '=https' --tlsv1.2 -fsSL "$@" "$fetch_url"
+extract_url_host() {
+  host_part="$1"
+  host_part="${host_part#*://}"
+  host_part="${host_part%%/*}"
+  host_part="${host_part%%\?*}"
+  host_part="${host_part%%#*}"
+  case "$host_part" in
+    \[*\]:*)
+      host_part="${host_part%\]:*}]"
       ;;
-    *)
-      curl -fsSL "$@" "$fetch_url"
+    \[*\])
+      ;;
+    *:*)
+      host_part="${host_part%%:*}"
       ;;
   esac
+  printf '%s\n' "$host_part" | tr '[:upper:]' '[:lower:]'
+}
+
+is_loopback_host() {
+  case "$1" in
+    127.0.0.1|localhost|\[::1\])
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+is_allowed_github_download_host() {
+  case "$1" in
+    github.com|objects.githubusercontent.com|release-assets.githubusercontent.com|github-releases.githubusercontent.com)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+extract_location_header() {
+  awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      lower = tolower(line)
+      if (substr(lower, 1, 9) == "location:") {
+        count++
+        val = substr(line, 10)
+        sub(/^[[:space:]]+/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        loc = val
+      }
+    }
+    END {
+      if (count > 1) {
+        exit 2
+      }
+      if (loc != "") print loc
+    }
+  ' "$1"
+}
+
+validate_redirect_target() {
+  origin_url="$1"
+  next_url="$2"
+
+  if ! (validate_url_scheme "$next_url"); then
+    return 1
+  fi
+
+  case "$origin_url" in
+    https://*)
+      case "$next_url" in
+        https://*) ;;
+        *)
+          echo "Error: refusing non-HTTPS redirect from ${origin_url} to ${next_url}" >&2
+          return 1
+          ;;
+      esac
+      ;;
+  esac
+
+  orig_host="$(extract_url_host "$origin_url")"
+  next_host="$(extract_url_host "$next_url")"
+
+  if [ "$orig_host" = "github.com" ]; then
+    case "$next_url" in
+      https://*) ;;
+      *)
+        echo "Error: refusing non-HTTPS GitHub redirect: ${next_url}" >&2
+        return 1
+        ;;
+    esac
+    next_authority="${next_url#https://}"
+    next_authority="${next_authority%%/*}"
+    next_authority="${next_authority%%\?*}"
+    next_authority="${next_authority%%#*}"
+    case "$next_authority" in
+      *:443) ;;
+      *:*)
+        echo "Error: refusing GitHub redirect to non-standard port: ${next_url}" >&2
+        return 1
+        ;;
+    esac
+    if ! is_allowed_github_download_host "$next_host"; then
+      echo "Error: refusing redirect off github.com / githubusercontent.com to '${next_host}': ${next_url}" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  if is_loopback_host "$orig_host"; then
+    if [ "$next_host" = "$orig_host" ]; then
+      return 0
+    fi
+    case "$next_url" in
+      https://*)
+        if is_allowed_github_download_host "$next_host"; then
+          return 0
+        fi
+        ;;
+    esac
+    echo "Error: refusing redirect to untrusted host '${next_host}': ${next_url}" >&2
+    return 1
+  fi
+
+  if [ "$next_host" != "$orig_host" ]; then
+    echo "Error: refusing cross-host redirect from '${orig_host}' to '${next_host}': ${next_url}" >&2
+    return 1
+  fi
+  return 0
+}
+
+curl_request_once() {
+  req_url="$1"
+  req_hdr="$2"
+  req_dest="$3"
+  case "$req_url" in
+    https://*)
+      curl --proto '=https' --tlsv1.2 --max-redirs 0 -sS -D "$req_hdr" -o "$req_dest" -w '%{http_code}' "$req_url"
+      ;;
+    *)
+      curl --max-redirs 0 -sS -D "$req_hdr" -o "$req_dest" -w '%{http_code}' "$req_url"
+      ;;
+  esac
+}
+
+curl_fetch_to_file() {
+  origin_url="$1"
+  dest_file="$2"
+  validate_url_scheme "$origin_url"
+
+  current_url="$origin_url"
+  hops=0
+  hdr_file="$(mktemp)"
+
+  while [ "$hops" -le 5 ]; do
+    if ! http_code="$(curl_request_once "$current_url" "$hdr_file" "$dest_file")"; then
+      rm -f "$hdr_file"
+      return 1
+    fi
+    case "$http_code" in
+      200)
+        rm -f "$hdr_file"
+        return 0
+        ;;
+      301|302|303|307|308)
+        hops=$((hops + 1))
+        if [ "$hops" -gt 5 ]; then
+          echo "Error: too many redirects while fetching ${origin_url}." >&2
+          rm -f "$hdr_file"
+          return 1
+        fi
+        loc_rc=0
+        if next_url="$(extract_location_header "$hdr_file")"; then
+          :
+        else
+          loc_rc=$?
+        fi
+        if [ "$loc_rc" -eq 2 ]; then
+          echo "Error: refusing redirect with duplicate Location headers from ${current_url}." >&2
+          rm -f "$hdr_file"
+          return 1
+        fi
+        if [ "$loc_rc" -ne 0 ] || [ -z "$next_url" ]; then
+          echo "Error: redirect missing Location header from ${current_url}." >&2
+          rm -f "$hdr_file"
+          return 1
+        fi
+        if ! validate_redirect_target "$origin_url" "$next_url"; then
+          rm -f "$hdr_file"
+          return 1
+        fi
+        current_url="$next_url"
+        ;;
+      *)
+        rm -f "$hdr_file"
+        return 1
+        ;;
+    esac
+  done
+
+  rm -f "$hdr_file"
+  return 1
+}
+
+curl_fetch() {
+  fetch_url="$1"
+  body_file="$(mktemp)"
+  if ! curl_fetch_to_file "$fetch_url" "$body_file"; then
+    rm -f "$body_file"
+    return 1
+  fi
+  cat "$body_file"
+  rm -f "$body_file"
+}
+
+is_valid_ascii_version_chars() {
+  (
+    LC_ALL=C
+    export LC_ALL
+    case "$1" in
+      ""|*/*|*\?*|*#*|*..*|*[!0-9A-Za-z._+-]*)
+        exit 1
+        ;;
+      *)
+        exit 0
+        ;;
+    esac
+  )
 }
 
 normalize_version() {
   norm_ver="$1"
   norm_ver="${norm_ver#layr0-v}"
   norm_ver="${norm_ver#v}"
-  case "$norm_ver" in
-    ""|*..*|*[!0-9A-Za-z._+-]*)
-      echo "Error: invalid version string: '$1'" >&2
-      exit 1
-      ;;
-    [0-9]*)
-      printf '%s\n' "$norm_ver"
-      ;;
-    *)
-      echo "Error: version must start with a digit: '$1'" >&2
-      exit 1
-      ;;
-  esac
+  if ! is_valid_ascii_version_chars "$norm_ver"; then
+    echo "Error: invalid version string: '$1'" >&2
+    exit 1
+  fi
+  if ! (
+    LC_ALL=C
+    export LC_ALL
+    case "$norm_ver" in
+      [0-9]*) exit 0 ;;
+      *)      exit 1 ;;
+    esac
+  ); then
+    echo "Error: version must start with a digit: '$1'" >&2
+    exit 1
+  fi
+  printf '%s\n' "$norm_ver"
 }
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -258,6 +492,94 @@ print(next((
   fi
 }
 
+# Resolve latest stable layr0-v* / v* tag via plain HTTPS web redirect
+# (zero api.github.com calls, immune to unauthenticated 60 req/hr IP rate limits).
+# Exit codes:
+#   0 -> resolved version printed to stdout
+#   1 -> redirect did not yield a layr0-v*/v* tag (caller may fall back to GITHUB_API_URL)
+#   2 -> security/validation failure (caller must fail closed immediately)
+resolve_latest_version_via_redirect() {
+  hdr_file="$(mktemp)"
+  if ! http_code="$(curl_request_once "$LATEST_RELEASE_URL" "$hdr_file" /dev/null)"; then
+    rm -f "$hdr_file"
+    return 1
+  fi
+
+  case "$http_code" in
+    301|302|303|307|308) ;;
+    *)
+      rm -f "$hdr_file"
+      return 1
+      ;;
+  esac
+
+  loc_rc=0
+  if location="$(extract_location_header "$hdr_file")"; then
+    :
+  else
+    loc_rc=$?
+  fi
+  rm -f "$hdr_file"
+  if [ "$loc_rc" -eq 2 ]; then
+    echo "Error: refusing redirect with duplicate Location headers from ${LATEST_RELEASE_URL}." >&2
+    return 2
+  fi
+  if [ "$loc_rc" -ne 0 ] || [ -z "$location" ]; then
+    echo "Error: release redirect from ${LATEST_RELEASE_URL} is missing a Location header." >&2
+    return 2
+  fi
+
+  case "$location" in
+    *@*|*\\*|*[[:space:]]*)
+      echo "Error: refusing unsafe release redirect Location: ${location}" >&2
+      return 2
+      ;;
+    https://*) ;;
+    *)
+      echo "Error: refusing non-HTTPS release redirect: ${location}" >&2
+      return 2
+      ;;
+  esac
+
+  loc_host="$(extract_url_host "$location")"
+  if [ "$loc_host" != "github.com" ]; then
+    echo "Error: refusing release redirect to unexpected host '${loc_host}': ${location}" >&2
+    return 2
+  fi
+
+  if [ "$location" = "https://github.com/${REPO}/releases" ]; then
+    return 1
+  fi
+
+  expected_tag_prefix="https://github.com/${REPO}/releases/tag/"
+  case "$location" in
+    "${expected_tag_prefix}"*)
+      tag="${location#"$expected_tag_prefix"}"
+      if ! is_valid_ascii_version_chars "$tag"; then
+        echo "Error: refusing malformed release tag in redirect: ${location}" >&2
+        return 2
+      fi
+      case "$tag" in
+        layr0-v*|v[0-9]*)
+          if norm_tag="$(normalize_version "$tag")"; then
+            printf '%s\n' "$norm_tag"
+            return 0
+          fi
+          return 2
+          ;;
+        *)
+          # Valid tag for another package in this repo (e.g. mcp-v*, py-v*); fall back to API.
+          return 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "Error: refusing unexpected release redirect target: ${location}" >&2
+      return 2
+      ;;
+  esac
+}
+
 resolve_latest_version() {
   if [ -n "$CLI_VERSION" ]; then
     normalize_version "$CLI_VERSION"
@@ -269,6 +591,21 @@ resolve_latest_version() {
   fi
 
   require_cmd curl
+
+  if [ -n "$LATEST_RELEASE_URL_EXPLICIT" ] || [ -z "$GITHUB_API_URL_EXPLICIT" ]; then
+    validate_url_scheme "$LATEST_RELEASE_URL"
+    redirect_rc=0
+    if redirect_ver="$(resolve_latest_version_via_redirect)"; then
+      printf '%s\n' "$redirect_ver"
+      return 0
+    else
+      redirect_rc=$?
+    fi
+    if [ "$redirect_rc" -eq 2 ]; then
+      exit 1
+    fi
+  fi
+
   validate_url_scheme "$GITHUB_API_URL"
 
   if command -v jq >/dev/null 2>&1; then
@@ -351,12 +688,12 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Downloading layr0 ${VERSION} (${TARGET})..." >&2
-if ! curl_fetch "$ASSET_URL" -o "${WORK_DIR}/${ARCHIVE}"; then
+if ! curl_fetch_to_file "$ASSET_URL" "${WORK_DIR}/${ARCHIVE}"; then
   echo "Error: failed to download release archive ${ASSET_URL}." >&2
   fallback
   exit 1
 fi
-if ! curl_fetch "$CHECKSUM_URL" -o "${WORK_DIR}/${ARCHIVE}.sha256"; then
+if ! curl_fetch_to_file "$CHECKSUM_URL" "${WORK_DIR}/${ARCHIVE}.sha256"; then
   echo "Error: failed to download SHA-256 checksum ${CHECKSUM_URL}." >&2
   fallback
   exit 1

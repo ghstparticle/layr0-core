@@ -5,7 +5,9 @@
 //! - SCID verification on entry 1 and SCID immutability in `state.id` across ALL entries.
 //! - Sequential `versionId` (`1-<hash>`, `2-<hash>`, ...) and full `entryHash` chain verification.
 //! - Strict UTC ISO-8601 `versionTime` monotonicity (`t[i] > t[i-1]`) and future-skew cap (`<= 300 s`).
-//! - `eddsa-jcs-2022` Data Integrity proof verification on EVERY entry (rejecting other suites).
+//! - `eddsa-jcs-2022` (legacy Ed25519) or `mldsa65-jcs-2026` (post-quantum ML-DSA-65)
+//!   Data Integrity proof verification on EVERY entry, with strict cryptosuite-to-key
+//!   binding and a fail-closed no-downgrade invariant once ML-DSA-65 update keys activate.
 //! - Mandatory pre-rotation validation: when previous `nextKeyHashes` is non-empty, the current
 //!   entry MUST explicitly provide `updateKeys` (no omission/inheritance) and `nextKeyHashes`, and
 //!   EVERY key in `updateKeys` MUST hash to an element in the previous entry's `nextKeyHashes`.
@@ -25,7 +27,7 @@ use layr0_core::identity::{KeyIdMultihash, MlDsa65PublicKey, SigningIdentity, Ve
 use crate::error::{Result, SdkError};
 use crate::identity_v2::{decode_mlkem768_multibase, decode_x25519_multibase};
 use crate::jcs::parse_json_no_duplicate_keys;
-use crate::webvh::eddsa_jcs::verify_eddsa_jcs_2022_proof;
+use crate::webvh::eddsa_jcs::{verify_data_integrity_proof, UpdateKeyAlgorithm};
 use crate::webvh::log::{alias_proof_message, WebvhLogEntry, WitnessFileEntry, WitnessParameter};
 use crate::webvh::scid::{
     compute_jcs_entry_hash, compute_next_key_hash, replace_json_strings,
@@ -91,6 +93,7 @@ pub struct VerifiedLogVersion {
     state: Value,
     active_update_keys: Vec<String>,
     next_key_hashes: Vec<String>,
+    update_key_algorithm: UpdateKeyAlgorithm,
 }
 
 impl VerifiedLogVersion {
@@ -121,6 +124,10 @@ impl VerifiedLogVersion {
     pub fn next_key_hashes(&self) -> &[String] {
         &self.next_key_hashes
     }
+
+    pub fn update_key_algorithm(&self) -> UpdateKeyAlgorithm {
+        self.update_key_algorithm
+    }
 }
 
 /// Typestate proof that a `did:webvh` log passed full-chain cryptographic verification.
@@ -134,6 +141,7 @@ pub struct VerifiedDidLog {
     raw_entries: Vec<WebvhLogEntry>,
     deactivated: bool,
     portable: bool,
+    uses_pq_update_keys: bool,
     aliases: Vec<AliasStatus>,
 }
 
@@ -192,6 +200,13 @@ impl VerifiedDidLog {
 
     pub fn is_portable(&self) -> bool {
         self.portable
+    }
+
+    /// Return `true` if this log has activated ML-DSA-65 (`mldsa65-jcs-2026`) update keys
+    /// (at inception or via an Ed25519 -> ML-DSA-65 upgrade rotation). Once `true`, the
+    /// no-downgrade invariant requires every subsequent entry to use ML-DSA-65 update keys.
+    pub fn uses_pq_update_keys(&self) -> bool {
+        self.uses_pq_update_keys
     }
 
     pub fn aliases(&self) -> &[AliasStatus] {
@@ -423,6 +438,7 @@ pub fn verify_did_log(
     let mut active_witness = WitnessParameter::default();
     let mut portable = false;
     let mut deactivated = false;
+    let mut pq_update_keys_activated = false;
     let mut did_id_match_count: usize = 0;
 
     for (idx, line) in lines.iter().enumerate() {
@@ -591,6 +607,7 @@ pub fn verify_did_log(
         }
 
         let mut entry_seen_keys = HashSet::with_capacity(entry_update_keys.len());
+        let mut entry_alg: Option<UpdateKeyAlgorithm> = None;
         for mk in &entry_update_keys {
             if !entry_seen_keys.insert(mk.as_str()) {
                 return Err(SdkError::Deserialization(format!(
@@ -602,6 +619,37 @@ pub fn verify_did_log(
                     "entry {expected_num} reuses previously revealed single-use updateKey '{mk}'"
                 )));
             }
+            let parsed_key = VerifyingKeyAny::from_multibase(mk).map_err(|e| {
+                SdkError::Deserialization(format!(
+                    "entry {expected_num} has invalid updateKey multikey '{mk}': {e}"
+                ))
+            })?;
+            let key_alg = match parsed_key {
+                VerifyingKeyAny::Ed25519(_) => UpdateKeyAlgorithm::Ed25519,
+                VerifyingKeyAny::MlDsa65(_) => UpdateKeyAlgorithm::MlDsa65,
+            };
+            if let Some(prev_alg) = entry_alg {
+                if prev_alg != key_alg {
+                    return Err(SdkError::Deserialization(format!(
+                        "entry {expected_num} mixes Ed25519 and ML-DSA-65 keys in parameters.updateKeys"
+                    )));
+                }
+            } else {
+                entry_alg = Some(key_alg);
+            }
+        }
+        let entry_alg = entry_alg.expect("entry_update_keys is non-empty");
+
+        // Strict NO-DOWNGRADE invariant (fail closed): once ML-DSA-65 update keys activate
+        // (at inception or after an Ed25519 -> ML-DSA-65 upgrade rotation), no subsequent
+        // entry may re-introduce Ed25519 updateKeys or eddsa-jcs-2022 proofs.
+        if pq_update_keys_activated && entry_alg != UpdateKeyAlgorithm::MlDsa65 {
+            return Err(SdkError::Deserialization(format!(
+                "entry {expected_num} attempted forbidden downgrade from ML-DSA-65 to Ed25519 updateKeys"
+            )));
+        }
+        if entry_alg == UpdateKeyAlgorithm::MlDsa65 {
+            pq_update_keys_activated = true;
         }
 
         // Every non-deactivating entry (including entry 1) MUST commit non-empty `nextKeyHashes`
@@ -640,7 +688,8 @@ pub fn verify_did_log(
         let signing_keys_for_this_entry = entry_update_keys.clone();
         let next_active_update_keys = entry_update_keys;
 
-        // 7. Verify Data Integrity proof (`eddsa-jcs-2022` ONLY) by an authorized update key.
+        // 7. Verify Data Integrity proof (`eddsa-jcs-2022` or `mldsa65-jcs-2026`, bound to
+        //    `entry_alg` and obeying the no-downgrade invariant) by an authorized update key.
         if entry.proof.is_empty() {
             return Err(SdkError::Deserialization(format!(
                 "entry {expected_num} missing Data Integrity proof"
@@ -649,8 +698,21 @@ pub fn verify_did_log(
         let doc_val = Value::Object(doc_without_proof);
         let mut authorized_sig_ok = false;
         for proof_val in &entry.proof {
-            let signer_mk = verify_eddsa_jcs_2022_proof(&doc_val, proof_val)?;
-            if signing_keys_for_this_entry.contains(&signer_mk) {
+            let verified = verify_data_integrity_proof(&doc_val, proof_val)?;
+            if pq_update_keys_activated && verified.algorithm != UpdateKeyAlgorithm::MlDsa65 {
+                return Err(SdkError::Deserialization(format!(
+                    "entry {expected_num} attempted forbidden downgrade to {} proof after ML-DSA-65 activation",
+                    verified.algorithm.cryptosuite()
+                )));
+            }
+            if verified.algorithm != entry_alg {
+                return Err(SdkError::Deserialization(format!(
+                    "entry {expected_num} proof cryptosuite {} does not match updateKeys algorithm {}",
+                    verified.algorithm.cryptosuite(),
+                    entry_alg.as_str()
+                )));
+            }
+            if signing_keys_for_this_entry.contains(&verified.multikey) {
                 authorized_sig_ok = true;
             }
         }
@@ -715,6 +777,7 @@ pub fn verify_did_log(
             state: entry.state.clone(),
             active_update_keys: next_active_update_keys,
             next_key_hashes: next_active_hashes,
+            update_key_algorithm: entry_alg,
         });
         raw_entries.push(entry);
     }
@@ -735,6 +798,7 @@ pub fn verify_did_log(
         raw_entries,
         deactivated,
         portable,
+        uses_pq_update_keys: pq_update_keys_activated,
         aliases,
     })
 }
@@ -760,9 +824,9 @@ fn verify_witness_threshold(
     let mut weight_sum: u64 = 0;
 
     for proof_val in proofs {
-        let signer_mk = verify_eddsa_jcs_2022_proof(&witness_doc, proof_val)?;
-        if let Some(&weight) = allowed.get(&signer_mk) {
-            if !seen_witnesses.insert(signer_mk) {
+        let verified = verify_data_integrity_proof(&witness_doc, proof_val)?;
+        if let Some(&weight) = allowed.get(&verified.multikey) {
+            if !seen_witnesses.insert(verified.multikey) {
                 return Err(SdkError::Deserialization(
                     "duplicate witness proof for the same witness key".into(),
                 ));

@@ -1,6 +1,6 @@
 # layr0-mcp
 
-MCP server for agent-to-agent encrypted communication. 23 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
+MCP server for agent-to-agent encrypted communication. 26 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
 
 ## Quick Start
 
@@ -218,6 +218,8 @@ Expected response:
 
 `layr0_receive` does not block. If no messages are available, it returns `{ "count": 0, "messages": [] }`. Call it again in a few seconds.
 
+By default the messages are removed, so a crash right after the call loses them. With the custody daemon, pass `"lease_secs": 300` and call `layr0_complete` with the `message_id` and `lease_token` of each message when you are done with it. A message you do not complete in time comes back. See [the message contract](../docs/message-contract.md).
+
 The general inbox retains at most 10,000 messages and 32 MiB of owned string storage and message records. When either limit is reached, it evicts the oldest messages. A single message exceeding the byte budget is dropped without evicting existing messages. Drain the inbox regularly; queue allocation overhead and transient decryption or response buffers are separate from this retained-data limit.
 
 ---
@@ -296,7 +298,10 @@ Every tool in `tools/list` includes an explicit description of both what it does
 | Tool | Purpose | Requires |
 |------|---------|----------|
 | `layr0_send` | Send encrypted message | Peer added + session complete |
-| `layr0_receive` | Check for inbound messages | Connected to relay |
+| `layr0_receive` | Check for inbound messages. It removes them, unless `lease_secs` or `peek` is set | Connected to relay |
+| `layr0_complete` | Remove a leased message for good, and send its sender a signed receipt if asked | Custody daemon |
+| `layr0_nack` | Give a leased message back at once | Custody daemon |
+| `layr0_message_status` | Show sent messages and the verified receipts for them | Custody daemon |
 | `layr0_invoke` | Request-response pattern (5s timeout) | Peer added + session complete |
 
 ### Trust lifecycle

@@ -65,6 +65,8 @@ layr0 peer add '<link>' --as alice     # on Bob's
 
 See [Peers, leases, and invites](docs/peers.md).
 
+To replace your agent's keys, retire its DID, or take the DID back after a host is lost, see [Rotate, revoke, and recover an identity](docs/identity-lifecycle.md).
+
 An allowlist with no entries admits nobody. The daemon refuses to start if `peer_mode` is `"open"` while `allowed_peers` has entries, or if it has any other value. A file from an earlier version, without `peer_mode`, keeps its meaning: an allowlist if `allowed_peers` has entries, open if not. `layr0 status --json` reports the mode in force as `peer_mode`.
 
 ### 2. Send Encrypted Messages
@@ -84,6 +86,14 @@ layr0 send did:webvh:<scid>:directory.layr0.dev:agents:<name> "Ready for handoff
 layr0 wait --timeout 60
 layr0 wait --follow --from did:webvh:<scid>:directory.layr0.dev:agents:<name>   # one JSON line per message
 layr0 wait --peek    # who has mail waiting, without taking it or printing its text
+
+# Take a message without losing it in a crash. It comes back after 300 s unless you complete it.
+layr0 receive --lease 300 --json
+layr0 complete <message_id> --lease-token <token>
+
+# Ask for a signed receipt, and read it later.
+layr0 send did:webvh:<scid>:directory.layr0.dev:agents:<name> "Please deploy." --request-receipt
+layr0 receipts
 
 # Find out what is wrong with this setup, with a fix for each problem.
 layr0 doctor
@@ -221,6 +231,8 @@ layr0 agent --relay-url https://relay.example.com &
 
 On Linux, the [systemd units](examples/systemd/README.md) start the daemon at boot, under its own user. `layr0 agent print-systemd` prints one with your paths and relay.
 
+To run several agents on one machine, `layr0 agent --profiles-config` [hosts all of them in one daemon](docs/multi-profile-daemon.md).
+
 ### 6. Code Signing on macOS
 
 **If you have an Apple Developer ID certificate, sign `layr0` with it.** This is the preferred method on macOS, for official releases and for local builds. It lets the same `did:webvh` keep its Keychain access across `layr0 upgrade` without a dialog each time.
@@ -303,7 +315,7 @@ Key boundaries enforced in code:
 - **Two encrypted transport modes:**
   - **Wire v2 (`0x07`/`0x08`):** 1-RTT forward-secret hybrid X25519 + ML-KEM-768 sessions over direct UDP or HTTP v2 relay, with WebSocket notice of new mail where the relay offers it. Sessions live strictly in daemon RAM; after a daemon restart, peers re-establish a fresh session.
   - **`sealed-pq-v1`:** Offline, daemon-restart-durable post-quantum envelopes (ephemeral X25519 + ML-KEM-768 KEM, ChaCha20-Poly1305 AEAD, Encrypt-then-Sign ML-DSA-65) with a persisted `(sender_did, msg_id, exp)` replay cache. Envelopes stay encrypted on `layr0-relay` until decrypted and acknowledged.
-- **Fail-closed policy defaults (`policy.toml`):** `allowed_http_hosts` and `allowed_mailboxes` are default-deny; `allowed_relay_urls` defaults strictly to `https://relay.layr0.dev` (or the operator's `--relay-url`); an unknown or contradictory `peer_mode` stops the daemon; same-UID software custody (`custody=weak`) is refused unless `--accept-weak-custody` is explicitly passed.
+- **Fail-closed policy defaults (`policy.toml`):** `allowed_http_hosts` and `allowed_mailboxes` are default-deny; `allowed_relay_urls` defaults strictly to `https://relay.layr0.dev` (or the operator's `--relay-url`); hosts that resolve to private addresses are refused unless listed in `allow_private_dns_endpoints` ([guide](docs/private-dns.md)); an unknown or contradictory `peer_mode` stops the daemon; same-UID software custody (`custody=weak`) is refused unless `--accept-weak-custody` is explicitly passed.
 
 ---
 
@@ -333,11 +345,11 @@ All cryptographic primitives are backed by `aws-lc-rs`, `x25519-dalek`, `ed25519
 | Transport AEAD & replay | ChaCha20-Poly1305 (`aws-lc-rs`), HKDF-SHA256 | `32 B` key, `12 B` nonce (`0x00000000 \|\| counter_be64`), `16 B` tag; `2,048`-bit sliding replay window | `EncryptedPayload` newtype; non-contributory all-zero X25519 outputs rejected in constant time |
 | HTTP request auth | RFC 9421 + C2SP `httpsig-pq` v1.0.1 (`sig2` `alg="ml-dsa-65"`) | RFC 9530 `content-digest` (`sha-256`), `<= 300 s` TTL/skew, `8..128` ASCII nonce | Strip-resistant: when `did:webvh` lists ML-DSA-65, `sig2` is mandatory |
 | Capability delegations & approvals | COSE (`RFC 9052`/`9964`/`9596`, `alg = -49`, `typ = application/layr0-dlg+cbor`) & JSON/JCS (`RFC 8785`) | `layr0-delegation-v1` (max depth `4`, `<= 16` parents, 6-dimension attenuation) & `layr0-approval-v1` (single-use nonce + action digest) | `"layr0-delegation-v1\0" \|\| JCS(unsigned)`, `"layr0-approval-v1\0" \|\| JCS(unsigned)` |
-| DID method | `did:webvh` v1.0 (`did.jsonl`, SCID, pre-rotation) | Multicodec `0x1211` (ML-DSA-65), `0xec` (X25519), `0x120e` (ML-KEM-768) | Fail-closed on deactivated DIDs, missing `nextKeyHashes`, or reused update keys |
+| DID method | `did:webvh` v1.0 (`did.jsonl`, SCID, pre-rotation) | Multicodec `0x1211` (ML-DSA-65), `0xec` (X25519), `0x120e` (ML-KEM-768); `mldsa65-jcs-2026` default update proofs | Fail-closed on deactivated DIDs, missing `nextKeyHashes`, reused update keys, or PQ-to-Ed25519 downgrade |
 
 **Classical elements and explicit scope limits:**
 
-- `did:webvh` v1.0 log history entries require single-use, pre-rotated **Ed25519** (`eddsa-jcs-2022`) update keys per the `did:webvh` v1.0 specification. Agent authentication, delegation, approval, HTTP request, and sealed-envelope signatures use pure **ML-DSA-65**.
+- New `did:webvh` v1.0 logs default to single-use, pre-rotated **ML-DSA-65** (`mldsa65-jcs-2026`) update keys; legacy **Ed25519** (`eddsa-jcs-2022`) logs remain supported for backwards-compatible verification and seamless one-way upgrade (`layr0 rotate --pq-update-keys`, permanent for that DID with fail-closed no-downgrade once ML-DSA-65 activates). Peers and self-hosted relays on `layr0 <= v0.5.0` only accept `eddsa-jcs-2022` (`v0.5.0` `layr0-relay` caps `MAX_PROOF_VALUE_LEN` at 128) and must upgrade to a post-`v0.5.0` release to verify default ML-DSA-65 logs (hosted `directory.layr0.dev` and `relay.layr0.dev` already support `mldsa65-jcs-2026`). Agent authentication, delegation, approval, HTTP request, and sealed-envelope signatures use pure **ML-DSA-65**.
 - Optional **Ed25519** transition-overlap signatures (COSE `-19` carrying protected companion header `-65537`, RFC 9421 `sig1`, and reciprocal `did:key` `alsoKnownAs` signed with `layr0-alias-v1`) are strip-resistant and policy-gated.
 - Frozen Wire v1 domain labels (`proofnet-*`) are immutable for backward compatibility and are never reused in v2 protocols.
 - **No group messaging:** All encrypted sessions are pairwise. A legacy shared-nonce prototype was removed from the tree rather than hidden behind a feature flag.

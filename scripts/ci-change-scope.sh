@@ -64,7 +64,7 @@ else
       layr0/src/agent/owner_auth.rs) run_fuzz=true ;;
       Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|.cargo/*) run_fuzz=true ;;
       build.rs|*/build.rs|rust-toolchain|rust-toolchain.toml) run_fuzz=true ;;
-      .github/workflows/ci.yml|scripts/ci-change-scope.sh) run_fuzz=true ;;
+      .github/workflows/ci.yml|scripts/ci-change-scope.sh|scripts/ci-target-hygiene.sh) run_fuzz=true ;;
     esac
     case "$path" in
       src/*|stress/*) explore=true ;;
@@ -73,7 +73,7 @@ else
       layr0/src/verify.rs|layr0/src/agent/owner_auth.rs) explore=true ;;
     esac
     case "$path" in
-      .github/workflows/ci.yml|.github/workflows/release-layr0.yml)
+      .github/workflows/ci.yml|.github/workflows/release-layr0.yml|scripts/ci-target-hygiene.sh)
         rust_changed=true; policy_changed=true ;;
       # Read by mcp/tests/packaging_manifests.rs and scripts/tests/test_packaging_manifests.py.
       server.json|mcp_config.json|orca-plugin.json|.claude-plugin/*|.antigravity-plugin/*|packaging/*|skills/layr0/SKILL.md|scripts/build-mcpb.sh)

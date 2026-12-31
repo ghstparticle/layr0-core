@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use layr0_sdk::egress::EgressPolicy;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::aliases::has_did_prefix;
@@ -233,6 +234,8 @@ struct PolicyFile {
     multimail_service_did: Option<String>,
     allowed_http_hosts: Vec<String>,
     allowed_relay_urls: Vec<String>,
+    allow_private_dns_endpoints: Vec<String>,
+    https_proxy: Option<String>,
     approval_timeout_secs: u64,
     allow_sealed_fallback: bool,
     trusted_owner_roots: Vec<String>,
@@ -247,6 +250,23 @@ fn parse_leases(text: &str) -> Result<PeerLeases, String> {
     let peer_mode = policy.peer_mode.unwrap_or(PeerMode::Allowlist);
     check_peer_settings(peer_mode, &policy.allowed_peers, &policy.peer_leases)?;
     Ok(policy.peer_leases)
+}
+
+/// Read `allow_private_dns_endpoints` and `https_proxy` from `<state_dir>/policy.toml`.
+///
+/// Without a file that can be read and that is valid, no endpoint is trusted.
+pub fn load_egress_policy(state_dir: &Path) -> EgressPolicy {
+    let path = state_dir.join("policy.toml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return EgressPolicy::default();
+    };
+    toml::from_str::<PolicyFile>(&text)
+        .map_err(|e| e.message().to_string())
+        .and_then(|p| EgressPolicy::new(&p.allow_private_dns_endpoints, p.https_proxy.as_deref()))
+        .unwrap_or_else(|e| {
+            tracing::warn!(path = %path.display(), error = %e, "ignoring invalid egress settings");
+            EgressPolicy::default()
+        })
 }
 
 /// Whether an expired lease in `<state_dir>/policy.toml` withholds trust from `did`.
@@ -340,6 +360,29 @@ mod tests {
         assert!(lease_withholds_trust(&dir, peer, now));
         std::fs::remove_file(dir.join("policy.toml")).unwrap();
         assert!(!lease_withholds_trust(&dir, peer, now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn egress_settings_need_a_valid_file() {
+        let dir = std::env::temp_dir().join(format!("layr0-egress-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(load_egress_policy(&dir), EgressPolicy::default());
+        for text in [
+            "",
+            "allow_private_dns_endpoints = [\"*\"]",
+            "allow_private_dns_endpoints = [\"relay.example.com\", \"*.example.com\"]",
+            "allow_private_dns_endpoints = true",
+            "allow_private_dns_endpoints = [\"relay.example.com\"]\nmax_ttl_secs = \"x\"",
+            "https_proxy = \"http://proxy.corp.internal:3128\"",
+        ] {
+            std::fs::write(dir.join("policy.toml"), text).unwrap();
+            assert_eq!(load_egress_policy(&dir), EgressPolicy::default(), "{text}");
+        }
+        let text = "allow_private_dns_endpoints = [\"relay.example.com\"]";
+        std::fs::write(dir.join("policy.toml"), text).unwrap();
+        let expected = EgressPolicy::new(&["relay.example.com".to_string()], None).unwrap();
+        assert_eq!(load_egress_policy(&dir), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

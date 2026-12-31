@@ -17,7 +17,7 @@ This specification binds directly to the following standards and defines only La
 - **RFC 9596** — COSE `typ` header parameter (label `16`).
 - **RFC 9421** + **C2SP `httpsig-pq` v1.0.1** — HTTP Message Signatures (`alg="ml-dsa-65"` and `alg="ed25519"`).
 - **RFC 8785** — JSON Canonicalization Scheme (JCS, UTF-16 code-unit key sorting, ES2015 `Number::toString`).
-- **`did:webvh` v1.0** — Verifiable History DID Method (`did.jsonl`, SCID, `entryHash`, mandatory `eddsa-jcs-2022`, pre-rotation `nextKeyHashes`, `did-witness.json`).
+- **`did:webvh` v1.0** — Verifiable History DID Method (`did.jsonl`, SCID, `entryHash`, `mldsa65-jcs-2026` post-quantum and legacy `eddsa-jcs-2022` Data Integrity proofs, pre-rotation `nextKeyHashes`, `did-witness.json`).
 
 ---
 
@@ -28,17 +28,33 @@ This specification binds directly to the following standards and defines only La
    - Cross-runtime verification (`aws-lc-rs`, Cloudflare `workerd` `webcrypto_modern_algorithms`, Apple CryptoKit `SecureEnclave.MLDSA65`) is proven in CI (`tests/xruntime/`).
 2. **Prohibited algorithms:** NIST **P-384** (multicodec `0x1201`), deprecated COSE `-8` / JWS `"EdDSA"`, and composite signatures MUST be rejected.
 3. **Transition overlap (Ed25519):**
-   - Ed25519 is permitted ONLY (a) as single-use, pre-rotated `did:webvh` v1.0 update keys (Q1=A), and (b) as a separate parallel signature in `COSE_Sign`, A2A `signatures[]`, or RFC 9421 `sig1` during transition overlap.
+   - Ed25519 is permitted ONLY (a) for legacy single-use, pre-rotated `did:webvh` v1.0 update keys (`eddsa-jcs-2022`) prior to upgrading a log to `mldsa65-jcs-2026`, and (b) as a separate parallel signature in `COSE_Sign`, A2A `signatures[]`, or RFC 9421 `sig1` during transition overlap.
    - Proposed Ed25519 overlap retirement date: **2027-06-30** (set by policy, not hard-coded into verification defaults).
 4. **Offline key anchor (`kid`):** `kid = multihash(sha2-256, raw_pk) = 0x12 || 0x20 || SHA-256(raw_pk)` (34 raw bytes in COSE header `4`, base58btc `Qm...` in JWS/RFC 9421).
 
 ---
 
-## 3. `did:webvh` v1.0 Profile (Q1=A)
+## 3. `did:webvh` v1.0 Profile (Post-Quantum `mldsa65-jcs-2026` + Legacy `eddsa-jcs-2022`)
 
 - Identifier: `did:webvh:<SCID>:<host>[:path...]` (directory default: `did:webvh:<SCID>:directory.layr0.dev:agents:<name>`).
 - `parameters.method` MUST equal `"did:webvh:1.0"`.
-- **Mandatory pre-rotation & single-use update keys:** Every non-deactivating entry in a Layr0 `did:webvh` log (including entry 1) MUST carry non-empty `nextKeyHashes` and use single-use Ed25519 update keys (`eddsa-jcs-2022` ONLY). Every subsequent entry MUST explicitly carry `updateKeys` (whose hashes ALL appear in the previous entry's `nextKeyHashes` and NONE of which were used in any earlier entry) and non-empty `nextKeyHashes` (unless deactivating). Deactivated DIDs yield zero active signing keys and MUST fail verification.
+- **Mandatory pre-rotation & single-use update keys:** Every non-deactivating entry in a Layr0 `did:webvh` log (including entry 1) MUST carry non-empty `nextKeyHashes` and use single-use update keys (`mldsa65-jcs-2026` or legacy `eddsa-jcs-2022` ONLY). Every subsequent entry MUST explicitly carry `updateKeys` (whose hashes ALL appear in the previous entry's `nextKeyHashes` and NONE of which were used in any earlier entry) and non-empty `nextKeyHashes` (unless deactivating). Deactivated DIDs yield zero active signing keys and MUST fail verification.
+- **Post-quantum `mldsa65-jcs-2026` Data Integrity proof format:**
+  - `type`: `"DataIntegrityProof"`
+  - `cryptosuite`: `"mldsa65-jcs-2026"`
+  - `proofPurpose`: `"assertionMethod"`
+  - `verificationMethod`: `"did:key:z...#z..."` where the multibase key encodes ML-DSA-65 (`multicodec 0x1211`, varint `0x91 0x24`, 1,952-byte FIPS 204 public key).
+  - Canonical signing input (64 bytes): `SHA-256(JCS(proofOptionsWithoutProofValue)) || SHA-256(JCS(documentWithoutProof))`, signed with pure FIPS 204 ML-DSA-65 using the **empty context (`ctx = ""`)** (directly verifiable via WebCrypto `crypto.subtle.verify({ name: "ML-DSA-65" }, key, sig, hashData)`).
+  - `proofValue`: multibase base58btc (`z...`) encoding of the exact 3,309-byte ML-DSA-65 signature (strict length enforcement).
+  - `updateKeys` / `nextKeyHashes`: `updateKeys` carries bare `z...` Multikey strings; `nextKeyHashes` commits via `base58btc(0x12 0x20 || SHA-256(utf8(multikey)))` identically for both Ed25519 and ML-DSA-65.
+- **Upgrade & strict NO-DOWNGRADE invariant (fail closed):**
+  - Existing Ed25519 (`eddsa-jcs-2022`) logs remain valid for backwards compatibility.
+  - An Ed25519 log MAY upgrade seamlessly to ML-DSA-65 by committing an ML-DSA-65 `nextKeyHashes` entry under its current Ed25519 update key and signing the next entry with that ML-DSA-65 key (`mldsa65-jcs-2026`).
+  - Mixing Ed25519 and ML-DSA-65 keys inside the same entry's `updateKeys`, or cross-algorithm mismatches (`mldsa65-jcs-2026` with an Ed25519 key or `eddsa-jcs-2022` with an ML-DSA-65 key), MUST fail closed.
+  - **No-downgrade:** Once any entry activates ML-DSA-65 `updateKeys` / `mldsa65-jcs-2026` proofs (at inception or after an upgrade rotation), verifiers MUST reject any subsequent entry that re-introduces an Ed25519 `updateKey` or `eddsa-jcs-2022` proof. This invariant governs `parameters.updateKeys` and entry proofs; witness proofs in `did-witness.json` remain independent and may use either `eddsa-jcs-2022` or `mldsa65-jcs-2026` bound to each witness's `did:key` algorithm.
+- **Log size & entry caps with emergency headroom:** Maximum `did.jsonl` size is **1 MiB (`1,048,576` bytes)** and **100 entries** across `layr0-sdk`, `layr0`, `layr0-relay`, and `directory.layr0.dev` (~50 ML-DSA-65 entries at ~19–20 KiB/entry, or 100 Ed25519 entries at ~6–7 KiB/entry). Routine rotations (`layr0 rotate`) reserve both **48 KiB** of byte headroom (`MAX_ROTATION_DID_LOG_BYTES = 999,424` bytes) and **2 emergency entries** (`MAX_ROTATION_DID_LOG_ENTRIES = 98` entries) inside those hard limits so `layr0 recover` and `layr0 revoke` remain publishable even after rotations fill capacity.
+- **Recovery key (optional):** `nextKeyHashes` MAY contain the hash of one offline recovery update key (`layr0-recovery-key-mldsa65-v1` 32-byte ML-DSA-65 seed, or legacy `layr0-recovery-key-v1` Ed25519 seed before PQ activation) next to that of the operational one. Either key alone may sign the next entry (subject to the no-downgrade invariant). An entry signed by the operational key SHOULD repeat the hash of the unused recovery key. Verifiers treat both keys alike.
+- **Deactivation:** the final entry sets `parameters.deactivated` to `true` and `nextKeyHashes` to `[]`, and its `updateKeys` holds the key that signs it. Verifiers MUST reject any later entry.
 - **DID Document keys:**
   - `authentication` / `assertionMethod`: ML-DSA-65 Multikey (`multicodec 0x1211`, varint `0x91 0x24`, base58btc `z...`) + optional legacy Ed25519 Multikey (`0xed01`) during overlap.
   - `keyAgreement`: Independent static X25519 Multikey (`0xec01`). **No static ML-KEM key** is published in v2.
@@ -194,7 +210,7 @@ The Rust implementation enforces the following invariants. The last column names
 | **INV-3** | **Received-bytes COSE verification:** `Sig_structure` is computed strictly over verbatim received `protected` and `payload` bstrs, never re-encoded maps. | `sdk/src/cose.rs` | `sdk/tests/cose_vectors.rs` |
 | **INV-4** | **PQ strip-resistance:** If issuer lists an ML-DSA-65 key OR an Ed25519 sig carries `pq-companion` (`-65537` / `pq_companion`), a verified ML-DSA-65 sig matching that `kid` is mandatory (across COSE, A2A Agent Cards, and RFC 9421 HTTP `sig2`). | `sdk/src/cose.rs`, `sdk/src/agent_card.rs`, `sdk/src/httpsig.rs` | `sdk/tests/cose_vectors.rs`, `sdk/tests/httpsig_c2sp.rs` |
 | **INV-5** | **Key-ID binding (`H(pk) == kid`):** Whenever `kid` is present, `0x12 0x20 \|\| SHA-256(raw_pk) == kid` is verified in constant time before trusting the key. | `src/identity/mldsa.rs`, `sdk/src/cose.rs`, `sdk/src/mm_proof.rs` | `sdk/tests/cose_vectors.rs`, `sdk/tests/mm_proof.rs` |
-| **INV-6** | **Mandatory pre-rotation & single-use update keys:** Every non-deactivating entry carries non-empty `nextKeyHashes`; subsequent entries carry explicit `updateKeys` (no inheritance, no key reuse across log history) whose EVERY key hashes into previous `nextKeyHashes`; only `eddsa-jcs-2022` proofs are accepted; `entryHash` and `SCID` are immutable; deactivated DIDs expose zero active keys. | `sdk/src/webvh/{resolve,eddsa_jcs,log}.rs`, `sdk/src/agent_card.rs` | `sdk/tests/webvh_spec_vectors.rs`, `sdk/tests/httpsig_c2sp.rs` |
+| **INV-6** | **Mandatory pre-rotation, single-use update keys & PQ no-downgrade:** Every non-deactivating entry carries non-empty `nextKeyHashes`; subsequent entries carry explicit homogeneous `updateKeys` (no inheritance, no key reuse, no mixed Ed25519+ML-DSA-65) whose EVERY key hashes into previous `nextKeyHashes`; only `mldsa65-jcs-2026` (strictly bound to `0x1211` ML-DSA-65, 3,309 B sig, empty ctx) and legacy `eddsa-jcs-2022` (strictly bound to `0xed` Ed25519, 64 B sig) proofs are accepted; once ML-DSA-65 update keys activate, any downgrade to Ed25519 fails closed; `entryHash` and `SCID` are immutable; deactivated DIDs expose zero active keys. | `sdk/src/webvh/{resolve,eddsa_jcs,log}.rs`, `sdk/src/agent_card.rs`, `relay/src/did_resolver.rs` | `sdk/tests/webvh_spec_vectors.rs`, `sdk/tests/webvh_mldsa65_vectors.rs`, `sdk/tests/httpsig_c2sp.rs` |
 | **INV-7** | **Reciprocal alias integrity:** `alsoKnownAs` legacy `did:key` is trusted ONLY with a valid `layr0-alias-v1` signature from that legacy key. | `sdk/src/webvh/resolve.rs` | `sdk/tests/webvh_spec_vectors.rs` |
 | **INV-8** | **Hash-linked `prf` DAG & attenuation:** Every parent delegation in `prf` MUST match its unique 34-byte `sha2-256` multihash (`<= 8` per node, global visit budget `<= 64` with memoization), `parent.aud == child.iss`, `parent.sub == child.sub`, and `child.cmd ⊆ parent.cmd`. | `sdk/src/delegation_v2.rs` | `sdk/tests/delegation_v2.rs` |
 | **INV-9** | **Fail-closed `pol`, unknown fields, & time bounds:** Unknown CBOR/JSON/JWS-header fields and unknown `pol` predicates fail closed; `nbf <= exp`, `nbf - 300 <= now <= exp + 300`, `/email/*` TTL `<= 86,400 s`; JCS rejects duplicate JSON keys and excessive nesting. | `sdk/src/delegation_v2.rs`, `sdk/src/jcs.rs`, `sdk/src/jws.rs` | `sdk/tests/delegation_v2.rs`, `sdk/tests/jcs_vectors.rs`, `sdk/tests/cose_vectors.rs` |
@@ -219,4 +235,5 @@ Implementations conforming to this specification (including MultiMail v2) MUST p
 | `sdk/tests/vectors/mm_proof/v4_negative.json` | Adversarial `X-MM-Proof` v4 fixtures with explicit `expected_error_tag` (tampered `Cc`, `X-MM-Msg-Id`, `iat`, Subject, body, missing/duplicate `X-MM-Msg-Id`, missing/dup/extra/zero/reordered/oversized/bare-LF chunks, non-canonical `n`, `h` mismatch, tampered sig, `From != pol.from`, TTL > 86,400 s, `v=3` rejection, `COSE_Sign` rejection) |
 | `sdk/tests/vectors/mm_proof/mm_body_v1.json` | `mm-body-v1` canonical MIME leaf body hash vectors (text normalization, charset transcoding, binary leaf, multi-leaf ordering, negative cases) |
 | `sdk/tests/vectors/mm_proof/subject_decode.json` | §5.5 Header unfolding & RFC 2047 Subject decoding vectors (B/Q encoding, charsets, adjacent word collapse, embedded CR/LF/NUL & malformed rejections) |
+| `test-vectors/webvh-mldsa65-update-proofs.json` | Cross-runtime `mldsa65-jcs-2026` `did:webvh` proof unit vector (64 B JCS hash input, 1,974 B SPKI, 3,309 B empty-context sig), pure ML-DSA-65 lifecycle (inception -> rotate -> recover -> deactivate), seamless Ed25519 -> ML-DSA-65 upgrade, legacy Ed25519 backwards compatibility, and 11 fail-closed negative vectors (downgrades, mixed keys, cross-algorithm mismatches, tampered/truncated sigs, uncommitted/reused keys) |
 | `tests/xruntime/run.sh` | Bidirectional Rust ↔ Cloudflare `workerd` (`webcrypto_modern_algorithms`) ML-DSA-65 raw, COSE_Sign1, RFC 9421 `sig2`, `mm-body-v1`, Subject decoding, and `X-MM-Proof` v4 golden vector verification |

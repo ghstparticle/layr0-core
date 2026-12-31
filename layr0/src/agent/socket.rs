@@ -1,6 +1,9 @@
 //! Unix domain socket transport and peer credential extraction for `layr0 agent` (U13 / KTD8).
 //!
 //! Framing: `[1B protocol_version = 1][4B big-endian length][CBOR payload]`.
+//! A client with an IPC token sends its request as
+//! `[1B protocol_version = 2][4B big-endian length of the CBOR payload][32B token][CBOR payload]`.
+//! Only a daemon that requires a token accepts version 2. Responses are always version 1.
 //! Peer identity:
 //! - Linux: `SO_PEERCRED` (`libc::ucred`)
 //! - macOS: `getpeereid` + `LOCAL_PEERPID` (`SOL_LOCAL`)
@@ -10,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
+use zeroize::Zeroizing;
 
+use crate::agent::ipc_token::{client_token, IpcToken, IPC_TOKEN_LEN};
 use crate::agent::ops::{AgentOp, AgentResponse, MAX_RPC_FRAME_BYTES, SOCKET_PROTOCOL_VERSION};
 
 /// OS-authenticated credentials of the process connected to the Unix domain socket.
@@ -91,12 +96,26 @@ pub fn extract_peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentia
     })
 }
 
+/// Frame version of a request that carries an IPC token.
+const TOKEN_FRAME_VERSION: u8 = 2;
+
 /// Read one versioned, length-prefixed CBOR frame.
 pub async fn read_cbor_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let (_, mut payload) = read_request_frame(reader, false).await?;
+    Ok(std::mem::take(&mut *payload))
+}
+
+/// Read one request frame and the IPC token in it, if any. Unless `accept_token` is set, a frame
+/// with a token is refused like any other unknown version. The request can hold a secret.
+pub(crate) async fn read_request_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    accept_token: bool,
+) -> io::Result<(Option<IpcToken>, Zeroizing<Vec<u8>>)> {
     let mut header = [0u8; 5];
     reader.read_exact(&mut header).await?;
     let proto_ver = header[0];
-    if proto_ver != SOCKET_PROTOCOL_VERSION {
+    let has_token = accept_token && proto_ver == TOKEN_FRAME_VERSION;
+    if proto_ver != SOCKET_PROTOCOL_VERSION && !has_token {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported socket protocol version {proto_ver} (expected {SOCKET_PROTOCOL_VERSION})"),
@@ -109,14 +128,29 @@ pub async fn read_cbor_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result
             format!("invalid CBOR frame length {len}"),
         ));
     }
-    let mut payload = vec![0u8; len];
+    let token = if has_token {
+        let mut raw = Zeroizing::new([0u8; IPC_TOKEN_LEN]);
+        reader.read_exact(&mut *raw).await?;
+        Some(IpcToken::from_bytes(*raw))
+    } else {
+        None
+    };
+    let mut payload = Zeroizing::new(vec![0u8; len]);
     reader.read_exact(&mut payload).await?;
-    Ok(payload)
+    Ok((token, payload))
 }
 
 /// Write one versioned, length-prefixed CBOR frame.
 pub async fn write_cbor_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
+    write_request_frame(writer, None, payload).await
+}
+
+async fn write_request_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    token: Option<&IpcToken>,
     payload: &[u8],
 ) -> io::Result<()> {
     if payload.is_empty() || payload.len() > MAX_RPC_FRAME_BYTES {
@@ -126,9 +160,15 @@ pub async fn write_cbor_frame<W: AsyncWrite + Unpin>(
         ));
     }
     let mut header = [0u8; 5];
-    header[0] = SOCKET_PROTOCOL_VERSION;
+    header[0] = match token {
+        Some(_) => TOKEN_FRAME_VERSION,
+        None => SOCKET_PROTOCOL_VERSION,
+    };
     header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
     writer.write_all(&header).await?;
+    if let Some(token) = token {
+        writer.write_all(token.as_bytes()).await?;
+    }
     writer.write_all(payload).await?;
     writer.flush().await?;
     Ok(())
@@ -138,6 +178,7 @@ pub async fn write_cbor_frame<W: AsyncWrite + Unpin>(
 #[derive(Clone, Debug)]
 pub struct AgentClient {
     socket_path: PathBuf,
+    token: Option<IpcToken>,
 }
 
 /// Classified error from [`AgentClient::call_classified`] separating "daemon not running"
@@ -163,10 +204,26 @@ impl std::fmt::Display for AgentCallError {
 impl std::error::Error for AgentCallError {}
 
 impl AgentClient {
+    /// A client that sends no IPC token. Always use this one for `operator.sock`.
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            token: None,
         }
+    }
+
+    pub fn with_token(mut self, token: IpcToken) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    /// A client for `agent.sock` with the token from `--ipc-token-file`, `LAYR0_IPC_TOKEN`, or
+    /// `LAYR0_IPC_TOKEN_FILE`, if one is set.
+    pub fn for_agent_socket(socket_path: impl Into<PathBuf>) -> Result<Self, String> {
+        Ok(Self {
+            socket_path: socket_path.into(),
+            token: client_token()?,
+        })
     }
 
     /// Resolve socket path from explicit `--socket`, explicit `--state-dir` (`<state_dir>/agent.sock`),
@@ -225,8 +282,8 @@ impl AgentClient {
     /// Send one typed [`AgentOp`] and classify connection failures so callers can distinguish
     /// a stopped daemon from permission, I/O, or protocol errors.
     pub async fn call_classified(&self, op: &AgentOp) -> Result<AgentResponse, AgentCallError> {
-        let mut req_bytes = Vec::new();
-        ciborium::into_writer(op, &mut req_bytes)
+        let mut req_bytes = Zeroizing::new(Vec::new());
+        ciborium::into_writer(op, &mut *req_bytes)
             .map_err(|e| AgentCallError::Protocol(format!("encode AgentOp CBOR: {e}")))?;
         let mut stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
             let msg = format!(
@@ -240,14 +297,26 @@ impl AgentClient {
                 _ => AgentCallError::Transport(msg),
             }
         })?;
-        write_cbor_frame(&mut stream, &req_bytes)
+        write_request_frame(&mut stream, self.token.as_ref(), &req_bytes)
             .await
             .map_err(|e| AgentCallError::Transport(format!("write socket frame: {e}")))?;
         let resp_bytes = read_cbor_frame(&mut stream)
             .await
             .map_err(|e| AgentCallError::Transport(format!("read socket frame: {e}")))?;
-        ciborium::from_reader(resp_bytes.as_slice())
-            .map_err(|e| AgentCallError::Protocol(format!("decode AgentResponse CBOR: {e}")))
+        let resp = ciborium::from_reader(resp_bytes.as_slice())
+            .map_err(|e| AgentCallError::Protocol(format!("decode AgentResponse CBOR: {e}")))?;
+        match resp {
+            AgentResponse::Error { code, message }
+                if self.token.is_some() && code == "bad_frame" =>
+            {
+                Err(AgentCallError::Protocol(format!(
+                    "the daemon at {} does not use IPC tokens, but one is set \
+                     (--ipc-token-file, LAYR0_IPC_TOKEN or LAYR0_IPC_TOKEN_FILE): {message}",
+                    self.socket_path.display()
+                )))
+            }
+            resp => Ok(resp),
+        }
     }
 
     /// Low-level helper sending raw CBOR bytes (also used by fuzz/property tests).
@@ -258,7 +327,7 @@ impl AgentClient {
                 self.socket_path.display()
             )
         })?;
-        write_cbor_frame(&mut stream, cbor_payload)
+        write_request_frame(&mut stream, self.token.as_ref(), cbor_payload)
             .await
             .map_err(|e| format!("write socket frame: {e}"))?;
         read_cbor_frame(&mut stream)

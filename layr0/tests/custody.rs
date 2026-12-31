@@ -827,6 +827,8 @@ approval_timeout_secs = 1
             peer_did: "did:webvh:unknown:example.test".into(),
             payload: b"hello".to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         },
         AgentOp::Recv {
             max_messages: Some(10),
@@ -1092,6 +1094,9 @@ fn mlkem768_custody_persists_publishes_in_webvh_and_migrates_legacy_state_dirs()
         did_jsonl: legacy_v2.did_jsonl().unwrap(),
         created_at: "2026-01-01T00:00:00Z".to_string(),
         keychain_account: None,
+        revoked: false,
+        staged: None,
+        next_update_key_alg: None,
     };
     let mut legacy_pub_cbor = Vec::new();
     ciborium::into_writer(&legacy_pub, &mut legacy_pub_cbor).unwrap();

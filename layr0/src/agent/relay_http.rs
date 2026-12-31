@@ -15,7 +15,9 @@
 //! - Normalizes relay base URLs identically to `layr0-relay` (lowercase scheme/host,
 //!   strip default `:443`/`:80`, reject path/query/fragment/credentials).
 //! - Enforces SSRF-safe DNS-pinned IPv4/IPv6 global-unicast validation, `.no_proxy()`,
-//!   `redirect::Policy::none()`, TLS 1.3 minimum, and bounded response reads.
+//!   `redirect::Policy::none()`, TLS 1.3 minimum, and bounded response reads. Only a relay that
+//!   the operator lists in `allow_private_dns_endpoints` may resolve to a private address or be
+//!   reached through `https_proxy`; see [`layr0_sdk::egress`].
 //! - Plaintext `http://` is rejected by default; `--allow-insecure-local-relay` permits
 //!   `http://` strictly for explicit loopback IP literals (`127.0.0.1` / `[::1]`).
 //! - Outbound message delivery accepts ONLY [`EncryptedPayload`] at compile time so
@@ -31,10 +33,12 @@ use chrono::Utc;
 use serde::de::{self, DeserializeOwned, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
+use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 
 use layr0_core::crypto::sealed::{SealedEnvelopeV1, SEALED_PQ_V1_RELAY_TYPE};
 use layr0_core::types::EncryptedPayload;
+use layr0_sdk::egress::{EgressPolicy, PinnedProxy, ProxyResolveError};
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HTTPSIG_MAX_REQUEST_TTL_SECS};
 use layr0_sdk::standalone::{
     MANAGED_RELAY_MAX_PAYLOAD_BYTES, RELAY_FRAGMENT_BUDGET, SELF_HOSTED_RELAY_FRAGMENT_BUDGET,
@@ -102,6 +106,15 @@ pub enum RelayClientError {
         "this relay has no webhooks (HTTP {status}); a self-hosted layr0-relay does not offer them"
     )]
     WebhooksUnsupported { status: u16 },
+}
+
+impl From<ProxyResolveError> for RelayClientError {
+    fn from(e: ProxyResolveError) -> Self {
+        match e {
+            ProxyResolveError::Blocked(m) => Self::SsrfBlocked(m),
+            ProxyResolveError::Unavailable(m) => Self::Transport(m),
+        }
+    }
 }
 
 impl RelayClientError {
@@ -419,12 +432,23 @@ pub(super) struct ResolvedRelayTarget {
     pub(super) port: u16,
     pub(super) is_https: bool,
     pub(super) pinned_hostname_addrs: Option<Vec<SocketAddr>>,
+    /// Set only for an endpoint the operator lists. The proxy then resolves the hostname.
+    pub(super) proxy: Option<PinnedProxy>,
 }
 
 impl ResolvedRelayTarget {
+    /// Open a TCP stream that ends at the relay, for the WebSocket client.
+    pub(super) async fn connect_tcp(&self) -> Result<TcpStream, RelayClientError> {
+        let connected = match &self.proxy {
+            Some(proxy) => proxy.connect(&self.host, self.port).await,
+            None => TcpStream::connect(&self.connect_addrs()?[..]).await,
+        };
+        connected.map_err(|e| RelayClientError::Transport(format!("TCP connect failed: {e}")))
+    }
+
     /// Return the SSRF-validated socket addresses to dial directly (pinned DNS answers for
     /// hostnames, or the explicit parsed IP literal + port).
-    pub(super) fn connect_addrs(&self) -> Result<Vec<SocketAddr>, RelayClientError> {
+    fn connect_addrs(&self) -> Result<Vec<SocketAddr>, RelayClientError> {
         if let Some(ref addrs) = self.pinned_hostname_addrs {
             return Ok(addrs.clone());
         }
@@ -438,9 +462,18 @@ impl ResolvedRelayTarget {
     }
 }
 
+async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(ip) = egress_tests::fake_dns(host) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
+}
+
 pub(super) async fn validate_and_resolve_relay_target(
     raw_url: &str,
     allow_insecure_local_relay: bool,
+    egress: &EgressPolicy,
 ) -> Result<ResolvedRelayTarget, RelayClientError> {
     let origin = normalize_relay_origin(raw_url).map_err(RelayClientError::InvalidUrl)?;
     let parsed = reqwest::Url::parse(&origin)
@@ -474,6 +507,7 @@ pub(super) async fn validate_and_resolve_relay_target(
                 port,
                 is_https: false,
                 pinned_hostname_addrs: None,
+                proxy: None,
             })
         }
         "https" => {
@@ -485,6 +519,7 @@ pub(super) async fn validate_and_resolve_relay_target(
                         port,
                         is_https: true,
                         pinned_hostname_addrs: None,
+                        proxy: None,
                     });
                 }
                 if !is_globally_routable_ip(ip) {
@@ -498,6 +533,7 @@ pub(super) async fn validate_and_resolve_relay_target(
                     port,
                     is_https: true,
                     pinned_hostname_addrs: None,
+                    proxy: None,
                 });
             }
 
@@ -507,28 +543,34 @@ pub(super) async fn validate_and_resolve_relay_target(
                 )));
             }
 
-            let resolved =
-                tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), port)))
-                    .await
-                    .map_err(|_| {
-                        RelayClientError::Transport(format!(
-                            "DNS resolution timed out for '{host}'"
-                        ))
-                    })?
-                    .map_err(|e| {
-                        RelayClientError::Transport(format!(
-                            "DNS resolution failed for '{host}': {e}"
-                        ))
-                    })?;
+            let trust = egress.trust_for(&host, port);
+            if let Some(proxy) = trust.https_proxy() {
+                let proxy = proxy.resolve(DNS_TIMEOUT, lookup_host).await?;
+                return Ok(ResolvedRelayTarget {
+                    origin,
+                    host,
+                    port,
+                    is_https: true,
+                    pinned_hostname_addrs: None,
+                    proxy: Some(proxy),
+                });
+            }
 
-            let addrs: Vec<SocketAddr> = resolved.collect();
+            let addrs = tokio::time::timeout(DNS_TIMEOUT, lookup_host(&host, port))
+                .await
+                .map_err(|_| {
+                    RelayClientError::Transport(format!("DNS resolution timed out for '{host}'"))
+                })?
+                .map_err(|e| {
+                    RelayClientError::Transport(format!("DNS resolution failed for '{host}': {e}"))
+                })?;
             if addrs.is_empty() {
                 return Err(RelayClientError::Transport(format!(
                     "DNS returned no addresses for '{host}'"
                 )));
             }
             for addr in &addrs {
-                if !is_globally_routable_ip(addr.ip()) {
+                if !trust.permits_ip(addr.ip()) {
                     return Err(RelayClientError::SsrfBlocked(format!(
                         "relay host '{host}' resolved to non-public address {}",
                         addr.ip()
@@ -536,12 +578,16 @@ pub(super) async fn validate_and_resolve_relay_target(
                 }
             }
 
+            #[cfg(test)]
+            let addrs = egress_tests::stand_in(&host, addrs);
+
             Ok(ResolvedRelayTarget {
                 origin,
                 host,
                 port,
                 is_https: true,
                 pinned_hostname_addrs: Some(addrs),
+                proxy: None,
             })
         }
         other => Err(RelayClientError::InvalidUrl(format!(
@@ -563,8 +609,10 @@ impl DaemonRelayClient {
     pub async fn connect(
         raw_url: &str,
         allow_insecure_local_relay: bool,
+        egress: &EgressPolicy,
     ) -> Result<(Self, String), RelayClientError> {
-        let target = validate_and_resolve_relay_target(raw_url, allow_insecure_local_relay).await?;
+        let target =
+            validate_and_resolve_relay_target(raw_url, allow_insecure_local_relay, egress).await?;
 
         layr0_sdk::install_pq_tls_provider();
         let mut builder = reqwest::Client::builder()
@@ -577,6 +625,15 @@ impl DaemonRelayClient {
         }
         if let Some(ref addrs) = target.pinned_hostname_addrs {
             builder = builder.resolve_to_addrs(&target.host, addrs);
+        }
+        if let Some(ref proxy) = target.proxy {
+            builder = proxy
+                .apply(builder)
+                .map_err(|e| RelayClientError::Transport(format!("https_proxy: {e}")))?;
+        }
+        #[cfg(test)]
+        {
+            builder = egress_tests::trust_test_ca(builder);
         }
         let http = builder
             .build()
@@ -1089,6 +1146,9 @@ async fn read_json_or_error<T: DeserializeOwned>(
 }
 
 #[cfg(test)]
+pub(super) mod egress_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1222,6 +1282,7 @@ mod tests {
 
     #[tokio::test]
     async fn ssrf_blocks_loopback_private_linklocal_and_local_hosts_by_default() {
+        let strict = EgressPolicy::default();
         for blocked in [
             "http://127.0.0.1:8787",
             "http://[::1]:8787",
@@ -1249,7 +1310,7 @@ mod tests {
             "https://metadata.google.internal",
             "https://intranet",
         ] {
-            let err = validate_and_resolve_relay_target(blocked, false)
+            let err = validate_and_resolve_relay_target(blocked, false, &strict)
                 .await
                 .err()
                 .expect("expected SSRF rejection");
@@ -1261,13 +1322,15 @@ mod tests {
 
         // With allow_insecure_local_relay=true, ONLY explicit loopback IPs are allowed over http://
         assert!(
-            validate_and_resolve_relay_target("http://127.0.0.1:8787", true)
+            validate_and_resolve_relay_target("http://127.0.0.1:8787", true, &strict)
                 .await
                 .is_ok()
         );
-        assert!(validate_and_resolve_relay_target("http://[::1]:8787", true)
-            .await
-            .is_ok());
+        assert!(
+            validate_and_resolve_relay_target("http://[::1]:8787", true, &strict)
+                .await
+                .is_ok()
+        );
         // Private / cloud metadata / non-loopback HTTP still blocked even with opt-in!
         for still_blocked in [
             "http://169.254.169.254",
@@ -1277,7 +1340,7 @@ mod tests {
             "https://169.254.169.254",
             "https://10.0.0.1",
         ] {
-            let err = validate_and_resolve_relay_target(still_blocked, true)
+            let err = validate_and_resolve_relay_target(still_blocked, true, &strict)
                 .await
                 .err()
                 .expect("expected SSRF rejection even with allow_insecure_local_relay");

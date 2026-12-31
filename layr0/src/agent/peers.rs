@@ -1,6 +1,8 @@
 //! The peers in force: reloading them from `policy.toml` while the daemon runs, and acting on
 //! leases that expire.
 
+use std::sync::atomic::Ordering;
+
 use layr0_mcp::aliases::alias_for_did_in_dir;
 use layr0_mcp::leases::OnExpiry;
 
@@ -39,7 +41,13 @@ impl AgentDaemon {
         self.peers_response(disconnected)
     }
 
-    fn audit_peer_op(&self, creds: &PeerCredentials, op: &str, result: &str, detail: Option<&str>) {
+    pub(super) fn audit_peer_op(
+        &self,
+        creds: &PeerCredentials,
+        op: &str,
+        result: &str,
+        detail: Option<&str>,
+    ) {
         let _ = self.audit.record(creds.pid, creds.uid, op, result, detail);
     }
 
@@ -184,7 +192,11 @@ impl AgentDaemon {
                 )
             })
             .collect();
+        if self.revoked.load(Ordering::SeqCst) {
+            notices.push("This identity has been revoked. Its keys are destroyed.".to_string());
+        }
         if channel == SocketChannel::Operator {
+            notices.extend(self.pending_change_notice());
             notices.extend(self.pairing_notices());
         }
         notices

@@ -14,6 +14,8 @@ use crate::custody::CustodyIdentity;
 
 /// Maximum response body read from the directory publish endpoint (64 KiB).
 const MAX_PUBLISH_RESPONSE_BYTES: usize = 64 * 1024;
+/// Maximum `did.jsonl` size that a directory accepts (`1 MiB`).
+const MAX_DID_LOG_BYTES: usize = layr0_sdk::webvh::MAX_DID_LOG_BYTES;
 /// HTTP connect and request timeout for directory publishing.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -181,6 +183,76 @@ pub fn resolve_publish_url(
     }
 }
 
+pub(crate) fn http_client() -> Result<reqwest::Client, String> {
+    layr0_sdk::install_pq_tls_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(PUBLISH_TIMEOUT)
+        .timeout(PUBLISH_TIMEOUT)
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+/// The log that the directory serves now, not verified. `None` if it has none for this DID.
+pub(crate) async fn get_log(client: &reqwest::Client, url: &str) -> Result<Option<String>, String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("GET {url} failed: {e}"))?;
+    match resp.status().as_u16() {
+        200 => {}
+        404 => return Ok(None),
+        status => return Err(format!("GET {url} returned HTTP {status}")),
+    }
+    let (body, complete) = read_body(resp, MAX_DID_LOG_BYTES, url).await?;
+    if !complete {
+        return Err(format!("{url} serves more than {MAX_DID_LOG_BYTES} bytes"));
+    }
+    String::from_utf8(body)
+        .map(Some)
+        .map_err(|_| format!("{url} does not serve UTF-8"))
+}
+
+/// Post the full log. Returns the HTTP status and the start of the answer.
+pub(crate) async fn post_log(
+    client: &reqwest::Client,
+    url: &str,
+    did_jsonl: String,
+) -> Result<(u16, String), String> {
+    let resp = client
+        .post(url)
+        .header("Content-Type", "application/jsonl+json")
+        .body(did_jsonl)
+        .send()
+        .await
+        .map_err(|e| format!("POST {url} failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let (body, _) = read_body(resp, MAX_PUBLISH_RESPONSE_BYTES, url).await?;
+    Ok((status, String::from_utf8_lossy(&body).trim().to_string()))
+}
+
+/// Read at most `max` bytes. The flag says whether that was all.
+async fn read_body(
+    mut resp: reqwest::Response,
+    max: usize,
+    url: &str,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading response from {url}: {e}"))?
+    {
+        let take = chunk.len().min(max - body.len());
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            return Ok((body, false));
+        }
+    }
+    Ok((body, true))
+}
+
 pub async fn run_publish(args: PublishArgs) -> Result<PublishResult, String> {
     let state_dir = match args.state_dir {
         Some(dir) => dir,
@@ -228,36 +300,7 @@ pub async fn run_publish(args: PublishArgs) -> Result<PublishResult, String> {
         args.allow_directory_mismatch,
     )?;
 
-    layr0_sdk::install_pq_tls_provider();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(PUBLISH_TIMEOUT)
-        .timeout(PUBLISH_TIMEOUT)
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-
-    let mut resp = client
-        .post(&url)
-        .header("Content-Type", "application/jsonl+json")
-        .body(did_jsonl)
-        .send()
-        .await
-        .map_err(|e| format!("POST {url} failed: {e}"))?;
-
-    let status = resp.status().as_u16();
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("failed reading response from {url}: {e}"))?
-    {
-        let remaining = MAX_PUBLISH_RESPONSE_BYTES.saturating_sub(body.len());
-        if remaining == 0 {
-            break;
-        }
-        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-    }
-    let body_text = String::from_utf8_lossy(&body).trim().to_string();
+    let (status, body_text) = post_log(&http_client()?, &url, did_jsonl).await?;
 
     if status != 200 && status != 201 {
         return Err(format!(

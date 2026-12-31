@@ -20,8 +20,8 @@ use tokio::sync::{watch, Semaphore};
 use crate::config::{Clock, MAX_DID_LEN};
 use crate::error::RelayError;
 
-/// Hard response cap for fetched `did.jsonl` logs (`256 KiB`, matching directory.layr0.dev).
-pub const MAX_DID_LOG_BYTES: usize = 262_144;
+/// Hard response cap for fetched `did.jsonl` logs (`1 MiB`, matching directory.layr0.dev and ML-DSA-65 log sizing).
+pub const MAX_DID_LOG_BYTES: usize = 1_048_576;
 
 /// Maximum log entries permitted in a fetched `did.jsonl` (`100`, matching directory.layr0.dev).
 pub const MAX_DID_LOG_ENTRIES: usize = 100;
@@ -36,10 +36,19 @@ pub const MAX_VERIFICATION_METHODS_PER_ENTRY: usize = 32;
 pub const MAX_VERSION_ID_LEN: usize = 128;
 
 /// Maximum `proofValue` string length permitted in a `did.jsonl` proof (R3-P1-A).
-pub const MAX_PROOF_VALUE_LEN: usize = 128;
+///
+/// Accommodates both `eddsa-jcs-2022` (`<= 89` chars) and `mldsa65-jcs-2026`
+/// (3,309-byte ML-DSA-65 signature in base58btc `z...` = `<= 4,521` chars).
+pub const MAX_PROOF_VALUE_LEN: usize = 4_800;
 
-/// Maximum `verificationMethod` URI/ref length permitted in a `did.jsonl` entry (R3-P1-A).
+/// Maximum `verificationMethod` URI/ref length permitted in a `did.jsonl` DID document (R3-P1-A).
 pub const MAX_VERIFICATION_METHOD_LEN: usize = 4_096;
+
+/// Maximum `proof.verificationMethod` URI length permitted in a `did.jsonl` proof.
+///
+/// Accommodates ML-DSA-65 `did:key:z...#z...` URIs (1,954-byte multikey repeated twice:
+/// `<= 5,349` chars).
+pub const MAX_PROOF_VERIFICATION_METHOD_LEN: usize = 6_144;
 
 /// Maximum `publicKeyMultibase` string length permitted in a `did.jsonl` entry (R3-P1-A).
 pub const MAX_PUBLIC_KEY_MULTIBASE_LEN: usize = 4_096;
@@ -123,11 +132,15 @@ impl CachedDidIdentity {
     }
 }
 
+/// Shortest time between two [`DidResolver::refresh_cached`] fetches of one DID.
+const REFRESH_COOLDOWN_SECS: u64 = 5;
+
 struct CacheEntry {
     identity: Arc<CachedDidIdentity>,
     estimated_bytes: usize,
     expires_at: u64,
     last_used: u64,
+    last_refresh: Option<u64>,
 }
 
 /// Bounded LRU + TTL cache capped by BOTH entry count and total estimated bytes.
@@ -192,8 +205,10 @@ impl DidLruCache {
             return;
         }
 
+        let mut last_refresh = None;
         if let Some(prev) = self.entries.remove(&identity.did) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
+            last_refresh = prev.last_refresh;
         }
 
         if self.entries.len() >= self.capacity
@@ -237,8 +252,24 @@ impl DidLruCache {
                 estimated_bytes: entry_bytes,
                 expires_at,
                 last_used: tick,
+                last_refresh,
             },
         );
+    }
+
+    /// Whether the cached entry of `did` may be fetched again now. Grants it once per cooldown.
+    fn claim_refresh(&mut self, did: &str, now: u64) -> bool {
+        let Some(entry) = self.entries.get_mut(did) else {
+            return false;
+        };
+        if entry
+            .last_refresh
+            .is_some_and(|at| now.saturating_sub(at) < REFRESH_COOLDOWN_SECS)
+        {
+            return false;
+        }
+        entry.last_refresh = Some(now);
+        true
     }
 
     fn invalidate(&mut self, did: &str) {
@@ -255,6 +286,7 @@ pub struct ResolvedDid {
     pub from_cache: bool,
 }
 
+type Flight = watch::Receiver<Option<FlightResult>>;
 type FlightResult = Result<Arc<CachedDidIdentity>, FlightError>;
 
 #[derive(Clone, Debug)]
@@ -300,7 +332,7 @@ pub struct DidResolver {
     semaphore_acquire_timeout: Duration,
     clock: Arc<dyn Clock>,
     cache: Arc<Mutex<DidLruCache>>,
-    in_flight: Arc<Mutex<HashMap<String, watch::Receiver<Option<FlightResult>>>>>,
+    in_flight: Arc<Mutex<HashMap<String, Flight>>>,
     fetch_semaphore: Arc<Semaphore>,
     verify_semaphore: Arc<Semaphore>,
 }
@@ -395,45 +427,87 @@ impl DidResolver {
             });
         }
 
-        let mut rx = {
+        self.fetch_shared(did).await
+    }
+
+    /// Fetch the log of a cached DID again, because a request names a key that the cached copy
+    /// lacks: the caller may have rotated its keys.
+    ///
+    /// Anyone can cause this, so it happens at most once per [`REFRESH_COOLDOWN_SECS`] and DID.
+    /// Returns `None` within that time, unless a fetch is under way that can be shared.
+    ///
+    /// The caller is not authenticated yet, so this only replaces an entry and never adds one: the
+    /// DID may have been evicted meanwhile. A deactivation is the exception, because it has to
+    /// take effect at once and no request of that DID will ever be authenticated.
+    pub async fn refresh_cached(&self, did: &str) -> Result<Option<ResolvedDid>, RelayError> {
+        let now = self.clock.now_unix_secs();
+        let flight = {
+            // One critical section, so that a flight which ends in between cannot make a request
+            // without a claim start the next. Lock order: `in_flight`, then `cache`.
             let mut flights = self.in_flight.lock();
-            if let Some(existing) = flights.get(did) {
-                existing.clone()
-            } else {
-                let (tx, rx) = watch::channel(None);
-                flights.insert(did.to_string(), rx.clone());
-
-                // Detached leader task (R2-P2-C): disconnecting callers cannot cancel this flight.
-                let resolver = self.clone();
-                let did_owned = did.to_string();
-                let flights_map = Arc::clone(&self.in_flight);
-                tokio::spawn(async move {
-                    struct InFlightGuard {
-                        map: Arc<Mutex<HashMap<String, watch::Receiver<Option<FlightResult>>>>>,
-                        did: String,
-                    }
-                    impl Drop for InFlightGuard {
-                        fn drop(&mut self) {
-                            self.map.lock().remove(&self.did);
-                        }
-                    }
-                    let _guard = InFlightGuard {
-                        map: flights_map,
-                        did: did_owned.clone(),
-                    };
-
-                    let res = resolver.fetch_and_verify_uncached(&did_owned).await;
-                    let flight_res: FlightResult = match &res {
-                        Ok(id) => Ok(Arc::clone(id)),
-                        Err(e) => Err(FlightError::from(e)),
-                    };
-                    let _ = tx.send(Some(flight_res));
-                });
-
-                rx
+            let claimed = self.cache.lock().claim_refresh(did, now);
+            match flights.get(did) {
+                Some(existing) => existing.clone(),
+                None if claimed => self.start_flight(did, &mut flights),
+                None => return Ok(None),
             }
         };
+        let resolved = Self::join_flight(flight).await?;
+        let now = self.clock.now_unix_secs();
+        let mut cache = self.cache.lock();
+        if resolved.identity.deactivated || cache.entries.contains_key(did) {
+            cache.insert(Arc::clone(&resolved.identity), now);
+        }
+        drop(cache);
+        Ok(Some(resolved))
+    }
 
+    async fn fetch_shared(&self, did: &str) -> Result<ResolvedDid, RelayError> {
+        let flight = {
+            let mut flights = self.in_flight.lock();
+            match flights.get(did) {
+                Some(existing) => existing.clone(),
+                None => self.start_flight(did, &mut flights),
+            }
+        };
+        Self::join_flight(flight).await
+    }
+
+    fn start_flight(&self, did: &str, flights: &mut HashMap<String, Flight>) -> Flight {
+        let (tx, rx) = watch::channel(None);
+        flights.insert(did.to_string(), rx.clone());
+
+        // Detached leader task (R2-P2-C): disconnecting callers cannot cancel this flight.
+        let resolver = self.clone();
+        let did_owned = did.to_string();
+        let flights_map = Arc::clone(&self.in_flight);
+        tokio::spawn(async move {
+            struct InFlightGuard {
+                map: Arc<Mutex<HashMap<String, Flight>>>,
+                did: String,
+            }
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.map.lock().remove(&self.did);
+                }
+            }
+            let _guard = InFlightGuard {
+                map: flights_map,
+                did: did_owned.clone(),
+            };
+
+            let res = resolver.fetch_and_verify_uncached(&did_owned).await;
+            let flight_res: FlightResult = match &res {
+                Ok(id) => Ok(Arc::clone(id)),
+                Err(e) => Err(FlightError::from(e)),
+            };
+            let _ = tx.send(Some(flight_res));
+        });
+
+        rx
+    }
+
+    async fn join_flight(mut rx: Flight) -> Result<ResolvedDid, RelayError> {
         loop {
             if let Some(result) = rx.borrow().clone() {
                 return result
@@ -523,12 +597,12 @@ impl DidResolver {
 /// Fast structural DoS pre-check run BEFORE any cryptographic verification (P1-2, R2-P1-A, R3-P1-A).
 ///
 /// Enforces:
-/// - Total bytes `<= MAX_DID_LOG_BYTES` (`256 KiB`)
+/// - Total bytes `<= MAX_DID_LOG_BYTES` (`1 MiB`)
 /// - Non-empty line count in `1..=MAX_DID_LOG_ENTRIES` (`100`)
 /// - `versionId <= 128` bytes, `state.id <= 1_024` bytes (`MAX_DID_LEN`)
 /// - Each line is a JSON object with `1..=MAX_PROOFS_PER_ENTRY` (`16`) proofs, NO
-///   duplicate `proofValue` strings within an entry, `proofValue <= 128` bytes, and
-///   `proof.verificationMethod <= 4_096` bytes
+///   duplicate `proofValue` strings within an entry, `proofValue <= 4_800` bytes, and
+///   `proof.verificationMethod <= 6_144` bytes
 /// - `state.verificationMethod` AND every verification-relationship array (`assertionMethod`,
 ///   `authentication`, `keyAgreement`, `capabilityInvocation`, `capabilityDelegation`) has
 ///   `<= MAX_VERIFICATION_METHODS_PER_ENTRY` (`32`) entries with NO duplicate string refs,
@@ -605,7 +679,7 @@ pub fn precheck_did_jsonl_bounds(jsonl: &str) -> Result<(), RelayError> {
                     "did:webvh proof missing verificationMethod".to_string(),
                 ));
             };
-            if vm.len() > MAX_VERIFICATION_METHOD_LEN {
+            if vm.len() > MAX_PROOF_VERIFICATION_METHOD_LEN {
                 return Err(RelayError::Forbidden(
                     "did:webvh proof verificationMethod exceeds maximum length".to_string(),
                 ));
@@ -978,7 +1052,7 @@ fn build_pinned_http_client(
 }
 
 /// Fetch a `did.jsonl` payload over HTTP(S), refusing redirects, non-200 statuses,
-/// bodies exceeding [`MAX_DID_LOG_BYTES`] (`256 KiB`), and invalid UTF-8.
+/// bodies exceeding [`MAX_DID_LOG_BYTES`] (`1 MiB`), and invalid UTF-8.
 pub async fn fetch_did_jsonl_bounded(
     client: &reqwest::Client,
     url: &str,
@@ -1070,6 +1144,11 @@ mod tests {
     use super::*;
     use layr0_sdk::identity_v2::IdentityV2;
     use layr0_sdk::webvh::sha256_multihash_b58;
+
+    /// A valid `did:key` for the fake proofs in malformed logs.
+    fn fresh_did_key() -> String {
+        layr0_core::identity::SigningIdentity::generate().to_did_key()
+    }
 
     fn sample_scid() -> String {
         sha256_multihash_b58(b"test-scid-seed")
@@ -1396,7 +1475,7 @@ mod tests {
                 "type": "DataIntegrityProof",
                 "cryptosuite": "eddsa-jcs-2022",
                 "proofPurpose": "assertionMethod",
-                "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "verificationMethod": fresh_did_key(),
                 "proofValue": format!("z{bomb}")
             }]
         })
@@ -1410,7 +1489,7 @@ mod tests {
             "type": "DataIntegrityProof",
             "cryptosuite": "eddsa-jcs-2022",
             "proofPurpose": "assertionMethod",
-            "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "verificationMethod": fresh_did_key(),
             "proofValue": format!("z{bomb}")
         });
         assert!(verify_eddsa_jcs_2022_proof(&serde_json::json!({}), &proof_json).is_err());
@@ -1678,5 +1757,58 @@ mod tests {
         let (did_201, _, _) =
             spawn_did_host(Some(wp), "201 Created", "", Some(b"[]".to_vec()), None).await;
         assert!(resolver.resolve_without_caching(&did_201).await.is_err());
+    }
+
+    #[test]
+    fn precheck_accepts_mldsa65_webvh_log_and_rejects_oversized_proof_fields() {
+        use layr0_core::identity::MlDsa65KeyPair;
+        use layr0_sdk::webvh::{create_initial_entry, serialize_did_jsonl, PreRotatedUpdateKey};
+
+        let assertion_kp = MlDsa65KeyPair::generate().unwrap();
+        let state = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+            "id": "did:webvh:{SCID}:example.com:agents:pq-relay",
+            "verificationMethod": [{
+                "id": "did:webvh:{SCID}:example.com:agents:pq-relay#pq-1",
+                "type": "Multikey",
+                "controller": "did:webvh:{SCID}:example.com:agents:pq-relay",
+                "publicKeyMultibase": assertion_kp.public_key().to_multibase(),
+            }],
+            "assertionMethod": ["did:webvh:{SCID}:example.com:agents:pq-relay#pq-1"],
+        });
+        let k1 = PreRotatedUpdateKey::generate_mldsa65().unwrap();
+        let k2 = PreRotatedUpdateKey::generate_mldsa65().unwrap();
+        let (did, entry, _) =
+            create_initial_entry(&state, k1, &k2, "2026-12-31T00:00:00Z", true, None).unwrap();
+        let jsonl = serialize_did_jsonl(std::slice::from_ref(&entry)).unwrap();
+
+        precheck_did_jsonl_bounds(&jsonl)
+            .expect("pure ML-DSA-65 did:webvh log must pass relay structural precheck");
+        let now = layr0_sdk::webvh::parse_utc_iso8601("2026-12-31T00:01:00Z").unwrap();
+        let verified = verify_did_log(&did, &jsonl, None, now)
+            .expect("pure ML-DSA-65 did:webvh log must verify cleanly");
+        assert!(verified.uses_pq_update_keys());
+
+        // Oversized proofValue (> MAX_PROOF_VALUE_LEN) must still fail closed with Forbidden.
+        let mut oversized_pv = entry.clone();
+        oversized_pv.proof[0]["proofValue"] =
+            serde_json::json!(format!("z{}", "A".repeat(MAX_PROOF_VALUE_LEN)));
+        let oversized_pv_jsonl = serialize_did_jsonl(&[oversized_pv]).unwrap();
+        assert!(matches!(
+            precheck_did_jsonl_bounds(&oversized_pv_jsonl),
+            Err(RelayError::Forbidden(_))
+        ));
+
+        // Oversized proof.verificationMethod (> MAX_PROOF_VERIFICATION_METHOD_LEN) must fail closed.
+        let mut oversized_vm = entry;
+        oversized_vm.proof[0]["verificationMethod"] = serde_json::json!(format!(
+            "did:key:z{}",
+            "A".repeat(MAX_PROOF_VERIFICATION_METHOD_LEN)
+        ));
+        let oversized_vm_jsonl = serialize_did_jsonl(&[oversized_vm]).unwrap();
+        assert!(matches!(
+            precheck_did_jsonl_bounds(&oversized_vm_jsonl),
+            Err(RelayError::Forbidden(_))
+        ));
     }
 }

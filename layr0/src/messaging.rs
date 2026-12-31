@@ -1,4 +1,5 @@
-//! `layr0 send`, `layr0 ask`, and `layr0 wait`: messaging a peer from the shell, by DID.
+//! `layr0 send`, `ask`, `wait`, `receive`, `complete`, `nack` and `receipts`: messaging a peer
+//! from the shell, by DID.
 //!
 //! The custody daemon does all cryptography. This module decides whom to talk to, resolves the
 //! peer's keys, and keeps peer text apart from the CLI's own output: peer text goes to stdout,
@@ -17,18 +18,25 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use layr0_mcp::aliases::{alias_for_did_in_dir, resolve_peer_in_dir, ALIASES_FILE_NAME};
+use layr0_mcp::leases::load_egress_policy;
 use layr0_mcp::tools::{
     config_dir, load_blocklist_at, resolve_directory_url, resolve_peer_keys_with_evidence,
     same_peer, stored_trust_level_in, wrap_untrusted_peer_data,
 };
 use layr0_sdk::directory::DirectoryClient;
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::peer_did::ValidatedPeerDid;
 use layr0_sdk::WakeMode;
 
-use crate::agent::ops::{AgentOp, AgentResponse, DaemonInboxMessage, WebvhLogBundle};
+use crate::agent::ops::{
+    contract_warning, AgentOp, AgentResponse, DaemonInboxMessage, Outcome, ReceiptAction,
+    WebvhLogBundle,
+};
 use crate::agent::relay_http::{normalize_relay_origin, DEFAULT_MANAGED_RELAY_URL};
 use crate::agent::socket::AgentClient;
-use crate::cli::{AskArgs, DaemonArgs, SendArgs, WaitArgs};
+use crate::cli::{
+    AskArgs, CompleteArgs, DaemonArgs, NackArgs, ReceiptsArgs, ReceiveArgs, SendArgs, WaitArgs,
+};
 use crate::shutdown::ShutdownWaiter;
 use crate::verify::sanitize_terminal_str;
 
@@ -61,6 +69,7 @@ pub(crate) struct Daemon {
     blocklist_dirs: Vec<PathBuf>,
     /// Directory holding `aliases.toml` for peer alias resolution and annotation.
     aliases_dir: PathBuf,
+    egress: EgressPolicy,
 }
 
 impl Daemon {
@@ -74,8 +83,9 @@ impl Daemon {
         blocklist_dirs.sort();
         blocklist_dirs.dedup();
         Ok(Self {
-            client: AgentClient::new(socket),
+            client: AgentClient::for_agent_socket(socket)?,
             blocklist_dirs,
+            egress: load_egress_policy(&aliases_dir),
             aliases_dir,
         })
     }
@@ -89,12 +99,18 @@ impl Daemon {
         Self {
             client: AgentClient::new(socket),
             blocklist_dirs: Vec::new(),
+            egress: EgressPolicy::default(),
             aliases_dir,
         }
     }
 
     pub(crate) fn resolve_peer(&self, raw: &str) -> CliResult<ValidatedPeerDid> {
         Ok(resolve_peer_in_dir(raw, &self.aliases_dir)?)
+    }
+
+    /// The `policy.toml` next to `aliases.toml` decides which endpoints may resolve privately.
+    pub(crate) fn egress(&self) -> &EgressPolicy {
+        &self.egress
     }
 
     pub(crate) fn alias_for_did(&self, did: &str) -> Option<String> {
@@ -176,13 +192,33 @@ impl Daemon {
         from: Option<&str>,
         max: usize,
     ) -> CliResult<Vec<DaemonInboxMessage>> {
+        self.receive_as(from, max, Mode::Take).await
+    }
+
+    async fn receive_as(
+        &self,
+        from: Option<&str>,
+        max: usize,
+        mode: Mode,
+    ) -> CliResult<Vec<DaemonInboxMessage>> {
         let max_messages = Some(max);
-        let op = match from {
-            Some(did) => AgentOp::RecvFrom {
-                from_did: did.to_string(),
+        let from_did = from.map(str::to_string);
+        let op = match (mode, from_did) {
+            (Mode::Take, Some(from_did)) => AgentOp::RecvFrom {
+                from_did,
                 max_messages,
             },
-            None => AgentOp::Recv { max_messages },
+            (Mode::Take, None) => AgentOp::Recv { max_messages },
+            (Mode::Lease(lease_secs), from_did) => AgentOp::LeaseInbox {
+                from_did,
+                max_messages,
+                lease_secs,
+            },
+            (Mode::Peek { dead_letters }, from_did) => AgentOp::PeekInbox {
+                from_did,
+                max_messages,
+                dead_letters,
+            },
         };
         match self.client.call(&op).await {
             // The relay is briefly unreachable. Undelivered messages stay on it.
@@ -201,19 +237,38 @@ impl Daemon {
         }
     }
 
+    /// Whether to show a message to the user. One from a blocked peer is discarded silently, and
+    /// if it was leased, it is removed so that it does not come back.
+    async fn admit(&self, msg: &DaemonInboxMessage) -> CliResult<bool> {
+        if !self.is_blocked(&msg.from_did)? {
+            return Ok(true);
+        }
+        if let (Some(message_id), Some(lease)) = (msg.contract.message_id, &msg.contract.lease) {
+            self.call(&AgentOp::CompleteMessage {
+                message_id,
+                lease_token: Some(lease.token.clone()),
+                outcome: Outcome::Rejected,
+                receipt: Some(false),
+            })
+            .await?;
+        }
+        Ok(false)
+    }
+
     /// Wait for the next message from a peer that is not blocked.
     ///
-    /// Only the metadata wait can be interrupted. A receive, which removes the message from the
-    /// daemon, always runs to completion, so a signal never discards a message.
+    /// Only the metadata wait can be interrupted. A receive, which may remove the message from
+    /// the daemon, always runs to completion, so a signal never discards a message.
     async fn next_message(
         &self,
         from: Option<&str>,
+        mode: Mode,
         deadline: Option<Instant>,
         shutdown: &mut ShutdownWaiter,
     ) -> CliResult<Next> {
         loop {
-            if let Some(msg) = self.receive(from, 1).await?.pop() {
-                if self.is_blocked(&msg.from_did)? {
+            if let Some(msg) = self.receive_as(from, 1, mode).await?.pop() {
+                if !self.admit(&msg).await? {
                     continue;
                 }
                 return Ok(Next::Message(msg));
@@ -250,6 +305,17 @@ impl Daemon {
     }
 }
 
+/// What a receive does with the messages in the daemon.
+#[derive(Clone, Copy)]
+enum Mode {
+    Take,
+    /// For this many seconds.
+    Lease(u64),
+    Peek {
+        dead_letters: bool,
+    },
+}
+
 enum Next {
     Message(DaemonInboxMessage),
     TimedOut,
@@ -277,29 +343,35 @@ pub(crate) async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<Ope
         "peer_mlkem768_pub_b64": args.pin_mlkem768,
         "peer_mldsa65_pub_b64": args.pin_mldsa65,
     });
-    let keys =
-        match resolve_peer_keys_with_evidence(&peer, &pins, args.allow_insecure_local_did).await {
-            Ok(keys) => keys,
-            Err(err) => {
-                if let Some(disabling_log) = err.disabling_webvh_log {
-                    daemon
-                        .call(&AgentOp::ObserveWebvhLog {
-                            peer_did: peer.as_str().to_string(),
-                            peer_webvh_log: WebvhLogBundle {
-                                did_jsonl: disabling_log.did_jsonl,
-                                witness_json: disabling_log.witness_json,
-                            },
-                        })
-                        .await?;
-                }
-                return Err(err
-                    .message
-                    .replace("peer_x25519_pub_b64", "--pin-x25519")
-                    .replace("peer_mlkem768_pub_b64", "--pin-mlkem768")
-                    .replace("peer_mldsa65_pub_b64", "--pin-mldsa65")
-                    .into());
+    let keys = match resolve_peer_keys_with_evidence(
+        &peer,
+        &pins,
+        args.allow_insecure_local_did,
+        daemon.egress(),
+    )
+    .await
+    {
+        Ok(keys) => keys,
+        Err(err) => {
+            if let Some(disabling_log) = err.disabling_webvh_log {
+                daemon
+                    .call(&AgentOp::ObserveWebvhLog {
+                        peer_did: peer.as_str().to_string(),
+                        peer_webvh_log: WebvhLogBundle {
+                            did_jsonl: disabling_log.did_jsonl,
+                            witness_json: disabling_log.witness_json,
+                        },
+                    })
+                    .await?;
             }
-        };
+            return Err(err
+                .message
+                .replace("peer_x25519_pub_b64", "--pin-x25519")
+                .replace("peer_mlkem768_pub_b64", "--pin-mlkem768")
+                .replace("peer_mldsa65_pub_b64", "--pin-mldsa65")
+                .into());
+        }
+    };
     if let Some(warning) = keys.report["warning"].as_str() {
         eprintln!("layr0: warning: {}", sanitize_terminal_str(warning));
     }
@@ -334,12 +406,16 @@ pub(crate) async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -
         // Without --sealed the daemon uses Wire v2, and falls back to a sealed envelope for an
         // offline peer when its policy allows that.
         sealed: args.sealed.then_some(true),
+        in_reply_to: args.in_reply_to,
+        request_receipt: args.request_receipt,
     };
     match daemon.call(&op).await? {
         AgentResponse::Sent {
             bytes_sent,
             wire_version,
             sealed,
+            message_id,
+            peer_has_contract,
             ..
         } => {
             let mut receipt = json!({
@@ -353,6 +429,15 @@ pub(crate) async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -
             if let Some(alias) = daemon.alias_for_did(&peer.did) {
                 receipt["peer_alias"] = json!(alias);
             }
+            if let Some(id) = message_id {
+                receipt["message_id"] = json!(id);
+            }
+            let is_reply = args.in_reply_to.is_some();
+            let warning = contract_warning(peer_has_contract, is_reply, args.request_receipt);
+            if let Some(warning) = warning {
+                eprintln!("layr0: warning: {warning}");
+                receipt["contract_warning"] = json!(warning);
+            }
             Ok(receipt)
         }
         other => Err(unexpected(&other)),
@@ -361,7 +446,11 @@ pub(crate) async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -
 
 fn describe_receipt(receipt: &Value) -> String {
     let field = |name: &str| receipt[name].as_str().unwrap_or_default();
-    format!("sent to {} ({})", field("to"), field("mode"))
+    let mut out = format!("sent to {} ({})", field("to"), field("mode"));
+    if let Some(id) = receipt["message_id"].as_str() {
+        out.push_str(&format!(", message id {id}"));
+    }
+    out
 }
 
 pub async fn run_send(args: SendArgs) -> CliResult<i32> {
@@ -382,11 +471,13 @@ async fn peer_wake_mode(
     did: &str,
     delay: Duration,
     allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
 ) -> Option<WakeMode> {
     tokio::time::sleep(delay).await;
     let env = std::env::var("LAYR0_DIRECTORY_URL").ok();
     let directory = DirectoryClient::new(resolve_directory_url(None, env.as_deref()))
-        .with_insecure_local_did(allow_insecure_local_did);
+        .with_insecure_local_did(allow_insecure_local_did)
+        .with_egress_policy(egress.clone());
     let entry = directory.get_card(did).await.ok()?;
     DirectoryClient::card_wake_mode(&entry)
 }
@@ -436,9 +527,14 @@ async fn send_and_wait(
         eprintln!("{}, waiting for a reply", describe_receipt(&progress.sent));
     }
     let deadline = Instant::now() + timeout;
-    let next = daemon.next_message(Some(&peer.did), Some(deadline), shutdown);
+    let next = daemon.next_message(Some(&peer.did), Mode::Take, Some(deadline), shutdown);
     let delay = WAKE_LOOKUP_DELAY.min(timeout / 2);
-    let wake_mode = peer_wake_mode(&peer.did, delay, args.allow_insecure_local_did);
+    let wake_mode = peer_wake_mode(
+        &peer.did,
+        delay,
+        args.allow_insecure_local_did,
+        daemon.egress(),
+    );
     tokio::pin!(next, wake_mode);
     // `next` is polled to the end in every case, because it may be holding a message.
     tokio::select! {
@@ -454,7 +550,8 @@ async fn send_and_wait(
     }
 }
 
-/// Replies carry no request id, so the reply is the first message from the peer after ours.
+/// Many peers do not say which message they answer, so the reply is the first message from the
+/// peer after ours. `in_reply_to` in the output tells whether it names ours.
 /// Messages it had already sent are taken out first and reported separately. The daemon no longer
 /// has those, so with `--json` every outcome after that prints them, errors included.
 pub async fn run_ask(args: AskArgs) -> CliResult<i32> {
@@ -621,9 +718,10 @@ async fn run_peek(daemon: &Daemon, args: &WaitArgs, resolved_from: Option<&str>)
     }
 }
 
-pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
-    let daemon = Daemon::new(&args.daemon)?;
-    let resolved_from = match &args.from {
+/// The daemon, on a relay if there is one, and the DID behind `--from`.
+async fn open_inbox(args: &DaemonArgs, from: Option<&str>) -> CliResult<(Daemon, Option<String>)> {
+    let daemon = Daemon::new(args)?;
+    let from = match from {
         Some(from) => {
             let did = daemon.resolve_peer(from)?.as_str().to_string();
             daemon.refuse_blocked(&did)?;
@@ -631,13 +729,143 @@ pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
         }
         None => None,
     };
-    if daemon
-        .select_relay(args.daemon.relay.as_deref())
-        .await?
-        .is_none()
-    {
+    if daemon.select_relay(args.relay.as_deref()).await?.is_none() {
         eprintln!("layr0: no relay connected, so only direct UDP peers can reach this agent. Pass --relay to connect one");
     }
+    Ok((daemon, from))
+}
+
+/// `layr0 receive`: hand out what is here now. Exits like a `wait` that timed out if nothing is.
+pub async fn run_receive(args: ReceiveArgs) -> CliResult<i32> {
+    let (daemon, from) = open_inbox(&args.daemon, args.from.as_deref()).await?;
+    let mode = match args.lease {
+        Some(secs) => Mode::Lease(secs),
+        None if args.peek => Mode::Peek {
+            dead_letters: args.dead_letters,
+        },
+        None => Mode::Take,
+    };
+    let messages = daemon
+        .receive_as(from.as_deref(), args.max.into(), mode)
+        .await?;
+    let mut printed = false;
+    for msg in &messages {
+        if !daemon.admit(msg).await? {
+            continue;
+        }
+        printed = true;
+        if args.daemon.json {
+            print_line(&message_json(msg, &daemon).to_string())?;
+        } else {
+            print_message("message", msg, &daemon)?;
+        }
+    }
+    Ok(if printed { 0 } else { EXIT_CODE_TIMEOUT })
+}
+
+pub async fn run_complete(args: CompleteArgs) -> CliResult<i32> {
+    let daemon = Daemon::new(&args.daemon)?;
+    let op = AgentOp::CompleteMessage {
+        message_id: args.message_id,
+        lease_token: args.lease_token,
+        outcome: if args.reject {
+            Outcome::Rejected
+        } else {
+            Outcome::Completed
+        },
+        receipt: match (args.receipt, args.no_receipt) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        },
+    };
+    let response = daemon.call(&op).await?;
+    let AgentResponse::Completed {
+        message_id,
+        already_completed,
+        receipt,
+    } = response
+    else {
+        return Err(unexpected(&response));
+    };
+    if args.daemon.json {
+        let out = json!({
+            "status": "completed",
+            "message_id": message_id,
+            "already_completed": already_completed,
+            "receipt": receipt,
+        });
+        print_line(&out.to_string())?;
+    } else {
+        let note = match receipt {
+            _ if already_completed => " before, nothing to do",
+            ReceiptAction::Queued => ", receipt on its way",
+            ReceiptAction::NotSent => "",
+            ReceiptAction::UnsupportedByPeer => ", but the sender cannot read a receipt",
+        };
+        print_line(&format!("completed {message_id}{note}"))?;
+    }
+    Ok(0)
+}
+
+pub async fn run_nack(args: NackArgs) -> CliResult<i32> {
+    let daemon = Daemon::new(&args.daemon)?;
+    let op = AgentOp::NackMessage {
+        message_id: args.message_id,
+        lease_token: args.lease_token,
+    };
+    let response = daemon.call(&op).await?;
+    let AgentResponse::Nacked {
+        message_id,
+        dead_letter,
+    } = response
+    else {
+        return Err(unexpected(&response));
+    };
+    let status = if dead_letter { "dead_letter" } else { "queued" };
+    if args.daemon.json {
+        let out = json!({ "status": status, "message_id": message_id });
+        print_line(&out.to_string())?;
+    } else if dead_letter {
+        print_line(&format!(
+            "{message_id} was delivered too often and is a dead letter now"
+        ))?;
+    } else {
+        print_line(&format!("{message_id} waits again"))?;
+    }
+    Ok(0)
+}
+
+/// `layr0 receipts`: one line per sent message, newest first.
+pub async fn run_receipts(args: ReceiptsArgs) -> CliResult<i32> {
+    let daemon = Daemon::new(&args.daemon)?;
+    let op = AgentOp::MessageStatus {
+        message_id: args.message_id,
+    };
+    let response = daemon.call(&op).await?;
+    let AgentResponse::MessageStatus { messages } = response else {
+        return Err(unexpected(&response));
+    };
+    for message in messages {
+        if args.daemon.json {
+            print_line(&message.to_json().to_string())?;
+            continue;
+        }
+        let status = match (&message.receipt, message.receipt_requested) {
+            (Some(receipt), _) => receipt.status.as_str(),
+            (None, true) => "no receipt yet",
+            (None, false) => "no receipt requested",
+        };
+        print_line(&format!(
+            "{} to {}: {status}",
+            message.message_id, message.peer_did
+        ))?;
+    }
+    Ok(0)
+}
+
+pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
+    let (daemon, resolved_from) = open_inbox(&args.daemon, args.from.as_deref()).await?;
 
     if args.peek {
         return run_peek(&daemon, &args, resolved_from.as_deref()).await;
@@ -647,10 +875,11 @@ pub async fn run_wait(args: WaitArgs) -> CliResult<i32> {
     let deadline = args
         .timeout
         .map(|secs| Instant::now() + Duration::from_secs(secs));
+    let mode = args.lease.map_or(Mode::Take, Mode::Lease);
     let mut received = false;
     loop {
         let next = daemon
-            .next_message(resolved_from.as_deref(), deadline, &mut shutdown)
+            .next_message(resolved_from.as_deref(), mode, deadline, &mut shutdown)
             .await?;
         match next {
             Next::Interrupted => return Ok(0),
@@ -698,6 +927,9 @@ fn message_json(msg: &DaemonInboxMessage, daemon: &Daemon) -> Value {
     if let Some(auth) = &msg.owner_auth_json {
         out["owner_auth"] = serde_json::from_str(auth).unwrap_or(Value::Null);
     }
+    for (name, value) in msg.contract.to_json() {
+        out[name] = value;
+    }
     out
 }
 
@@ -743,6 +975,18 @@ fn describe_message(kind: &str, msg: &DaemonInboxMessage, daemon: &Daemon) -> St
     let trust = stored_trust_level_in(&daemon.aliases_dir, &msg.from_did);
     let from = sanitize_terminal_str(&msg.from_did);
     let mut out = format!("--- {kind} from {from} ({trust}) ---");
+    if let Some(id) = msg.contract.message_id {
+        out.push_str(&format!("\nmessage id {id}"));
+    }
+    if let Some(answered) = msg.contract.in_reply_to {
+        out.push_str(&format!("\nin reply to {answered}"));
+    }
+    if let Some(lease) = &msg.contract.lease {
+        out.push_str(&format!(
+            "\ndelivery {}, leased with token {}",
+            msg.contract.delivery_count, lease.token
+        ));
+    }
     if trust != "trusted" {
         out.push('\n');
         out.push_str(UNTRUSTED_NOTICE);

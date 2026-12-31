@@ -309,7 +309,11 @@ async fn bad_logs_are_rejected() {
         ("tampered parameters", 200, tampered_state),
         ("another DID's log", 200, stranger.log.clone()),
         ("empty", 200, String::new()),
-        ("oversized", 200, "x".repeat(256 * 1024 + 1)),
+        (
+            "oversized",
+            200,
+            "x".repeat(layr0_sdk::webvh::MAX_DID_LOG_BYTES + 1),
+        ),
         ("too many entries", 200, "{}\n".repeat(101)),
         ("missing", 404, peer.log.clone()),
         ("redirect", 302, peer.log.clone()),

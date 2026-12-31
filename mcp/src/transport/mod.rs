@@ -13,4 +13,5 @@
 //! adapter without a second caller to serve.
 
 pub mod http;
+pub mod oauth;
 pub mod stdio;

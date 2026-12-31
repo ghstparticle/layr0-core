@@ -979,6 +979,65 @@ async fn hand_edits_show_as_drift_until_they_are_applied() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn peer_add_works_without_yes_on_non_tty_while_peer_rm_requires_yes() {
+    let net = Net::start().await;
+    let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob", Some(EMPTY_ALLOWLIST)).await;
+    let carol = net.agent("carol", None).await;
+
+    // Raw DID: `peer add` succeeds on non-TTY / closed stdin WITHOUT `--yes`, still verifies the
+    // DID log, prints Host/SCID/DID summary to stderr, and pins as `untrusted`.
+    let raw_out = alice
+        .output(&["peer", "add", &bob.did, "--as", "bob", LOCAL_DID, "--json"])
+        .await;
+    assert!(raw_out.status.success(), "{}", stderr(&raw_out));
+    let raw_err = stderr(&raw_out);
+    assert!(raw_err.contains("Host"), "{raw_err}");
+    assert!(raw_err.contains("SCID"), "{raw_err}");
+    assert!(raw_err.contains(&bob.did), "{raw_err}");
+    let raw_json: Value = serde_json::from_slice(&raw_out.stdout).unwrap();
+    assert_eq!(raw_json["status"], "added");
+    assert_eq!(raw_json["pinned"], true);
+    let listed = alice.json(&["peer", "list"]).await;
+    assert_eq!(listed["peers"][0]["trust"], "untrusted");
+
+    // Invite link: `peer add '<link>'` succeeds on non-TTY / closed stdin WITHOUT `--yes`,
+    // verifies the inviter's DID log, prints summary, and pairs both sides as `untrusted`.
+    let invite = alice.invite(&["--as", "carol"]).await;
+    let link = invite["link"].as_str().unwrap();
+    let inv_out = carol
+        .output(&["peer", "add", link, "--as", "alice", LOCAL_DID, "--json"])
+        .await;
+    assert!(inv_out.status.success(), "{}", stderr(&inv_out));
+    let inv_err = stderr(&inv_out);
+    assert!(inv_err.contains("Host"), "{inv_err}");
+    assert!(inv_err.contains("SCID"), "{inv_err}");
+    assert!(inv_err.contains(&alice.did), "{inv_err}");
+    let inv_json: Value = serde_json::from_slice(&inv_out.stdout).unwrap();
+    assert_eq!(inv_json["status"], "answered");
+    assert!(alice.pinned(&carol.did).await);
+
+    // `-y` and `--yes` both remain accepted on `peer add` as backward-compatible no-ops.
+    for flag in ["-y", "--yes"] {
+        let compat = alice
+            .output(&["peer", "add", &bob.did, flag, LOCAL_DID, "--json"])
+            .await;
+        assert!(compat.status.success(), "{flag}: {}", stderr(&compat));
+    }
+
+    // Destructive `peer rm` WITHOUT `--yes` on non-TTY / closed stdin fails immediately (never
+    // hangs) with a clear message and changes nothing.
+    let rm_err = alice.fails(&["peer", "rm", "bob"]).await;
+    assert!(rm_err.contains("pass --yes to confirm removal"), "{rm_err}");
+    assert!(alice.pinned_now(&bob.did).await);
+
+    // `peer rm --yes` removes the peer cleanly.
+    let removed = alice.json(&["peer", "rm", "bob", "--yes"]).await;
+    assert_eq!(removed["status"], "removed");
+    assert!(!alice.pinned_now(&bob.did).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unsafe_or_unclear_requests_change_nothing() {
     let net = Net::start().await;
     let alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
@@ -989,21 +1048,12 @@ async fn unsafe_or_unclear_requests_change_nothing() {
         .to_string();
     let missing = bob.did.replace("agents:bob", "agents:nobody");
     let cases: &[(&[&str], &str)] = &[
-        (&["peer", "add", &bob.did, LOCAL_DID], "pass --yes"),
+        (&["peer", "rm", &bob.did], "pass --yes to confirm removal"),
+        (&["peer", "add", &missing, LOCAL_DID], "cannot verify"),
+        (&["peer", "add", &alice.did, LOCAL_DID], "this agent itself"),
+        (&["peer", "add", &link, LOCAL_DID], "your own invite"),
         (
-            &["peer", "add", &missing, "--yes", LOCAL_DID],
-            "cannot verify",
-        ),
-        (
-            &["peer", "add", &alice.did, "--yes", LOCAL_DID],
-            "this agent itself",
-        ),
-        (
-            &["peer", "add", &link, "--yes", LOCAL_DID],
-            "your own invite",
-        ),
-        (
-            &["peer", "add", &link[..link.len() - 2], "--yes", LOCAL_DID],
+            &["peer", "add", &link[..link.len() - 2], LOCAL_DID],
             "cut off",
         ),
         (
@@ -1011,7 +1061,6 @@ async fn unsafe_or_unclear_requests_change_nothing() {
                 "peer",
                 "add",
                 &bob.did,
-                "--yes",
                 LOCAL_DID,
                 "--expires",
                 "2020-01-01T00:00:00Z",
@@ -1019,15 +1068,7 @@ async fn unsafe_or_unclear_requests_change_nothing() {
             "in the past",
         ),
         (
-            &[
-                "peer",
-                "add",
-                &bob.did,
-                "--yes",
-                LOCAL_DID,
-                "--on-expiry",
-                "deny",
-            ],
+            &["peer", "add", &bob.did, LOCAL_DID, "--on-expiry", "deny"],
             "needs --ttl",
         ),
         (&["peer", "renew", &bob.did, "--ttl", "1d"], "is not a peer"),
@@ -1087,6 +1128,7 @@ fn every_policy_key_is_type_checked_by_all_three_readers() {
     let every_key = PolicyConfig {
         bound_from: Some(String::new()),
         multimail_service_did: Some(String::new()),
+        https_proxy: Some(String::new()),
         peer_leases: [(
             peer.to_string(),
             layr0_mcp::leases::PeerLease {

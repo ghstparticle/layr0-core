@@ -12,7 +12,7 @@ import { parseDid, verifyDidLog, type PeerKeys } from "./webvh.ts";
 
 export type Fetcher = (request: Request) => Promise<Response>;
 
-const MAX_LOG_BYTES = 256 * 1024;
+const MAX_LOG_BYTES = 1024 * 1024;
 const FETCH_TIMEOUT_MS = 5_000;
 const CACHE_TTL_MS = 5 * 60_000;
 /** One broken host must not cost a fetch for every message. */

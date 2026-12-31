@@ -190,6 +190,48 @@ loginctl enable-linger "$USER"
 journalctl --user -u layr0-orca-wake -f
 ```
 
+### Several bots in one watcher
+
+With `--config`, one process watches several profiles. It suits a [multi-profile daemon](../multi-profile-daemon.md), but any set of state directories works. Save this as `~/.config/layr0/wake-profiles.toml`:
+
+```toml
+version = 1
+
+[[profiles]]
+name = "alpha"
+to = "<alpha-bot-address>"
+state_dir = "~/.config/layr0/profiles/alpha"
+
+[[profiles]]
+name = "beta"
+to = "<beta-bot-address>"
+state_dir = "~/.config/layr0/profiles/beta"
+ipc_token_file = "~/.config/layr0/profiles/beta/ipc.token"
+cooldown = 120
+```
+
+```sh
+chmod 600 ~/.config/layr0/wake-profiles.toml
+python3 ~/bin/layr0-orca-wake.py --config ~/.config/layr0/wake-profiles.toml --once
+python3 ~/bin/layr0-orca-wake.py --config ~/.config/layr0/wake-profiles.toml
+```
+
+| Key | Default | Notes |
+|---|---|---|
+| `name` | required | `[a-z0-9][a-z0-9_-]{0,63}`, unique. Appears in the log and in the state file's name. |
+| `to` | required | Orca bot address or session handle. |
+| `state_dir` | required | Absolute, or starting with `~/`. Unique. |
+| `socket` | `<state_dir>/agent.sock` | Unique. |
+| `state_file` | `~/.local/state/layr0-orca-wake/profiles/<name>.json` | Unique. |
+| `ipc_token_file` | none | For `ipc_auth = "token"`. |
+| `from`, `cooldown`, `cmd_timeout` | as for the flags | |
+| `allow_unpinned` | `false` | Replaces `LAYR0_WAKE_ALLOW_UNPINNED`, which `--config` ignores, so that one variable cannot open every profile. |
+
+- Each profile has its own thread, `policy.toml` check, state file, cooldown and backoff. One that fails does not delay the others.
+- SIGHUP reads the file again and starts, stops or restarts only the profiles that changed. An invalid file changes nothing. SIGTERM stops all of them.
+- The file must be a regular file that group and others cannot write.
+- To move a watcher over without a repeated wake, set `state_file` to the one it uses now, and stop the old watcher first.
+
 ---
 
 ## Security Model & Restart Behavior
@@ -197,4 +239,4 @@ journalctl --user -u layr0-orca-wake -f
 - **Zero untrusted peer data in the wake trigger:** `layr0-orca-wake.py` sends only a message count and fixed prose via `orca orchestration send`. Neither the message body nor the sender DID appears in the wake subject, body, or watcher logs.
 - **No `orca orchestration reply` footgun:** Because Orca delivers the wake as an orchestration message from the local watcher (`layr0-orca-wake`), the wake body explicitly instructs the woken bot **not** to use `orca orchestration reply` to answer the remote peer, and instead to read with `layr0_receive` (or `layr0 wait --json --timeout 5`) and reply over Layr0 with `layr0_send` (or `layr0 send <peer-or-alias> "..."`).
 - **Daemon-restart `seq` safety (`daemon_boot_id`):** Each `layr0 agent` boot generates a random 16-byte lowercase hex `daemon_boot_id` emitted by `layr0 wait --peek --json`. `layr0-orca-wake.py` persists `daemon_id` (preferring `daemon_boot_id`, falling back to `agent.sock` `st_dev:st_ino:st_ctime_ns`) and resets `seq=0` whenever `daemon_id` changes or `agent.sock` drops, so a post-restart message assigned `seq=1` is never masked by a pre-restart saved `seq=1`.
-- **Secrets stripped:** `LAYR0_SIGNING_KEY`, `PROOFNET_SIGNING_KEY`, `LAYR0_PROXY_AUTH_TOKEN`, `LAYR0_WEBHOOK_SECRET`, and `LAYR0_WAKE_WEBHOOK_TOKEN` are stripped from child environments.
+- **Secrets stripped:** `LAYR0_SIGNING_KEY`, `PROOFNET_SIGNING_KEY`, `LAYR0_PROXY_AUTH_TOKEN`, `LAYR0_WEBHOOK_SECRET`, and `LAYR0_WAKE_WEBHOOK_TOKEN` are stripped from child environments. `LAYR0_IPC_TOKEN` and `LAYR0_IPC_TOKEN_FILE` reach only `layr0`.

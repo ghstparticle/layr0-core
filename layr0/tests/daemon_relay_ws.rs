@@ -861,6 +861,8 @@ async fn ws_inbox_push_passive_idle_delivers_wire_v2_fast_with_zero_idle_http_po
             peer_did: bob.did.clone(),
             payload: b"hello-ws-fast".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1008,6 +1010,8 @@ async fn ws_disconnect_falls_back_to_http_polling_and_reconnects_to_quiet_ws_mod
             peer_did: bob.did.clone(),
             payload: b"delivered-over-http-fallback".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1039,6 +1043,8 @@ async fn ws_disconnect_falls_back_to_http_polling_and_reconnects_to_quiet_ws_mod
             peer_did: bob.did.clone(),
             payload: b"after-ws-reconnect".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1148,6 +1154,8 @@ async fn ws_upgrade_404_and_500_fall_back_gracefully_without_spin() {
                 peer_did: bob.did.clone(),
                 payload: payload.as_bytes().to_vec(),
                 sealed: Some(false),
+                in_reply_to: None,
+                request_receipt: false,
             })
             .await
             .unwrap();
@@ -1488,6 +1496,8 @@ async fn ws_p1_sealed_mail_arriving_while_idle_zero_peers_is_visible_to_later_wa
             peer_did: bob.did.clone(),
             payload: b"sealed-while-bob-idle".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1637,6 +1647,8 @@ async fn ws_p1_second_sealed_message_wakes_active_wait_inbox_while_first_unread(
             peer_did: bob.did.clone(),
             payload: b"sealed-first".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1673,6 +1685,8 @@ async fn ws_p1_second_sealed_message_wakes_active_wait_inbox_while_first_unread(
             peer_did: bob.did.clone(),
             payload: b"sealed-second".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1832,6 +1846,8 @@ async fn ws_p2_connect_with_backlog_and_batch_complete_drains_immediately() {
             peer_did: bob.did.clone(),
             payload: b"queued-before-bob-ws-connect".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1997,6 +2013,8 @@ async fn ws_p2_connect_relay_live_switch_tears_down_old_socket_and_connects_new_
             peer_did: bob.did.clone(),
             payload: b"delivered-on-relay-b".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();

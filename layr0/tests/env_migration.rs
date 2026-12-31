@@ -276,6 +276,8 @@ async fn agent_socket_seam_ignores_bogus_key_env_and_wraps_untrusted_peer_data()
             peer_did: id_b.did().to_string(),
             payload: breakout_payload.as_bytes().to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();

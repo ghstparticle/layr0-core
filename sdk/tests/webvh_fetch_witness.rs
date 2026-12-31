@@ -321,13 +321,13 @@ async fn witnessed_log_fails_closed_on_404_500_oversized_and_below_threshold() {
     );
     assert_eq!(srv_201.witness_hits.load(Ordering::SeqCst), 1);
 
-    // Oversized body (> 256 KiB) -> WitnessFetchFailed
+    // Oversized body (> 1 MiB) -> WitnessFetchFailed
     let (did_big, srv_big) = serve_for_port(|port| {
         let (did, jsonl, _) = make_did_and_log(port, Some(witness_param.clone()));
         (
             did,
             MockResponse::ok(jsonl.into_bytes()),
-            MockResponse::ok(vec![b' '; 256 * 1024 + 64]),
+            MockResponse::ok(vec![b' '; layr0_sdk::webvh::MAX_DID_LOG_BYTES + 64]),
         )
     })
     .await;

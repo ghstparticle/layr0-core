@@ -9,16 +9,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
+use crate::egress::{EgressPolicy, EndpointTrust, ProxyResolveError};
 use crate::error::SdkError;
 use crate::peer_did::ValidatedPeerDid;
 use crate::transport::{bounded_body_typed, install_pq_tls_provider, BoundedBodyError};
 use crate::webvh::{did_log_requires_witness, verify_did_log, VerifiedDidLog};
 
-const MAX_DID_LOG_BYTES: usize = 256 * 1024;
+pub const MAX_DID_LOG_BYTES: usize = 1024 * 1024;
 const MAX_DID_WITNESS_BYTES: usize = MAX_DID_LOG_BYTES;
-const MAX_DID_LOG_ENTRIES: usize = 100;
+pub const MAX_DID_LOG_ENTRIES: usize = 100;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default total budget for one log and its witness file.
+pub const DID_LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard cap on caller-supplied fetch timeouts so huge values (e.g. `Duration::MAX`) never
 /// overflow `Instant::checked_add` or disable outbound request timeouts.
 const MAX_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -77,6 +79,15 @@ impl DidLogFetchError {
     /// succeed on retry (without ever permitting key fallback when `prohibits_fallback()` is true).
     pub fn is_transient(&self) -> bool {
         matches!(self, Self::Unavailable(_) | Self::WitnessUnavailable(_))
+    }
+}
+
+impl From<ProxyResolveError> for DidLogFetchError {
+    fn from(e: ProxyResolveError) -> Self {
+        match e {
+            ProxyResolveError::Blocked(m) => Self::Blocked(m),
+            ProxyResolveError::Unavailable(m) => Self::Unavailable(m),
+        }
     }
 }
 
@@ -144,35 +155,44 @@ fn log_target(did: &ValidatedPeerDid, allow_loopback_http: bool) -> Result<LogTa
     }
 }
 
-async fn resolve_public(
+/// Resolve the target and refuse it if any answer is an address that `trust` does not permit.
+async fn resolve_permitted(
     target: &LogTarget,
+    trust: &EndpointTrust<'_>,
     timeout: Duration,
 ) -> Result<Vec<SocketAddr>, DidLogFetchError> {
     let unavailable = |m: &str| DidLogFetchError::Unavailable(format!("{m} for {}", target.host));
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        timeout,
-        tokio::net::lookup_host((target.host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|_| unavailable("DNS lookup timed out"))?
-    .map_err(|_| unavailable("DNS lookup failed"))?
-    .collect();
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, lookup_host(&target.host, target.port))
+            .await
+            .map_err(|_| unavailable("DNS lookup timed out"))?
+            .map_err(|_| unavailable("DNS lookup failed"))?;
     if addrs.is_empty() {
         return Err(unavailable("DNS returned no addresses"));
     }
-    if addrs.iter().any(|a| !is_globally_routable_ip(a.ip())) {
+    if addrs.iter().any(|a| !trust.permits_ip(a.ip())) {
         return Err(DidLogFetchError::Blocked(format!(
             "{} resolved to a non-public address",
             target.host
         )));
     }
+    #[cfg(test)]
+    let addrs = egress_support::stand_in(&target.host, addrs);
     Ok(addrs)
+}
+
+async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(ip) = egress_support::fake_dns(host) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    Ok(tokio::net::lookup_host((host, port)).await?.collect())
 }
 
 /// Fetch and cryptographically verify the log for `did`, lazily fetching sibling
 /// `did-witness.json` when any log entry activates `parameters.witness`.
 ///
-/// HTTPS with TLS 1.3, no proxy, no redirects, 256 KiB and 100 entries at most. DNS answers
+/// HTTPS with TLS 1.3, no proxy, no redirects, 1 MiB and 100 entries at most. DNS answers
 /// must all be public, and the connection is pinned to them. A single default 5-second total
 /// timeout budget is shared across DNS lookup, `did.jsonl`, and any required sibling
 /// `did-witness.json` fetch. Unwitnessed logs make zero extra HTTP requests.
@@ -187,7 +207,7 @@ pub async fn fetch_verified_did_log(
     did: &ValidatedPeerDid,
     allow_loopback_http: bool,
 ) -> Result<VerifiedDidLog, DidLogFetchError> {
-    fetch_verified_did_log_with_timeout(did, allow_loopback_http, FETCH_TIMEOUT).await
+    fetch_verified_did_log_with_timeout(did, allow_loopback_http, DID_LOG_FETCH_TIMEOUT).await
 }
 
 /// Like [`fetch_verified_did_log`], enforcing a caller-chosen total timeout budget shared across
@@ -198,9 +218,14 @@ pub async fn fetch_verified_did_log_with_timeout(
     allow_loopback_http: bool,
     fetch_timeout: Duration,
 ) -> Result<VerifiedDidLog, DidLogFetchError> {
-    fetch_verified_did_log_with_raw_and_timeout(did, allow_loopback_http, fetch_timeout)
-        .await
-        .map(|f| f.log)
+    fetch_verified_did_log_with_egress(
+        did,
+        allow_loopback_http,
+        &EgressPolicy::default(),
+        fetch_timeout,
+    )
+    .await
+    .map(|f| f.log)
 }
 
 /// Like [`fetch_verified_did_log`], returning the exact raw `did.jsonl` and optional
@@ -212,12 +237,25 @@ pub async fn fetch_verified_did_log_with_raw(
     did: &ValidatedPeerDid,
     allow_loopback_http: bool,
 ) -> Result<FetchedDidLog, DidLogFetchError> {
-    fetch_verified_did_log_with_raw_and_timeout(did, allow_loopback_http, FETCH_TIMEOUT).await
+    fetch_verified_did_log_with_egress(
+        did,
+        allow_loopback_http,
+        &EgressPolicy::default(),
+        DID_LOG_FETCH_TIMEOUT,
+    )
+    .await
 }
 
-async fn fetch_verified_did_log_with_raw_and_timeout(
+/// Like [`fetch_verified_did_log_with_raw`], with the operator's [`EgressPolicy`] and a
+/// caller-chosen timeout.
+///
+/// A peer picks the host in its own DID, so the policy applies only if that host and port are
+/// exactly an endpoint the operator listed, such as the directory. All other hosts keep the
+/// public-address rule and are never fetched through the proxy.
+pub async fn fetch_verified_did_log_with_egress(
     did: &ValidatedPeerDid,
     allow_loopback_http: bool,
+    egress: &EgressPolicy,
     fetch_timeout: Duration,
 ) -> Result<FetchedDidLog, DidLogFetchError> {
     let target = log_target(did, allow_loopback_http).map_err(DidLogFetchError::Blocked)?;
@@ -236,11 +274,24 @@ async fn fetch_verified_did_log_with_raw_and_timeout(
     if !target.loopback {
         let dns_budget =
             DNS_TIMEOUT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
-        let addrs = resolve_public(&target, dns_budget).await?;
         builder = builder
             .https_only(true)
-            .min_tls_version(reqwest::tls::Version::TLS_1_3)
-            .resolve_to_addrs(&target.host, &addrs);
+            .min_tls_version(reqwest::tls::Version::TLS_1_3);
+        let trust = egress.trust_for(&target.host, target.port);
+        builder = if let Some(proxy) = trust.https_proxy() {
+            proxy
+                .resolve(dns_budget, lookup_host)
+                .await?
+                .apply(builder)
+                .map_err(|e| DidLogFetchError::Unavailable(format!("https_proxy: {e}")))?
+        } else {
+            let addrs = resolve_permitted(&target, &trust, dns_budget).await?;
+            builder.resolve_to_addrs(&target.host, &addrs)
+        };
+        #[cfg(test)]
+        {
+            builder = egress_support::trust_test_ca(builder);
+        }
     }
     let client = builder
         .build()
@@ -356,7 +407,7 @@ async fn fetch_bounded_utf8(
 
 /// Fetch and verify the log for `did`, requiring an active DID.
 ///
-/// HTTPS with TLS 1.3, no proxy, no redirects, exact HTTP 200 OK, 256 KiB and 100 entries at most.
+/// HTTPS with TLS 1.3, no proxy, no redirects, exact HTTP 200 OK, 1 MiB and 100 entries at most.
 /// DNS answers must all be public, and the connection is pinned to them. A single default 5-second
 /// total timeout budget is shared across DNS lookup, `did.jsonl`, and any required sibling
 /// `did-witness.json` fetch. When the log activates `parameters.witness`, the sibling
@@ -374,6 +425,19 @@ pub async fn fetch_active_did_log(
         .map(|f| f.log)
 }
 
+/// Like [`fetch_active_did_log`], with the operator's [`EgressPolicy`]. See
+/// [`fetch_verified_did_log_with_egress`] for what it applies to.
+pub async fn fetch_active_did_log_with_egress(
+    did: &ValidatedPeerDid,
+    allow_loopback_http: bool,
+    egress: &EgressPolicy,
+) -> Result<VerifiedDidLog, DidLogFetchError> {
+    let fetched =
+        fetch_verified_did_log_with_egress(did, allow_loopback_http, egress, DID_LOG_FETCH_TIMEOUT)
+            .await?;
+    require_active(did, fetched).map(|f| f.log)
+}
+
 /// Like [`fetch_active_did_log`], returning the exact raw `did.jsonl` and optional
 /// `did-witness.json` alongside the verified log.
 pub async fn fetch_active_did_log_with_raw(
@@ -381,6 +445,13 @@ pub async fn fetch_active_did_log_with_raw(
     allow_loopback_http: bool,
 ) -> Result<FetchedDidLog, DidLogFetchError> {
     let fetched = fetch_verified_did_log_with_raw(did, allow_loopback_http).await?;
+    require_active(did, fetched)
+}
+
+fn require_active(
+    did: &ValidatedPeerDid,
+    fetched: FetchedDidLog,
+) -> Result<FetchedDidLog, DidLogFetchError> {
     let did_str = did.as_str();
     if fetched.log.is_deactivated() {
         return Err(DidLogFetchError::Invalid(format!(
@@ -520,9 +591,18 @@ pub fn is_forbidden_hostname(host: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/egress.rs"]
+mod egress_support;
+
+#[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::egress_support::{ok_response, ConnectProxy, Gateway, REDIRECT};
     use super::*;
-    use crate::webvh::sha256_multihash_b58;
+    use crate::webvh::{
+        create_initial_entry, serialize_did_jsonl, sha256_multihash_b58, PreRotatedUpdateKey,
+    };
 
     fn target(host: &str, allow_loopback: bool) -> Result<LogTarget, String> {
         let did = format!("did:webvh:{}:{host}:agents:a", sha256_multihash_b58(b"t"));
@@ -590,5 +670,191 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DidLogFetchError::Unavailable(_)), "{err}");
+    }
+
+    /// A DID whose log is served by `host`, and that log.
+    fn hosted_did(host: &str, port: u16) -> (ValidatedPeerDid, String) {
+        let state = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": format!("did:webvh:{{SCID}}:{host}%3A{port}:agents:alice"),
+        });
+        let (did, entry, _) = create_initial_entry(
+            &state,
+            PreRotatedUpdateKey::generate(),
+            &PreRotatedUpdateKey::generate(),
+            "2026-12-08T10:00:00Z",
+            false,
+            None,
+        )
+        .unwrap();
+        (
+            ValidatedPeerDid::parse(&did).unwrap(),
+            serialize_did_jsonl(&[entry]).unwrap(),
+        )
+    }
+
+    fn listed(host: &str, port: u16, proxy: Option<&str>) -> EgressPolicy {
+        EgressPolicy::new(&[format!("{host}:{port}")], proxy).unwrap()
+    }
+
+    async fn fetch(
+        did: &ValidatedPeerDid,
+        egress: &EgressPolicy,
+    ) -> Result<FetchedDidLog, DidLogFetchError> {
+        fetch_verified_did_log_with_egress(did, false, egress, DID_LOG_FETCH_TIMEOUT).await
+    }
+
+    #[tokio::test]
+    async fn a_private_address_is_reached_only_for_a_listed_host() {
+        for host in [
+            "rfc1918.dns.example.com",
+            "cgnat.dns.example.com",
+            "ula.dns.example.com",
+        ] {
+            let gateway = Gateway::bind(host).await;
+            let port = gateway.port;
+            let (did, jsonl) = hosted_did(host, port);
+            let connections = gateway.respond(ok_response(&jsonl));
+
+            let err = fetch(&did, &EgressPolicy::default()).await.unwrap_err();
+            assert!(matches!(err, DidLogFetchError::Blocked(_)), "{host}: {err}");
+            let err = fetch_active_did_log(&did, false).await.unwrap_err();
+            assert!(matches!(err, DidLogFetchError::Blocked(_)), "{host}: {err}");
+            assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+            let fetched = fetch(&did, &listed(host, port, None)).await.unwrap();
+            assert_eq!(fetched.did_jsonl, jsonl);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_borrow_the_trust_of_a_listed_host() {
+        let host = "rfc1918.dns.example.com";
+        let gateway = Gateway::bind(host).await;
+        let port = gateway.port;
+        let connections = gateway.respond(ok_response(""));
+        let proxy = ConnectProxy::start(port).await;
+        for egress in [
+            listed(host, port, None),
+            listed(host, port, Some(&proxy.url)),
+        ] {
+            for (peer_host, peer_port) in [
+                ("cgnat.dns.example.com", port),
+                ("loopback.dns.example.com", port),
+                ("evil-rfc1918.dns.example.com", port),
+                ("rfc1918.dns.example.com.evil.test", port),
+                ("rfc1918.dns.example.com.", port),
+                // The listed host, but another service on it.
+                (host, port.wrapping_add(1).max(1024)),
+            ] {
+                let did = format!(
+                    "did:webvh:{}:{peer_host}%3A{peer_port}:agents:a",
+                    sha256_multihash_b58(b"t")
+                );
+                // A DID that does not even parse cannot be fetched.
+                let Ok(did) = ValidatedPeerDid::parse(&did) else {
+                    continue;
+                };
+                let err = fetch(&did, &egress).await.unwrap_err();
+                assert!(
+                    matches!(err, DidLogFetchError::Blocked(_)),
+                    "{peer_host}:{peer_port}: {err}"
+                );
+            }
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        assert!(proxy.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_listed_host_never_reaches_local_or_metadata_addresses() {
+        for host in [
+            "loopback.dns.example.com",
+            "metadata.dns.example.com",
+            "link-local.dns.example.com",
+        ] {
+            let gateway = Gateway::bind(host).await;
+            let port = gateway.port;
+            let (did, jsonl) = hosted_did(host, port);
+            let connections = gateway.respond(ok_response(&jsonl));
+            let err = fetch(&did, &listed(host, port, None)).await.unwrap_err();
+            assert!(matches!(err, DidLogFetchError::Blocked(_)), "{host}: {err}");
+            assert_eq!(connections.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_host_still_needs_its_own_certificate_and_tls_1_3() {
+        let host = "rfc1918.dns.example.com";
+        for gateway in [
+            Gateway::bind("other.dns.example.com").await,
+            Gateway::bind_version(host, &rustls::version::TLS12).await,
+        ] {
+            let port = gateway.port;
+            let (did, jsonl) = hosted_did(host, port);
+            let connections = gateway.respond(ok_response(&jsonl));
+            let proxy = ConnectProxy::start(port).await;
+            for proxy in [None, Some(proxy.url.as_str())] {
+                let err = fetch(&did, &listed(host, port, proxy)).await.unwrap_err();
+                assert!(matches!(err, DidLogFetchError::Unavailable(_)), "{err}");
+            }
+            assert_eq!(connections.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_from_a_listed_host_are_refused() {
+        let host = "cgnat.dns.example.com";
+        let gateway = Gateway::bind(host).await;
+        let port = gateway.port;
+        let connections = gateway.respond(REDIRECT.to_string());
+        let (did, _) = hosted_did(host, port);
+        let proxy = ConnectProxy::start(port).await;
+        for proxy in [None, Some(proxy.url.as_str())] {
+            let err = fetch(&did, &listed(host, port, proxy)).await.unwrap_err();
+            assert!(matches!(err, DidLogFetchError::Invalid(_)), "{err}");
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        // The proxy was not asked for the redirect's target.
+        assert_eq!(
+            proxy.requests(),
+            [format!("CONNECT {host}:{port} HTTP/1.1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_at_a_metadata_address_is_blocked_not_unavailable() {
+        let host = "directory.example.com";
+        let (did, _) = hosted_did(host, 443);
+        for proxy in ["metadata.dns.example.com", "link-local.dns.example.com"] {
+            let egress = listed(host, 443, Some(&format!("http://{proxy}:3128")));
+            let err = fetch(&did, &egress).await.unwrap_err();
+            assert!(
+                matches!(err, DidLogFetchError::Blocked(_)),
+                "{proxy}: {err}"
+            );
+        }
+        let egress = listed(host, 443, Some("http://proxy.invalid:3128"));
+        let err = fetch(&did, &egress).await.unwrap_err();
+        assert!(matches!(err, DidLogFetchError::Unavailable(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_proxy_carries_tls_to_a_listed_host() {
+        // The local resolver knows no address for this name; the proxy does.
+        let host = "directory.example.com";
+        let gateway = Gateway::bind(host).await;
+        let port = gateway.port;
+        let (did, jsonl) = hosted_did(host, port);
+        gateway.respond(ok_response(&jsonl));
+        let proxy = ConnectProxy::start(port).await;
+        let fetched = fetch(&did, &listed(host, port, Some(&proxy.url)))
+            .await
+            .unwrap();
+        assert_eq!(fetched.did_jsonl, jsonl);
+        assert_eq!(
+            proxy.requests(),
+            [format!("CONNECT {host}:{port} HTTP/1.1")]
+        );
     }
 }

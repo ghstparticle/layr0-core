@@ -11,7 +11,7 @@ use layr0_relay::{config::RelayConfig, RelayServer};
 use super::*;
 
 /// Serves `did.jsonl` logs from memory, so the relay can verify request signatures.
-fn serve_did_logs() -> (u16, Arc<Mutex<HashMap<String, String>>>) {
+pub(super) fn serve_did_logs() -> (u16, Arc<Mutex<HashMap<String, String>>>) {
     let logs: Arc<Mutex<HashMap<String, String>>> = Arc::default();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -37,15 +37,21 @@ fn serve_did_logs() -> (u16, Arc<Mutex<HashMap<String, String>>>) {
     (port, logs)
 }
 
-struct Agent {
-    daemon: Arc<AgentDaemon>,
-    did: String,
-    public: x25519_dalek::PublicKey,
-    dir: tempfile::TempDir,
+pub(super) struct Agent {
+    pub(super) daemon: Arc<AgentDaemon>,
+    pub(super) did: String,
+    pub(super) public: x25519_dalek::PublicKey,
+    pub(super) dir: tempfile::TempDir,
+    /// Seconds by which the daemon's clock is ahead.
+    pub(super) ahead: Arc<AtomicU64>,
 }
 
 impl Agent {
-    async fn start(name: &str, did_port: u16, logs: &Mutex<HashMap<String, String>>) -> Self {
+    pub(super) async fn start(
+        name: &str,
+        did_port: u16,
+        logs: &Mutex<HashMap<String, String>>,
+    ) -> Self {
         std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
         let dir = tempfile::TempDir::new().unwrap();
         let lock = StateDirLock::acquire(dir.path()).unwrap();
@@ -66,18 +72,27 @@ impl Agent {
             format!("/agents/{name}/did.jsonl"),
             fs::read_to_string(dir.path().join("did.jsonl")).unwrap(),
         );
-        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
-        cfg.accept_weak_custody = true;
-        cfg.allow_insecure_local_relay = true;
+        let ahead = Arc::default();
         Self {
             did: identity.did().to_string(),
             public: x25519_dalek::PublicKey::from(identity.x25519_public_bytes()),
-            daemon: AgentDaemon::start(cfg).await.unwrap(),
+            daemon: Self::start_daemon(dir.path(), &ahead).await,
             dir,
+            ahead,
         }
     }
 
-    async fn op(&self, op: AgentOp) -> AgentResponse {
+    pub(super) async fn start_daemon(dir: &Path, ahead: &Arc<AtomicU64>) -> Arc<AgentDaemon> {
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let ahead = Arc::clone(ahead);
+        cfg.clock =
+            Clock::new(move || Utc::now().timestamp() + ahead.load(Ordering::SeqCst) as i64);
+        AgentDaemon::start(cfg).await.unwrap()
+    }
+
+    pub(super) async fn op(&self, op: AgentOp) -> AgentResponse {
         let creds = PeerCredentials {
             pid: 0,
             uid: self.daemon.daemon_uid,
@@ -87,7 +102,7 @@ impl Agent {
     }
 
     /// Adds `peer`. With no relay connected yet, this sends nothing.
-    async fn add(&self, peer: &Agent) -> bool {
+    pub(super) async fn add(&self, peer: &Agent) -> bool {
         let op = AgentOp::Connect {
             peer_did: peer.did.clone(),
             peer_x25519_pub_b64: BASE64_STANDARD.encode(peer.public.as_bytes()),
@@ -103,17 +118,19 @@ impl Agent {
         }
     }
 
-    async fn use_relay(&self, url: &str) {
-        let (client, _) = DaemonRelayClient::connect(url, true).await.unwrap();
+    pub(super) async fn use_relay(&self, url: &str) {
+        let (client, _) = DaemonRelayClient::connect(url, true, &EgressPolicy::default())
+            .await
+            .unwrap();
         *self.daemon.relay_client.write() = Some(client);
     }
 
-    fn peer_id(&self, peer: &Agent) -> PeerId {
+    pub(super) fn peer_id(&self, peer: &Agent) -> PeerId {
         self.daemon.peers_by_did.lock()[&peer.did].peer_id
     }
 
     /// Posts a `0x07` to `peer` without reading the inbox first.
-    async fn initiate(&self, peer: &Agent) {
+    pub(super) async fn initiate(&self, peer: &Agent) {
         let init = self
             .daemon
             .initiate_peer_handshake(&peer.did, &peer.public, self.peer_id(peer))
@@ -126,20 +143,20 @@ impl Agent {
     }
 
     /// Reads the inbox once, as the background poller does.
-    async fn poll(&self) {
+    pub(super) async fn poll(&self) {
         self.daemon
             .poll_relay_inbox(true, None, None)
             .await
             .unwrap();
     }
 
-    fn state(&self, peer: &Agent) -> Option<SessionState> {
+    pub(super) fn state(&self, peer: &Agent) -> Option<SessionState> {
         self.daemon
             .session_manager
             .peer_session_state(self.peer_id(peer))
     }
 
-    fn session_index(&self, peer: &Agent) -> Option<u32> {
+    pub(super) fn session_index(&self, peer: &Agent) -> Option<u32> {
         self.daemon
             .session_manager
             .receiver_index_for_peer(self.peer_id(peer))
@@ -147,7 +164,7 @@ impl Agent {
     }
 
     /// Audit entries for packets that were dropped as hostile or broken.
-    fn poison_count(&self) -> usize {
+    pub(super) fn poison_count(&self) -> usize {
         fs::read_to_string(self.dir.path().join("audit.jsonl"))
             .unwrap_or_default()
             .matches("relay_poison_dropped")
@@ -155,16 +172,18 @@ impl Agent {
     }
 
     /// Sends over the forward-secret session only.
-    async fn send(&self, peer: &Agent, text: &str) -> AgentResponse {
+    pub(super) async fn send(&self, peer: &Agent, text: &str) -> AgentResponse {
         self.op(AgentOp::Send {
             peer_did: peer.did.clone(),
             payload: text.as_bytes().to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
     }
 
-    async fn receive(&self) -> Vec<String> {
+    pub(super) async fn receive(&self) -> Vec<String> {
         match self.op(AgentOp::Recv { max_messages: None }).await {
             AgentResponse::Received { messages } => messages
                 .into_iter()
@@ -175,7 +194,7 @@ impl Agent {
     }
 }
 
-fn assert_sent(response: AgentResponse) {
+pub(super) fn assert_sent(response: AgentResponse) {
     assert!(
         matches!(response, AgentResponse::Sent { sealed: false, .. }),
         "expected Sent, got {response:?}"
@@ -184,14 +203,16 @@ fn assert_sent(response: AgentResponse) {
 
 /// Two agents and a relay. `winner` has the lower X25519 key, so it stays the initiator when
 /// both initiate. No agent uses the relay yet.
-struct Pair {
-    winner: Agent,
-    loser: Agent,
-    relay: RelayServer,
+pub(super) struct Pair {
+    pub(super) winner: Agent,
+    pub(super) loser: Agent,
+    pub(super) relay: RelayServer,
+    pub(super) did_port: u16,
+    pub(super) logs: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Pair {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let (did_port, logs) = serve_did_logs();
         let relay = RelayServer::start(RelayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -212,16 +233,18 @@ impl Pair {
             winner,
             loser,
             relay,
+            did_port,
+            logs,
         }
     }
 
-    async fn use_relay(&self) {
+    pub(super) async fn use_relay(&self) {
         self.winner.use_relay(&self.relay.base_url()).await;
         self.loser.use_relay(&self.relay.base_url()).await;
     }
 
     /// Both sides have added each other and posted a `0x07` before either reads its inbox.
-    async fn crossed() -> Self {
+    pub(super) async fn crossed() -> Self {
         let pair = Self::new().await;
         pair.winner.add(&pair.loser).await;
         pair.loser.add(&pair.winner).await;
@@ -232,7 +255,7 @@ impl Pair {
     }
 
     /// Both directions work, and nothing but the two messages is delivered.
-    async fn assert_both_can_send(&self, first: &Agent, second: &Agent) {
+    pub(super) async fn assert_both_can_send(&self, first: &Agent, second: &Agent) {
         assert_sent(first.send(second, "first").await);
         assert_eq!(second.receive().await, ["first"]);
         assert_sent(second.send(first, "second").await);
@@ -376,6 +399,7 @@ async fn responder_only_peer_never_gets_a_fragment() {
         } else {
             (&pair.loser, &pair.winner)
         };
+        bot.daemon.session_manager.set_message_contract(false);
         let mut bot = ResponderOnly {
             agent: bot,
             peer: user,
@@ -1041,7 +1065,7 @@ fn install_clock(agent: &mut Agent, clock: Arc<RelayTestClock>) {
     let inner = Arc::get_mut(&mut agent.daemon).expect("exclusive daemon handle in test setup");
     inner.session_manager = SessionManager::new_with_clock(
         layr0_core::identity::IdentityKeypair::from_base64(
-            &BASE64_STANDARD.encode(*inner.x25519_secret_bytes),
+            &BASE64_STANDARD.encode(**inner.x25519_secret_bytes.read()),
         )
         .unwrap(),
         layr0_core::crypto::session::SessionConfig::default(),
@@ -1210,4 +1234,226 @@ async fn rekey_retry_exhaustion_removes_expired_session_on_tick() {
         ],
         "expected Rekeying across all 3 retries and removal on terminal expiry at 160s"
     );
+}
+
+/// Alice, and Bob who pinned her keys from her DID log.
+struct Pinned {
+    alice: Agent,
+    bob: Agent,
+    relay: RelayServer,
+    logs: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Pinned {
+    async fn new() -> Self {
+        let (did_port, logs) = serve_did_logs();
+        let relay = RelayServer::start(RelayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db_path: ":memory:".to_string(),
+            allow_insecure_local_did: true,
+            ..RelayConfig::default()
+        })
+        .await
+        .unwrap();
+        let alice = Agent::start("alice", did_port, &logs).await;
+        let bob = Agent::start("bob", did_port, &logs).await;
+        let log = |a: &Agent| fs::read_to_string(a.dir.path().join("did.jsonl")).unwrap();
+        let connect = AgentOp::Connect {
+            peer_did: alice.did.clone(),
+            peer_x25519_pub_b64: BASE64_STANDARD.encode(alice.public.as_bytes()),
+            peer_wire_versions: vec![2, 1],
+            peer_addr: None,
+            peer_mlkem768_pub_b64: None,
+            peer_mldsa65_pub_b64: None,
+            peer_webvh_log: Some(WebvhLogBundle {
+                did_jsonl: log(&alice),
+                witness_json: None,
+            }),
+        };
+        assert!(matches!(
+            bob.op(connect).await,
+            AgentResponse::Connected { .. }
+        ));
+        assert!(bob.daemon.pinned_signing_key(&alice.did).is_some());
+        bob.use_relay(&relay.base_url()).await;
+        Self {
+            alice,
+            bob,
+            relay,
+            logs,
+        }
+    }
+
+    /// Alice revokes her DID, and Bob's last look at her log is long ago.
+    async fn revoke(&self) {
+        let id = self.alice.daemon.identity.read().await;
+        let staged = id.stage_revocation(&self.alice.daemon.lock).unwrap();
+        self.logs
+            .lock()
+            .insert("/agents/alice/did.jsonl".to_string(), staged.did_jsonl);
+        let long_ago = Instant::now().checked_sub(SENDER_KEY_CACHE_TTL).unwrap();
+        self.bob
+            .daemon
+            .pinned_refreshes
+            .lock()
+            .insert(self.alice.did.clone(), (long_ago, PeerRefresh::Later));
+    }
+}
+
+#[tokio::test]
+async fn the_live_session_of_a_revoked_peer_is_closed() {
+    let net = Pinned::new().await;
+    let (alice, bob) = (&net.alice, &net.bob);
+    alice.add(bob).await;
+    alice.use_relay(&net.relay.base_url()).await;
+    alice.initiate(bob).await;
+    bob.poll().await;
+    alice.poll().await;
+    assert_sent(alice.send(bob, "live").await);
+    assert_eq!(bob.receive().await, ["live"]);
+
+    bob.daemon.refresh_live_peers().await;
+    assert!(bob.state(alice).is_some());
+    let late = alice
+        .daemon
+        .session_manager
+        .prepare_outbound(alice.peer_id(bob), b"late")
+        .unwrap();
+    let id = bob.peer_id(alice);
+    net.revoke().await;
+    bob.daemon.refresh_live_peers().await;
+    assert_eq!(bob.daemon.session_manager.peer_session_state(id), None);
+    assert!(bob
+        .daemon
+        .session_manager
+        .process_inbound(late.as_bytes())
+        .is_err());
+    assert!(bob.daemon.pinned_signing_key(&alice.did).is_none());
+}
+
+/// Bob pins Alice's key, so a message signed with a stolen copy of it matches. He has to notice by
+/// himself that she revoked it.
+#[tokio::test]
+async fn pins_of_a_revoked_peer_do_not_outlive_the_freshness_window() {
+    let net = Pinned::new().await;
+    let (alice, bob, relay) = (&net.alice, &net.bob, &net.relay);
+    let now = Utc::now().timestamp() as u64;
+    let seal = |text: &'static str| async move {
+        let to = bob.daemon.identity.read().await;
+        let recipient = SealedRecipient {
+            did: &bob.did,
+            x25519_pk: &to.x25519_public_bytes(),
+            mlkem768_pk: &to.mlkem768_public_bytes(),
+        };
+        let from = alice.daemon.identity.read().await;
+        let sealed = from
+            .seal_pq_v1_envelope(recipient, text.as_bytes(), now, 3600)
+            .unwrap();
+        BASE64_STANDARD.encode(sealed.to_cbor().unwrap())
+    };
+    let post = |payload: String| {
+        let store = relay.state().store.clone();
+        let message = layr0_relay::store::NewMessage {
+            recipient_did: bob.did.clone(),
+            sender_did: alice.did.clone(),
+            msg_type: SEALED_PQ_V1_RELAY_TYPE.to_string(),
+            payload,
+            receiver_index: None,
+            setup_mac: None,
+            created_at: now,
+            expires_at: now + 3600,
+        };
+        let limits = layr0_relay::store::StorageLimits {
+            max_inbox_depth: 100,
+            max_total_messages: 100,
+            max_total_bytes: 1 << 20,
+            max_sender_bytes: 1 << 20,
+        };
+        async move { store.enqueue_message(message, limits, now).await.unwrap() }
+    };
+    let (before, after) = (seal("before").await, seal("after").await);
+    post(before).await;
+    assert_eq!(bob.receive().await, ["before"]);
+
+    net.revoke().await;
+    post(after).await;
+    assert!(bob.receive().await.is_empty());
+    assert_eq!(bob.poison_count(), 1);
+    assert!(bob.daemon.pinned_signing_key(&alice.did).is_none());
+}
+
+/// A new pin was read a moment ago. After a restart nobody knows how old a pin is.
+#[tokio::test]
+async fn only_a_pin_made_by_this_process_counts_as_fresh() {
+    let net = Pinned::new().await;
+    let (alice, bob) = (&net.alice, &net.bob);
+    assert!(!bob.daemon.pinned_peer_is_stale(&alice.did));
+    // The same log again, long after: it may hide newer entries.
+    net.revoke().await;
+    assert!(bob.daemon.pinned_peer_is_stale(&alice.did));
+    let log = fs::read_to_string(alice.dir.path().join("did.jsonl")).unwrap();
+    let connect = AgentOp::Connect {
+        peer_did: alice.did.clone(),
+        peer_x25519_pub_b64: BASE64_STANDARD.encode(alice.public.as_bytes()),
+        peer_wire_versions: vec![2, 1],
+        peer_addr: None,
+        peer_mlkem768_pub_b64: None,
+        peer_mldsa65_pub_b64: None,
+        peer_webvh_log: Some(WebvhLogBundle {
+            did_jsonl: log,
+            witness_json: None,
+        }),
+    };
+    bob.op(connect).await;
+    assert!(bob.daemon.pinned_peer_is_stale(&alice.did));
+
+    // What a restart leaves of it.
+    bob.daemon.pinned_refreshes.lock().clear();
+    assert!(bob.daemon.pinned_peer_is_stale(&alice.did));
+}
+
+/// The owner pinned Alice's key by hand. A `0x07` made with another key is dropped, and the DID
+/// log is not asked.
+#[tokio::test]
+async fn a_key_pinned_by_hand_never_causes_a_log_request() {
+    let net = Pinned::new().await;
+    let (alice, bob) = (&net.alice, &net.bob);
+    alice.add(bob).await;
+    alice.use_relay(&net.relay.base_url()).await;
+    {
+        let mut book = bob.daemon.peers_by_did.lock();
+        let entry = book.get_mut(&alice.did).unwrap();
+        entry.key_source = PeerKeySource::Manual;
+        entry.x25519_pub = bob.public;
+    }
+    bob.daemon.pinned_refreshes.lock().clear();
+    alice.initiate(bob).await;
+    // A log that cannot be read would defer the packet instead.
+    net.logs.lock().remove("/agents/alice/did.jsonl");
+    bob.poll().await;
+    assert_eq!(bob.poison_count(), 1);
+    assert!(bob.daemon.pinned_refreshes.lock().is_empty());
+    assert!(!bob.daemon.pinned_peer_is_stale(&alice.did));
+}
+
+/// Our X25519 key changes while a handshake is under way.
+#[tokio::test]
+async fn a_new_key_forgets_the_handshakes_made_with_the_old_one() {
+    let net = Pinned::new().await;
+    let (alice, bob) = (&net.alice, &net.bob);
+    bob.initiate(alice).await;
+    {
+        let mut book = bob.daemon.peers_by_did.lock();
+        let entry = book.get_mut(&alice.did).unwrap();
+        assert!(entry.awaiting_confirm && entry.repeatable_init.is_some());
+        entry.answered_init = Some(vec![7]);
+    }
+    let key = layr0_core::identity::IdentityKeypair::generate();
+    bob.daemon.adopt_x25519(key, false);
+    assert_eq!(bob.state(alice), None);
+    let book = bob.daemon.peers_by_did.lock();
+    let entry = &book[&alice.did];
+    assert!(!entry.awaiting_confirm);
+    assert!(entry.last_handshake_init_at.is_none());
+    assert!(entry.repeatable_init.is_none() && entry.answered_init.is_none());
 }

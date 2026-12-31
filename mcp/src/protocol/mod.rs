@@ -466,6 +466,7 @@ mod idempotency_dispatch_tests {
                 payload: payload.to_string(),
                 received_at: String::new(),
                 owner_auth: None,
+                contract: Default::default(),
             });
         }
         Arc::new(AppState {

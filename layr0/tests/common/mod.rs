@@ -9,7 +9,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use layr0::agent::{AgentDaemon, AgentDaemonConfig, Clock, DaemonHandle};
@@ -22,7 +22,21 @@ use layr0_sdk::identity_v2::IdentityV2;
 use layr0_sdk::webvh::{compute_jcs_entry_hash, PreRotatedUpdateKey};
 use layr0_sdk::{AgentCard, WakeMode};
 
-/// Serves fixed bodies by path: `/cards/<did>` and `/agents/<name>/did.jsonl`.
+/// What the host does with a posted DID log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnPost {
+    /// Store it if it continues the stored one, as the directory does.
+    #[default]
+    Append,
+    /// Answer 503 and store nothing.
+    #[allow(dead_code)]
+    Refuse,
+    /// Store it, but answer 502.
+    #[allow(dead_code)]
+    LoseAnswer,
+}
+
+/// Serves bodies by path: `/cards/<did>` and `/agents/<name>/did.jsonl`.
 #[derive(Clone)]
 pub struct Host {
     pub port: u16,
@@ -31,6 +45,7 @@ pub struct Host {
     pub requests: Arc<Mutex<Vec<String>>>,
     /// Answer everything with 503.
     pub down: Arc<AtomicBool>,
+    pub on_post: Arc<Mutex<OnPost>>,
 }
 
 impl Host {
@@ -41,6 +56,7 @@ impl Host {
             routes: Arc::default(),
             requests: Arc::default(),
             down: Arc::default(),
+            on_post: Arc::default(),
         };
         let this = host.clone();
         tokio::spawn(async move {
@@ -51,10 +67,26 @@ impl Host {
                     let mut request = String::new();
                     let _ = reader.read_line(&mut request).await;
                     let mut line = String::new();
+                    let mut length = 0;
                     while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
                         line.clear();
                     }
                     let path = request.split(' ').nth(1).unwrap_or_default();
+                    if request.starts_with("POST ") {
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).await.unwrap();
+                        let status = host.post(path, String::from_utf8(body).unwrap());
+                        let response = format!(
+                            "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     host.requests.lock().push(path.to_string());
                     let down = host.down.load(Ordering::SeqCst);
                     let found = host.routes.lock().get(path).cloned().filter(|_| !down);
@@ -73,6 +105,24 @@ impl Host {
             }
         });
         host
+    }
+
+    fn post(&self, path: &str, log: String) -> u16 {
+        let on_post = *self.on_post.lock();
+        if on_post == OnPost::Refuse || self.down.load(Ordering::SeqCst) {
+            return 503;
+        }
+        let mut routes = self.routes.lock();
+        if let Some(stored) = routes.get(path) {
+            if !log.starts_with(stored.as_str()) || log.len() == stored.len() {
+                return 409;
+            }
+        }
+        routes.insert(path.to_string(), log);
+        match on_post {
+            OnPost::LoseAnswer => 502,
+            _ => 201,
+        }
     }
 
     /// Create a custody identity in `dir`, then publish its log and its signed card.

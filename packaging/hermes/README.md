@@ -62,7 +62,7 @@ hermes skills install ghstparticle/layr0-core/layr0
 
 ## Submitting to the catalog
 
-[`catalog-entry.yaml`](catalog-entry.yaml) follows the [plugin catalog schema](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/README.md). Its `sha` is a placeholder. Set it to a commit of the public repository, then check the entry:
+[`catalog-entry.yaml`](catalog-entry.yaml) follows the [plugin catalog schema](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/README.md). Keep its `sha` pinned to the public release commit matching `version`, then check the entry:
 
 ```sh
 hermes plugins manifest packaging/hermes --check

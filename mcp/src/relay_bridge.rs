@@ -172,6 +172,7 @@ async fn process_relay_message(msg: &RelayMessage, state: &Arc<AppState>) {
                             payload: payload_str,
                             received_at: format!("{now}"),
                             owner_auth: None,
+                            contract: Default::default(),
                         };
                         let inbox_from = inbox_msg.from.clone();
                         let delivered_to_invoke = agent_state.deliver_invoke_reply(

@@ -11,11 +11,13 @@ use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use layr0_mcp::leases::load_egress_policy;
 use layr0_mcp::tools::resolve_directory_url;
 use layr0_sdk::directory::DirectoryClient;
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::error::SdkError;
 use layr0_sdk::peer_did::ValidatedPeerDid;
-use layr0_sdk::webvh::fetch_active_did_log;
+use layr0_sdk::webvh::fetch_active_did_log_with_egress;
 use layr0_sdk::WakeMode;
 
 use crate::agent::ops::{AgentOp, AgentResponse};
@@ -24,6 +26,7 @@ use crate::agent::relay_http::{
 };
 use crate::agent::socket::AgentClient;
 use crate::cli::DoctorArgs;
+use crate::custody::lifecycle::staged_change;
 use crate::custody::linux::verify_key_file_permissions;
 use crate::custody::CustodyIdentity;
 use crate::verify::sanitize_terminal_str;
@@ -107,10 +110,11 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, Box<dyn Error>> {
     ];
     let own = running.or(on_disk.ok());
 
+    let egress = load_egress_policy(&state_dir);
     let (published, relay, (card, wake_mode)) = tokio::join!(
-        check_published_keys(own.as_ref(), args.allow_insecure_local_did),
-        check_relay(&args, daemon_relay.as_deref()),
-        check_card(own.as_ref(), &args),
+        check_published_keys(own.as_ref(), args.allow_insecure_local_did, &egress),
+        check_relay(&args, daemon_relay.as_deref(), &egress),
+        check_card(own.as_ref(), &args, &egress),
     );
     checks.extend([published, relay, card, check_mcp_binary()]);
 
@@ -223,7 +227,7 @@ pub(crate) async fn collect_sanitized_doctor_diagnostics(
     }
 
     let socket = AgentClient::resolve_socket_path(explicit_socket, explicit_state_dir)?;
-    let client = AgentClient::new(&socket);
+    let client = AgentClient::for_agent_socket(&socket)?;
     let answer = tokio::time::timeout(DAEMON_TIMEOUT, client.call(&AgentOp::Status)).await;
 
     let (daemon_check, running, daemon_relay, daemon_running, custody, require_pq, wire_versions) =
@@ -304,10 +308,11 @@ pub(crate) async fn collect_sanitized_doctor_diagnostics(
         allow_insecure_local_did,
         json: true,
     };
+    let egress = load_egress_policy(&state_dir);
     let (published, relay, (card, _wake_mode)) = tokio::join!(
-        check_published_keys(own.as_ref(), allow_insecure_local_did),
-        check_relay(&probe_args, daemon_relay.as_deref()),
-        check_card(own.as_ref(), &probe_args),
+        check_published_keys(own.as_ref(), allow_insecure_local_did, &egress),
+        check_relay(&probe_args, daemon_relay.as_deref(), &egress),
+        check_card(own.as_ref(), &probe_args, &egress),
     );
     let mcp_binary = check_mcp_binary();
     let healthy = [
@@ -385,7 +390,32 @@ fn check_identity(
             &format!("chmod go-w {}", state_dir.display()),
         );
     }
-    Check::ok(NAME, format!("{} in {}", own.did, state_dir.display()))
+    if CustodyIdentity::read_public_record(state_dir).is_ok_and(|r| r.revoked) {
+        return Check::new(
+            NAME,
+            Status::Fail,
+            format!("{} has been revoked and can never be used again", own.did),
+            "create another identity with `layr0 init` in a new --state-dir",
+        );
+    }
+    match staged_change(state_dir) {
+        Ok(None) => Check::ok(NAME, format!("{} in {}", own.did, state_dir.display())),
+        Ok(Some(staged)) => Check::new(
+            NAME,
+            Status::Warn,
+            format!(
+                "`layr0 {}` was started and not finished",
+                staged.kind.as_str()
+            ),
+            &format!("run `layr0 {}` again", staged.kind.as_str()),
+        ),
+        Err(e) => Check::new(
+            NAME,
+            Status::Fail,
+            format!("the staged identity change cannot be read: {e}"),
+            "check the permissions of <state_dir>/pending",
+        ),
+    }
 }
 
 #[cfg(unix)]
@@ -407,7 +437,10 @@ async fn check_daemon(
     const NAME: &str = "daemon";
     let fail =
         |detail: String, fix: &str| (Check::new(NAME, Status::Fail, detail, fix), None, None);
-    let client = AgentClient::new(socket);
+    let client = match AgentClient::for_agent_socket(socket) {
+        Ok(client) => client,
+        Err(e) => return fail(e, "correct the IPC token setting"),
+    };
     let answer = tokio::time::timeout(DAEMON_TIMEOUT, client.call(&AgentOp::Status)).await;
     match answer {
         Ok(Ok(AgentResponse::Status {
@@ -453,7 +486,11 @@ async fn check_daemon(
 }
 
 /// Peers resolve this agent through its live log, so it must serve the keys the daemon holds.
-async fn check_published_keys(own: Option<&OwnKeys>, allow_insecure_local_did: bool) -> Check {
+async fn check_published_keys(
+    own: Option<&OwnKeys>,
+    allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
+) -> Check {
     const NAME: &str = "published-keys";
     const PUBLISH: &str = "run `layr0 publish`";
     let Some(own) = own else {
@@ -463,7 +500,8 @@ async fn check_published_keys(own: Option<&OwnKeys>, allow_insecure_local_did: b
         Ok(peer) => peer,
         Err(e) => return Check::new(NAME, Status::Fail, e.to_string(), "run `layr0 init`"),
     };
-    let log = match fetch_active_did_log(&peer, allow_insecure_local_did).await {
+    let log = match fetch_active_did_log_with_egress(&peer, allow_insecure_local_did, egress).await
+    {
         Ok(log) => log,
         Err(e) => {
             return Check::new(
@@ -507,14 +545,18 @@ async fn check_published_keys(own: Option<&OwnKeys>, allow_insecure_local_did: b
     }
 }
 
-async fn check_relay(args: &DoctorArgs, daemon_relay: Option<&str>) -> Check {
+async fn check_relay(
+    args: &DoctorArgs,
+    daemon_relay: Option<&str>,
+    egress: &EgressPolicy,
+) -> Check {
     const NAME: &str = "relay";
     let url = args
         .relay
         .as_deref()
         .or(daemon_relay)
         .unwrap_or(DEFAULT_MANAGED_RELAY_URL);
-    if let Err(e) = DaemonRelayClient::connect(url, args.allow_insecure_local_relay).await {
+    if let Err(e) = DaemonRelayClient::connect(url, args.allow_insecure_local_relay, egress).await {
         return Check::new(
             NAME,
             Status::Fail,
@@ -535,7 +577,11 @@ async fn check_relay(args: &DoctorArgs, daemon_relay: Option<&str>) -> Check {
 }
 
 /// Returns the check, and the wake mode that the published card advertises to senders.
-async fn check_card(own: Option<&OwnKeys>, args: &DoctorArgs) -> (Check, Option<WakeMode>) {
+async fn check_card(
+    own: Option<&OwnKeys>,
+    args: &DoctorArgs,
+    egress: &EgressPolicy,
+) -> (Check, Option<WakeMode>) {
     const NAME: &str = "directory-card";
     let Some(own) = own else {
         let skipped = Check::new(NAME, Status::Skip, "no identity to look up", "");
@@ -545,7 +591,9 @@ async fn check_card(own: Option<&OwnKeys>, args: &DoctorArgs) -> (Check, Option<
     let url = resolve_directory_url(args.directory.as_deref(), env.as_deref());
     let register =
         format!("sign a card with `layr0 card` and POST it to {url}/cards through `layr0 proxy`");
-    let client = DirectoryClient::new(url).with_insecure_local_did(args.allow_insecure_local_did);
+    let client = DirectoryClient::new(url)
+        .with_insecure_local_did(args.allow_insecure_local_did)
+        .with_egress_policy(egress.clone());
     let entry = client.get_card(&own.did).await;
     let wake_mode = entry
         .as_ref()

@@ -76,5 +76,6 @@ libc = "0.2"
 # Mock relay and releases server in tests (path-only so `cargo publish -p layr0`
 # does not require `layr0-relay` to be published before `layr0`).
 axum = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 proptest = "1.4"
 layr0-relay = { path = "../relay" }

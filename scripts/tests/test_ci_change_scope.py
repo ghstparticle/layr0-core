@@ -74,6 +74,7 @@ class ScopeTests(unittest.TestCase):
             ([".github/workflows/reference-agent-release-check.yml"], (False, False, False, False, False, False, True)),
             (["SKILL.md"], (False, False, False, False, False, False, True)),
             (["scripts/ci-change-scope.sh"], (False, False, True, False, False, False, True)),
+            (["scripts/ci-target-hygiene.sh"], (True, False, True, False, False, False, True)),
             (["scripts/tests/test_ci_change_scope.py"], (False, False, False, False, False, False, True)),
             (["scripts/tests/test_teeth_dirty_guard.sh"], (False, False, False, False, False, False, True)),
             (["stress/harness/teeth.sh"], (True, False, True, True, False, False, True)),

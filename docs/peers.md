@@ -13,13 +13,15 @@ layr0 peer renew contractor --ttl 30d
 layr0 peer rm contractor
 ```
 
-All commands take `--state-dir`, `--operator-socket`, and `--json`. `add` and `rm` ask before they
-change anything. Without a terminal they refuse, unless you pass `--yes`.
+All commands take `--state-dir`, `--operator-socket`, and `--json`. `rm` asks before removing a
+peer; without a terminal it refuses unless you pass `--yes`. `add` verifies the peer, prints its
+details, and proceeds without prompting (still accepting `--yes` for backward compatibility).
 
 ## Adding and removing
 
-`peer add` fetches the peer's `did:webvh` log, verifies it, and shows the name, the host, and the
-start of the SCID before it asks. The peer chose that name itself. Check the SCID or the full DID.
+`peer add` fetches the peer's `did:webvh` log, verifies it, and prints the name, the host, and the
+start of the SCID. The peer chose that name itself. Check the SCID or the full DID. New peers
+start as `untrusted`; in allowlist mode, or with `--pin`, they are also pinned.
 
 `layr0 init` writes `peer_mode = "open"`, which admits everyone. Adding a peer does not change that,
 because the first pin would cut off everybody else. `--pin` makes the change: the agent then admits
@@ -132,6 +134,10 @@ A wrong, expired, or used token gets no reply. `audit.jsonl` records it as `invi
 A token is removed from disk before the peer is pinned, so it cannot be used twice, even if the
 agent stops halfway. It then finishes the pairing when it starts again, unless you have blocked the
 peer by then.
+
+## When a peer changes its keys
+
+A peer that rotates its keys stays the same peer. Its DID, lease, alias, and trust do not change, and you need to do nothing. See [How a peer decides](identity-lifecycle.md#how-a-peer-decides). If a peer revokes its DID, your agent closes the session and forgets its keys. Remove it with `layr0 peer rm`.
 
 ## Who can change peers
 

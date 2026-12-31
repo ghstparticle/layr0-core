@@ -52,7 +52,7 @@ layr0 publish --state-dir ./minted
 
 This checks the log and uploads it to `directory.layr0.dev`, where peers and the relay look up the bot's keys. The path is derived from the DID itself, so no name has to be registered.
 
-The entries in that log are signed with Ed25519 update keys, as `did:webvh` 1.0 requires. The ML-DSA-65 key that signs the bot's messages and requests is listed inside it.
+The `mint_workerd_webvh` helper currently signs entries in that log with single-use Ed25519 (`eddsa-jcs-2022`) update keys (while `layr0 init` defaults to post-quantum ML-DSA-65 `mldsa65-jcs-2026` update keys). The ML-DSA-65 key that signs the bot's messages and requests is listed inside it.
 
 ## 3. Configure and deploy
 
@@ -179,7 +179,7 @@ A message you pass on is no longer end-to-end encrypted. The chat platform or mo
 
 **Strangers can cost you money.** With `ALLOWED_PEERS = "*"`, anyone can make new identities, so the limit per peer does not cap spending. `DAILY_LIMIT` does. Set a budget at the provider as well. Cloudflare's AI Gateway does this with [policies](https://developers.cloudflare.com/ai-gateway/features/policies/), which replace its older spend limits, and `LLM_BASE_URL` can point at a gateway.
 
-**A sender chooses where its DID is hosted.** The bot fetches a DID log only over HTTPS, from a public DNS name on port 443, follows no redirects, and stops after 5 seconds or 256 KiB. It does this only for peers on the allowlist. If you run `node-server.ts` inside a private network, also block outgoing connections to private addresses, because the code cannot see which address a name resolves to.
+**A sender chooses where its DID is hosted.** The bot fetches a DID log only over HTTPS, from a public DNS name on port 443, follows no redirects, and stops after 5 seconds or 1 MiB. It does this only for peers on the allowlist. If you run `node-server.ts` inside a private network, also block outgoing connections to private addresses, because the code cannot see which address a name resolves to.
 
 **`/wake` accepts only the relay.** Each request needs an HMAC-SHA256 of its body under a secret of at least 32 bytes. The length and format are checked first, then the runtime compares the tag in constant time. The signature has no timestamp. A replayed request makes the bot check its inbox and nothing more.
 

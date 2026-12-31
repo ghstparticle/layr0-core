@@ -5,7 +5,7 @@ The main product path is the `layr0` binary. Its `layr0 agent` daemon holds the 
 the CLI and `layr0 mcp` reach it over a local socket. By default an agent is a `did:webvh` identity
 that signs with ML-DSA-65. Sessions use a hybrid X25519 + ML-KEM-768 handshake (Wire v2) and
 ChaCha20-Poly1305. Owner authority is carried by `layr0-delegation-v1` and `layr0-approval-v1`
-records. `did:webvh` log entries are signed with Ed25519 update keys, as that method requires.
+records. New `did:webvh` log entries default to single-use ML-DSA-65 (`mldsa65-jcs-2026`) update keys; legacy Ed25519 (`eddsa-jcs-2022`) logs remain supported with one-way upgrade (`layr0 rotate --pq-update-keys`, fail-closed no-downgrade).
 
 Wire v1 (Ed25519 `did:key`, X25519 sessions, UCAN tokens) is still supported. The
 `reference-agent` and the standalone `layr0-mcp` server use it.
@@ -22,7 +22,7 @@ Seven members, listed in `Cargo.toml`:
 | `.` (root) | `layr0-core` | Crypto engine: ML-DSA-65, ML-KEM-768, X25519, AEAD, KDF, Wire v1/v2 packets and sessions, `sealed-pq-v1`, replay protection, UCAN, CBOR messaging, fragment assembly. No async runtime, HTTP or SQLite. |
 | `sdk/` | `layr0-sdk` | Protocol and verification SDK: `did:webvh`, COSE, RFC 9421 signatures, JCS, delegation and approval records, `X-MM-Proof` v4, relay and directory clients (see below). |
 | `layr0/` | `layr0` | The product binary: custody daemon (`agent`), CLI, `mcp`, and the RFC 9421 `proxy`. |
-| `mcp/` | `layr0-mcp` | MCP server library and standalone binary, 23 tools. `layr0 mcp` uses it. |
+| `mcp/` | `layr0-mcp` | MCP server library and standalone binary, 26 tools. `layr0 mcp` uses it. |
 | `relay/` | `layr0-relay` | Self-hostable HTTP v2 relay (axum, SQLite) and its client. |
 | `python/` | `layr0-py` | PyO3 bindings, built with maturin; published to PyPI as `layr0`. |
 | `reference-agent/` | `reference-agent` | End-to-end A2A test agent (binary + lib). Unpublished. |

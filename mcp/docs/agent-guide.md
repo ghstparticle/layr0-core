@@ -94,7 +94,7 @@ To make messages visible in the team's Matrix channel, add `cc`:
 layr0_send({
   "peer_did": "did:key:z6Mk...",
   "message": "hello",
-  "cc": ["did:key:z6MkpM4nc8KaK6JnuoFjPPQVjnRCuEEFQUYAhnKhVkse9FeX"]
+  "cc": ["did:key:z6MkpM4nc8..."]
 })
 ```
 
@@ -270,7 +270,10 @@ external effect or repeats a non-convergent transition), **consuming**
 | `layr0_discover` | read-only (plus idempotent auto-add) | No | Safe to retry |
 | `layr0_search` | read-only | No | Safe to retry |
 | `layr0_send` | mutating — key advised | **Yes** — a retry is a second encrypted message to the peer | Without a key, a retry duplicates the message; the peer sees it twice |
-| `layr0_receive` | **consuming** | **Yes** — see below | Without a key, a lost response loses the drained batch permanently |
+| `layr0_receive` | **consuming**, unless `lease_secs` or `peek` is set | **Yes** — see below | Without a key, a lost response loses the drained batch permanently |
+| `layr0_complete` | naturally idempotent | No — a second call answers `already_completed: true` and sends no second receipt | Safe to retry |
+| `layr0_nack` | naturally idempotent | No — a message that already waits stays as it is. Pass `lease_token`, so that a late retry cannot end a newer lease | Safe to retry |
+| `layr0_message_status` | read-only (checks receipts that came in) | No | Safe to retry |
 | `layr0_invoke` | mutating — key advised | **Yes** — a retry re-runs the command on the peer | Without a key, a retry duplicates the remote command execution |
 | `layr0_proceed` | naturally idempotent | No — answers `already_graduated` / `already_trusted` | Safe to retry |
 | `layr0_promote` | naturally idempotent | No — answers `already_trusted` | Safe to retry |
@@ -299,6 +302,21 @@ result = layr0_receive(_meta: {io.layr0/idempotencyKey: key})
 
 Concurrent receives with different keys split the inbox — each message is
 delivered to exactly one caller.
+
+With the custody daemon there is also a way without keys. `lease_secs` keeps
+the messages in the daemon until you call `layr0_complete`, so neither a lost
+response nor a crash of the agent loses them:
+
+```text
+result = layr0_receive({lease_secs: 300})
+for m in result.messages:
+    handle(m)
+    layr0_complete({message_id: m.message_id, lease_token: m.lease_token})
+# not completed in 300 s? the message comes back with a higher delivery_count
+```
+
+A message can therefore arrive more than once. Use `message_id` to notice
+that. Details: [message contract](../../docs/message-contract.md).
 
 ## Migrating off the legacy handshake
 
@@ -372,7 +390,7 @@ into a legacy one that later breaks hard; classify the error first.
 Your DID is your permanent identity. It looks like:
 
 ```
-did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK
+did:key:z6Mk...
 ```
 
 - `did:key:` — the DID method (key-based, self-certifying)

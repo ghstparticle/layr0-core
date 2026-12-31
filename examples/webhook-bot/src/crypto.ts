@@ -263,8 +263,8 @@ export async function ed25519Verify(
 // --- Base58btc and the bot's identity ------------------------------------------
 
 const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-/** The longest value is an ML-DSA-65 multikey, about 2,670 characters. */
-const B58_MAX_CHARS = 4096;
+/** The longest value is an ML-DSA-65 proofValue signature, about 4,521 characters. */
+const B58_MAX_CHARS = 4800;
 
 export function base58Encode(bytes: Uint8Array): string {
   const digits: number[] = [];

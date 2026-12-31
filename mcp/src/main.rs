@@ -123,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         binary_label: "layr0-mcp",
         state_dir: None,
         extra_read_only_blocklist_dirs: Vec::new(),
+        oauth: None,
     })
     .await
 }

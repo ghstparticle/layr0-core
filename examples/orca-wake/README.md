@@ -25,6 +25,8 @@ python3 layr0-orca-wake.py --to <bot-address> --state-dir ~/.config/layr0 --cool
 | `--state-file PATH` | `~/.local/state/layr0-orca-wake/state.json` | Persists `seq`, cooldown, and `daemon_id`. Use one per watcher. |
 | `--cooldown SECS` | `60` | Shortest time between wakes. |
 | `--cmd-timeout SECS` | `30` | Timeout for `orca orchestration send`. |
+| `--ipc-token-file PATH` | `$LAYR0_IPC_TOKEN` / `$LAYR0_IPC_TOKEN_FILE` | For a profile with `ipc_auth = "token"`. Passed to `layr0` in its environment, never to `orca`. |
+| `--config PATH` | off | Watch every profile in this file, in one process. Only `--once` may be used with it. See [the guide](../../docs/adapters/orca.md#several-bots-in-one-watcher). |
 | `--once` | off | Check once, wake if new allowed mail is waiting, and exit. |
 
 | Environment | Notes |

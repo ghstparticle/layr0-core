@@ -11,7 +11,7 @@
 //! - Wraps all peer-originated tool outputs in `{ "provenance": "untrusted_peer_data", "data": ... }`.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,14 +20,58 @@ use serde_json::{json, Value};
 
 use layr0_mcp::push::{DaemonInboxStatus, InboundNotice};
 use layr0_mcp::tools::{
-    DaemonBridge, DaemonEmailStatus, DaemonSendAuthorizedRequest, DaemonSignedHttpHeaders,
-    DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request, FetchedWebvhLog, InboxMessage,
+    DaemonBridge, DaemonCompleteRequest, DaemonEmailStatus, DaemonSendAuthorizedRequest,
+    DaemonSignedHttpHeaders, DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request,
+    FetchedWebvhLog, InboxMessage, ReceiveMode,
 };
+pub use layr0_mcp::transport::oauth::OAuthOptions;
 use layr0_mcp::{run_mcp_server, McpServerOptions};
 
-use crate::agent::ops::{AgentOp, AgentResponse, WebvhLogBundle};
+use layr0_core::message::contract::MessageId;
+
+use crate::agent::ops::{contract_warning, AgentOp, AgentResponse, Outcome, WebvhLogBundle};
 use crate::agent::socket::AgentClient;
 use crate::custody::CustodyIdentity;
+
+/// The result of `layr0_send`.
+fn sent_json(
+    response: AgentResponse,
+    in_reply_to: Option<MessageId>,
+    request_receipt: bool,
+) -> Result<Value, String> {
+    match response {
+        AgentResponse::Sent {
+            peer_did,
+            bytes_sent,
+            packets_sent,
+            wire_version,
+            sealed,
+            message_id,
+            peer_has_contract,
+        } => {
+            let mut sent = json!({
+                "status": "sent",
+                "to": peer_did,
+                "message_length": bytes_sent,
+                "packets_sent": packets_sent,
+                "wire_version": wire_version,
+                "encrypted": true,
+                "sealed": sealed,
+            });
+            if let Some(id) = message_id {
+                sent["message_id"] = json!(id);
+            }
+            let warning =
+                contract_warning(peer_has_contract, in_reply_to.is_some(), request_receipt);
+            if let Some(warning) = warning {
+                sent["contract_warning"] = json!(warning);
+            }
+            Ok(sent)
+        }
+        AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+        other => Err(format!("unexpected daemon response to Send: {other:?}")),
+    }
+}
 
 /// [`DaemonBridge`] implementation talking to `layr0 agent` over its Unix socket.
 pub struct SocketDaemonBridge {
@@ -184,31 +228,31 @@ impl DaemonBridge for SocketDaemonBridge {
         payload: Vec<u8>,
         sealed: Option<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        self.send_message_with_contract(DaemonSendAuthorizedRequest {
+            peer_did,
+            payload,
+            sealed,
+            ..DaemonSendAuthorizedRequest::default()
+        })
+    }
+
+    fn send_message_with_contract(
+        &self,
+        req: DaemonSendAuthorizedRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
         Box::pin(async move {
             let op = AgentOp::Send {
-                peer_did: peer_did.clone(),
-                payload,
-                sealed,
+                peer_did: req.peer_did,
+                payload: req.payload,
+                sealed: req.sealed,
+                in_reply_to: req.in_reply_to,
+                request_receipt: req.request_receipt,
             };
-            match self.client.call(&op).await? {
-                AgentResponse::Sent {
-                    peer_did,
-                    bytes_sent,
-                    packets_sent,
-                    wire_version,
-                    sealed,
-                } => Ok(json!({
-                    "status": "sent",
-                    "to": peer_did,
-                    "message_length": bytes_sent,
-                    "packets_sent": packets_sent,
-                    "wire_version": wire_version,
-                    "encrypted": true,
-                    "sealed": sealed,
-                })),
-                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
-                other => Err(format!("unexpected daemon response to Send: {other:?}")),
-            }
+            sent_json(
+                self.client.call(&op).await?,
+                req.in_reply_to,
+                req.request_receipt,
+            )
         })
     }
 
@@ -229,29 +273,16 @@ impl DaemonBridge for SocketDaemonBridge {
                 action_resource: req.action_resource,
                 action_amount_minor: req.action_amount_minor,
                 action_currency: req.action_currency,
+                in_reply_to: req.in_reply_to,
+                request_receipt: req.request_receipt,
             };
-            match self.client.call(&op).await? {
-                AgentResponse::Sent {
-                    peer_did,
-                    bytes_sent,
-                    packets_sent,
-                    wire_version,
-                    sealed,
-                } => Ok(json!({
-                    "status": "sent",
-                    "to": peer_did,
-                    "message_length": bytes_sent,
-                    "packets_sent": packets_sent,
-                    "wire_version": wire_version,
-                    "encrypted": true,
-                    "sealed": sealed,
-                    "owner_authorized": true,
-                })),
-                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
-                other => Err(format!(
-                    "unexpected daemon response to SendAuthorized: {other:?}"
-                )),
-            }
+            let mut sent = sent_json(
+                self.client.call(&op).await?,
+                req.in_reply_to,
+                req.request_receipt,
+            )?;
+            sent["owner_authorized"] = json!(true);
+            Ok(sent)
         })
     }
 
@@ -332,9 +363,28 @@ impl DaemonBridge for SocketDaemonBridge {
         &self,
         max_messages: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>> {
+        self.recv_messages_as(max_messages, ReceiveMode::Take)
+    }
+
+    fn recv_messages_as(
+        &self,
+        max_messages: usize,
+        mode: ReceiveMode,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>> {
         Box::pin(async move {
-            let op = AgentOp::Recv {
-                max_messages: Some(max_messages),
+            let max_messages = Some(max_messages);
+            let op = match mode {
+                ReceiveMode::Take => AgentOp::Recv { max_messages },
+                ReceiveMode::Lease { secs } => AgentOp::LeaseInbox {
+                    from_did: None,
+                    max_messages,
+                    lease_secs: secs,
+                },
+                ReceiveMode::Peek { dead_letters } => AgentOp::PeekInbox {
+                    from_did: None,
+                    max_messages,
+                    dead_letters,
+                },
             };
             match self.client.call(&op).await? {
                 AgentResponse::Received { messages } => Ok(messages
@@ -347,10 +397,93 @@ impl DaemonBridge for SocketDaemonBridge {
                             .owner_auth_json
                             .as_deref()
                             .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+                        contract: m.contract.to_json(),
                     })
                     .collect()),
                 AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
                 other => Err(format!("unexpected daemon response to Recv: {other:?}")),
+            }
+        })
+    }
+
+    fn complete_message(
+        &self,
+        req: DaemonCompleteRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            let op = AgentOp::CompleteMessage {
+                message_id: req.message_id,
+                lease_token: req.lease_token,
+                outcome: if req.rejected {
+                    Outcome::Rejected
+                } else {
+                    Outcome::Completed
+                },
+                receipt: req.receipt,
+            };
+            match self.client.call(&op).await? {
+                AgentResponse::Completed {
+                    message_id,
+                    already_completed,
+                    receipt,
+                } => Ok(json!({
+                    "status": "completed",
+                    "message_id": message_id,
+                    "already_completed": already_completed,
+                    "receipt": receipt,
+                })),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to CompleteMessage: {other:?}"
+                )),
+            }
+        })
+    }
+
+    fn nack_message(
+        &self,
+        message_id: MessageId,
+        lease_token: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            let op = AgentOp::NackMessage {
+                message_id,
+                lease_token,
+            };
+            match self.client.call(&op).await? {
+                AgentResponse::Nacked {
+                    message_id,
+                    dead_letter,
+                } => Ok(json!({
+                    "status": if dead_letter { "dead_letter" } else { "queued" },
+                    "message_id": message_id,
+                })),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to NackMessage: {other:?}"
+                )),
+            }
+        })
+    }
+
+    fn message_status(
+        &self,
+        message_id: Option<MessageId>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        Box::pin(async move {
+            match self
+                .client
+                .call(&AgentOp::MessageStatus { message_id })
+                .await?
+            {
+                AgentResponse::MessageStatus { messages } => {
+                    let messages: Vec<Value> = messages.iter().map(|m| m.to_json()).collect();
+                    Ok(json!({ "count": messages.len(), "messages": messages }))
+                }
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to MessageStatus: {other:?}"
+                )),
             }
         })
     }
@@ -539,24 +672,59 @@ pub struct McpSubcommandArgs {
     pub mcp_protocol: Option<String>,
     pub socket: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    pub oauth: Option<OAuthOptions>,
 }
 
-pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::Error>> {
-    // 0. Fail closed on unexpanded template placeholders (e.g. `${user_config.state_dir}`)
-    //    before any custody or fallback check runs.
-    if let Some(ref dir) = args.state_dir {
+/// `layr0 mcp oauth-secret`: the owner secret of the state directory that `layr0 mcp --oauth`
+/// uses when it gets the same `--state-dir` and `--socket`.
+pub fn oauth_secret(
+    state_dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    rotate: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    reject_template_paths(state_dir.as_deref(), socket.as_deref())?;
+    let env_socket = std::env::var_os("LAYR0_AGENT_SOCKET")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let resolved = resolve_mcp_state_dirs_with_env(
+        state_dir.as_deref(),
+        socket.as_deref(),
+        env_socket.as_deref(),
+        std::env::var("LAYR0_STATE_DIR").ok().as_deref(),
+        std::env::var("LAYR0_CONFIG_DIR").ok().as_deref(),
+        layr0_mcp::tools::config_dir,
+    )?;
+    let dir = match resolved.state_dir {
+        Some(dir) => dir,
+        None => layr0_mcp::tools::config_dir()?,
+    };
+    Ok(layr0_mcp::transport::oauth::owner_secret(&dir, rotate)?)
+}
+
+/// Fail closed on unexpanded template placeholders (e.g. `${user_config.state_dir}`).
+fn reject_template_paths(
+    state_dir: Option<&Path>,
+    socket: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(dir) = state_dir {
         CustodyIdentity::reject_unexpanded_template_path("--state-dir", dir)?;
     }
-    if let Some(ref sock) = args.socket {
+    if let Some(sock) = socket {
         CustodyIdentity::reject_unexpanded_template_path("--socket", sock)?;
     }
     for var in ["LAYR0_STATE_DIR", "LAYR0_CONFIG_DIR", "LAYR0_AGENT_SOCKET"] {
         if let Ok(val) = std::env::var(var) {
             if !val.trim().is_empty() {
-                CustodyIdentity::reject_unexpanded_template_path(var, std::path::Path::new(&val))?;
+                CustodyIdentity::reject_unexpanded_template_path(var, Path::new(&val))?;
             }
         }
     }
+    Ok(())
+}
+
+pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::Error>> {
+    // 0. Before any custody or fallback check runs.
+    reject_template_paths(args.state_dir.as_deref(), args.socket.as_deref())?;
 
     // 1. Check explicit --socket, then --state-dir/agent.sock, then LAYR0_AGENT_SOCKET
     //    (R20 production identity seam).
@@ -600,7 +768,7 @@ pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::
 
     let env_state_dir = std::env::var("LAYR0_STATE_DIR").ok();
     let env_config_dir = std::env::var("LAYR0_CONFIG_DIR").ok();
-    let resolved_dirs = resolve_mcp_state_dirs_with_env(
+    let mut resolved_dirs = resolve_mcp_state_dirs_with_env(
         explicit_state_dir.as_deref(),
         explicit_socket.as_deref(),
         configured_socket.as_deref(),
@@ -609,8 +777,19 @@ pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::
         layr0_mcp::tools::config_dir,
     )?;
 
+    // A remote connector often runs on its own --state-dir, next to a local stdio server. Peers
+    // that are blocked beside the daemon's socket must stay blocked for it too.
+    if args.oauth.is_some() {
+        if let Some(dir) = configured_socket.as_deref().and_then(Path::parent) {
+            let dirs = &mut resolved_dirs.extra_read_only_blocklist_dirs;
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+
     let (daemon_bridge, daemon_did) = if let Some(sock_path) = configured_socket {
-        let client = AgentClient::new(&sock_path);
+        let client = AgentClient::for_agent_socket(&sock_path)?;
         match client.call(&AgentOp::Status).await {
             Ok(AgentResponse::Status { did, .. }) => {
                 let bridge: Arc<dyn DaemonBridge> = Arc::new(SocketDaemonBridge::new(client));
@@ -653,6 +832,7 @@ pub async fn run_mcp(args: McpSubcommandArgs) -> Result<(), Box<dyn std::error::
         binary_label: "layr0 mcp",
         state_dir: resolved_dirs.state_dir,
         extra_read_only_blocklist_dirs: resolved_dirs.extra_read_only_blocklist_dirs,
+        oauth: args.oauth,
     })
     .await
 }

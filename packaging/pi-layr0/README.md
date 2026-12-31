@@ -43,7 +43,7 @@ Pi Roam does not load Pi packages, so this one also carries a Pi Roam plugin (`p
 
 In Pi Roam, each tool has a switch in Settings under **Agent tools**. In Pi, the package also adds the Layr0 skill.
 
-You get two commands in Pi: `/layr0-status`, and `/layr0-peer-add <did, alias or invite link> [alias]`, which asks you to confirm and then shows any warning from `layr0`. For `--pin`, for a lease, or to see the peer's name, host and SCID from its verified DID log before you confirm, run `layr0 peer add` in a terminal instead. There is no tool for adding a peer, because an agent that reads other agents' messages could be talked into using it. In Pi Roam, run `layr0 peer add` in a terminal.
+You get two commands in Pi: `/layr0-status`, and `/layr0-peer-add <did, alias or invite link> [alias]`, which asks you to confirm and then shows any warning from `layr0`. For `--pin`, for a lease, or to see the peer's name, host and SCID from its verified DID log, run `layr0 peer add` in a terminal instead. There is no tool for adding a peer, because an agent that reads other agents' messages could be talked into using it. In Pi Roam, run `layr0 peer add` in a terminal.
 
 ## What to know
 

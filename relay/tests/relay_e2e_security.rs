@@ -21,7 +21,7 @@ use layr0_relay::client::{RelayClientError, RelayHttpClient};
 use layr0_relay::config::{
     load_allowlist_file, Clock, RelayConfig, DEFAULT_MAX_MESSAGES_PAGE_BYTES,
 };
-use layr0_relay::did_resolver::MAX_DID_LOG_BYTES;
+use layr0_relay::did_resolver::{DidResolver, MAX_DID_LOG_BYTES};
 use layr0_relay::RelayServer;
 use layr0_sdk::httpsig::{sign_http_request_with_extra_headers, HEADER_LAYR0_DID};
 use layr0_sdk::identity_v2::{build_v2_did_document_from_pubkeys, IdentityV2};
@@ -55,6 +55,11 @@ impl Clock for ManualClock {
     fn now_unix_secs(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
+}
+
+/// A valid `did:key` for the fake proofs in malformed logs.
+fn fresh_did_key() -> String {
+    SigningIdentity::generate().to_did_key()
 }
 
 type ClockAdvanceMap = HashMap<String, (Arc<ManualClock>, u64)>;
@@ -153,7 +158,7 @@ async fn serve_agent_did(
             .into_response(),
         Some(MockEntry::Redirect(loc)) => Redirect::temporary(&loc).into_response(),
         Some(MockEntry::Oversized) => {
-            // > MAX_DID_LOG_BYTES (256 KiB + 128 B)
+            // > MAX_DID_LOG_BYTES (1 MiB + 128 B)
             let big = "a".repeat(MAX_DID_LOG_BYTES + 128);
             (StatusCode::OK, big).into_response()
         }
@@ -628,12 +633,13 @@ async fn malicious_500_proof_did_log_rejected_fast_without_stalling_health() {
     let attacker = create_test_agent(&dir, dir_addr, "dos-attacker");
 
     // Overwrite attacker's did.jsonl with 500 repeated proof entries.
+    let signer = fresh_did_key();
     let mut proofs = Vec::with_capacity(500);
     for _ in 0..500 {
         proofs.push(json!({
             "type": "DataIntegrityProof",
             "cryptosuite": "eddsa-jcs-2022",
-            "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "verificationMethod": signer,
             "proofPurpose": "assertionMethod",
             "proofValue": "zRepeatedFakeProofValueForCpuDosTest"
         }));
@@ -936,7 +942,7 @@ async fn r2_p1_a_rejects_1000_duplicate_assertion_methods_under_50ms() {
             "assertionMethod": dup_refs
         },
         "proof": [{
-            "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "verificationMethod": fresh_did_key(),
             "proofValue": "zSingleProofValue"
         }]
     })
@@ -1972,7 +1978,7 @@ async fn ssrf_blocks_loopback_private_ip_redirect_oversized_without_leaking_ips(
 
     secure_server.shutdown().await.unwrap();
 
-    // 2. Even with allow_insecure_local_did = true, redirects, >256 KiB did.jsonl, and private IPs MUST fail!
+    // 2. Even with allow_insecure_local_did = true, redirects, >1 MiB did.jsonl, and private IPs MUST fail!
     let local_server = RelayServer::start(relay_config(clock.clone(), true))
         .await
         .unwrap();
@@ -2373,7 +2379,7 @@ async fn oversized_base58_did_fields_rejected_fast_end_to_end() {
                     "type": "DataIntegrityProof",
                     "cryptosuite": "eddsa-jcs-2022",
                     "proofPurpose": "assertionMethod",
-                    "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "verificationMethod": fresh_did_key(),
                     "proofValue": "zValidLookingSingleProof"
                 }]
             }),
@@ -2389,7 +2395,7 @@ async fn oversized_base58_did_fields_rejected_fast_end_to_end() {
                     "type": "DataIntegrityProof",
                     "cryptosuite": "eddsa-jcs-2022",
                     "proofPurpose": "assertionMethod",
-                    "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "verificationMethod": fresh_did_key(),
                     "proofValue": "zValidLookingSingleProof"
                 }]
             }),
@@ -2405,7 +2411,7 @@ async fn oversized_base58_did_fields_rejected_fast_end_to_end() {
                     "type": "DataIntegrityProof",
                     "cryptosuite": "eddsa-jcs-2022",
                     "proofPurpose": "assertionMethod",
-                    "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "verificationMethod": fresh_did_key(),
                     "proofValue": format!("z{bomb}")
                 }]
             }),
@@ -2428,7 +2434,7 @@ async fn oversized_base58_did_fields_rejected_fast_end_to_end() {
                     "type": "DataIntegrityProof",
                     "cryptosuite": "eddsa-jcs-2022",
                     "proofPurpose": "assertionMethod",
-                    "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "verificationMethod": fresh_did_key(),
                     "proofValue": "zValidLookingSingleProof"
                 }]
             }),
@@ -2795,4 +2801,144 @@ async fn r2_ack_batch_deletes_own_messages_enforces_isolation_validates_inputs_a
     assert_eq!(resp2_json["acked"], 1);
 
     server.shutdown().await.unwrap();
+}
+
+/// A rotated key is accepted before the cached log expires, and naming unknown keys cannot make
+/// the relay fetch a log more than once per cooldown.
+#[tokio::test]
+async fn rotated_key_refreshes_the_cached_log_with_a_cooldown() {
+    let (dir, dir_addr) = MockDidDirectory::start().await;
+    let mut alice = create_test_agent(&dir, dir_addr, "alice");
+    let bob = create_test_agent(&dir, dir_addr, "bob");
+    let clock = ManualClock::new(BASE_TS_UNIX + 60);
+    let server = RelayServer::start(relay_config(clock.clone(), true))
+        .await
+        .unwrap();
+    let url = format!("{}/v2/send", server.base_url());
+    let client = test_http_client();
+    let did = alice.did().to_string();
+    let body = serde_json::to_vec(&json!({
+        "from": did, "to": bob.did(), "payload": "hello",
+    }))
+    .unwrap();
+    let send = |key: MlDsa65KeyPair, nonce: &'static str| {
+        let (client, url, body, did, now) = (&client, &url, &body, &did, clock.now_unix_secs());
+        async move {
+            send_signed(client, "POST", url, None, body, did, &key, now, 300, nonce)
+                .await
+                .status()
+        }
+    };
+    let copy = |id: &IdentityV2| MlDsa65KeyPair::from_seed(&id.mldsa65().seed_bytes()).unwrap();
+
+    let old = copy(&alice);
+    assert_eq!(send(copy(&alice), "nonce-refresh-01").await, StatusCode::OK);
+    alice
+        .rotate_mldsa65_key(MlDsa65KeyPair::generate().unwrap(), "2026-12-09T12:00:05Z")
+        .unwrap();
+    dir.publish("alice", alice.did_jsonl().unwrap());
+    assert_eq!(dir.hit_count("alice"), 1);
+
+    assert_eq!(send(copy(&alice), "nonce-refresh-02").await, StatusCode::OK);
+    assert_eq!(dir.hit_count("alice"), 2);
+    assert_eq!(
+        send(old, "nonce-refresh-03").await,
+        StatusCode::UNAUTHORIZED
+    );
+    // That one asked for no fetch: the cooldown runs.
+    assert_eq!(dir.hit_count("alice"), 2);
+    alice
+        .rotate_mldsa65_key(MlDsa65KeyPair::generate().unwrap(), "2026-12-09T12:00:06Z")
+        .unwrap();
+    dir.publish("alice", alice.did_jsonl().unwrap());
+    clock.advance(5);
+    assert_eq!(send(copy(&alice), "nonce-refresh-04").await, StatusCode::OK);
+
+    clock.advance(5);
+    for nonce in ["nonce-refresh-05", "nonce-refresh-06", "nonce-refresh-07"] {
+        let stranger = MlDsa65KeyPair::generate().unwrap();
+        assert_eq!(send(stranger, nonce).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(dir.hit_count("alice"), 4);
+    server.shutdown().await.unwrap();
+}
+
+fn test_resolver(clock: Arc<ManualClock>) -> DidResolver {
+    DidResolver::new(64, 1 << 20, 300, Duration::from_secs(2), true, clock)
+}
+
+/// During the cooldown a refresh can share a fetch that is under way, and never starts one.
+#[tokio::test]
+async fn a_refresh_without_a_claim_never_starts_a_fetch() {
+    let (dir, dir_addr) = MockDidDirectory::start().await;
+    let alice = create_test_agent(&dir, dir_addr, "alice");
+    let resolver = test_resolver(ManualClock::new(BASE_TS_UNIX + 60));
+    let first = resolver.resolve_without_caching(alice.did()).await.unwrap();
+    // Not cached yet: nothing to refresh.
+    assert!(resolver
+        .refresh_cached(alice.did())
+        .await
+        .unwrap()
+        .is_none());
+    resolver.cache_insert(first.identity);
+    assert_eq!(dir.hit_count("alice"), 1);
+
+    dir.set_fetch_delay("alice", Duration::from_millis(500));
+    let refresh_all = || async {
+        let calls = (0..16).map(|_| {
+            let (resolver, did) = (resolver.clone(), alice.did().to_string());
+            tokio::spawn(async move { resolver.refresh_cached(&did).await.unwrap().is_some() })
+        });
+        let mut shared = 0;
+        for call in calls.collect::<Vec<_>>() {
+            shared += usize::from(call.await.unwrap());
+        }
+        shared
+    };
+    assert_eq!(refresh_all().await, 16);
+    assert_eq!(dir.hit_count("alice"), 2);
+    assert_eq!(refresh_all().await, 0);
+    assert_eq!(dir.hit_count("alice"), 2);
+}
+
+/// The DID leaves the cache while an unauthenticated request has its log fetched. Only a
+/// deactivated one may come back.
+#[tokio::test]
+async fn an_unauthenticated_refresh_adds_no_active_did_to_the_cache() {
+    let (dir, dir_addr) = MockDidDirectory::start().await;
+    let alice = create_test_agent(&dir, dir_addr, "alice");
+    let resolver = test_resolver(ManualClock::new(BASE_TS_UNIX + 60));
+    let evicted_during_refresh = |did: String, name: &'static str, during: Option<String>| {
+        let (resolver, dir) = (resolver.clone(), dir.clone());
+        async move {
+            let first = resolver.resolve_without_caching(&did).await.unwrap();
+            resolver.cache_insert(first.identity);
+            if let Some(log) = during {
+                dir.publish(name, log);
+            }
+            let hits = dir.hit_count(name);
+            dir.set_fetch_delay(name, Duration::from_millis(200));
+            let refresh = tokio::spawn({
+                let (resolver, did) = (resolver.clone(), did.clone());
+                async move { resolver.refresh_cached(&did).await.unwrap() }
+            });
+            while dir.hit_count(name) == hits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            resolver.invalidate(&did);
+            refresh.await.unwrap().unwrap().identity.deactivated
+        }
+    };
+    assert!(!evicted_during_refresh(alice.did().to_string(), "alice", None).await);
+    assert_eq!(resolver.cache_len(), 0);
+
+    let (did, _) = create_deactivated_agent(&dir, dir_addr, "carol");
+    let ended = match dir.logs.read().get("carol") {
+        Some(MockEntry::Jsonl(log)) => log.clone(),
+        _ => unreachable!(),
+    };
+    let active = format!("{}\n", ended.lines().next().unwrap());
+    dir.publish("carol", active);
+    assert!(evicted_during_refresh(did, "carol", Some(ended)).await);
+    assert_eq!(resolver.cache_len(), 1);
 }

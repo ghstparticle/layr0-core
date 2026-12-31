@@ -46,6 +46,7 @@ DID_RE = re.compile(
 MAX_DID_LEN = 512
 TEAMMATE_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}", re.ASCII)
 KEY_VARS = ("LAYR0_SIGNING_KEY", "PROOFNET_SIGNING_KEY")
+IPC_TOKEN_VARS = ("LAYR0_IPC_TOKEN", "LAYR0_IPC_TOKEN_FILE")
 USAGE = 'Start the message with the peer\'s DID: tincan ask layr0 "did:webvh:<scid>:<host>:<path> your message"'
 
 CLI_TIMEOUT = 60  # seconds for one `tincan reply` or `tincan ask --notify`
@@ -237,6 +238,8 @@ class Bridge:
         self.args = args
         self.allowed = allowed  # exact DID -> SCID
         self.env = env
+        # Only `layr0` needs the IPC token.
+        self.tincan_env = {k: v for k, v in env.items() if k not in IPC_TOKEN_VARS}
         self.stop = threading.Event()
         self.failure = None
         self.layr0 = None
@@ -261,7 +264,7 @@ class Bridge:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=CLI_TIMEOUT,
-                env=self.env,
+                env=self.tincan_env,
                 start_new_session=True,
             )
         except subprocess.TimeoutExpired:
@@ -291,7 +294,7 @@ class Bridge:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=self.env,
+            env=self.tincan_env,
             start_new_session=True,
         )
         while True:

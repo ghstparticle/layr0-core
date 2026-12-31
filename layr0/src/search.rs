@@ -7,8 +7,10 @@ use std::io::Write;
 
 use serde_json::{json, Value};
 
-use layr0_mcp::tools::{resolve_directory_url, wrap_untrusted_peer_data};
+use layr0_mcp::leases::load_egress_policy;
+use layr0_mcp::tools::{config_dir, resolve_directory_url, wrap_untrusted_peer_data};
 use layr0_sdk::directory::{DirectoryClient, SearchPage, SearchQuery, HEADER_X_LAYR0_DID};
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::httpsig::HEADER_LAYR0_DID;
 
 use crate::agent::ops::{AgentOp, AgentResponse};
@@ -48,8 +50,11 @@ pub async fn execute_search(args: &SearchArgs) -> CliResult<SearchOutcome> {
     }
     .with_default_limit();
 
-    let client =
-        DirectoryClient::new(&dir_url).with_insecure_local_did(args.allow_insecure_local_did);
+    let state_dir = args.state_dir.clone().or_else(|| config_dir().ok());
+    let egress = state_dir.map_or_else(EgressPolicy::default, |dir| load_egress_policy(&dir));
+    let client = DirectoryClient::new(&dir_url)
+        .with_insecure_local_did(args.allow_insecure_local_did)
+        .with_egress_policy(egress);
 
     if args.browse {
         let page = client.browse(&query).await?;
@@ -69,7 +74,7 @@ pub async fn execute_search(args: &SearchArgs) -> CliResult<SearchOutcome> {
 
     if sock_path.exists() || explicit_socket {
         let target_uri = client.search_url(&query)?;
-        let agent = AgentClient::new(&sock_path);
+        let agent = AgentClient::for_agent_socket(&sock_path)?;
         match agent
             .call_classified(&AgentOp::SignDirectorySearch { target_uri })
             .await

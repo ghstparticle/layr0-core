@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 
 use layr0_mcp::leases::{check_peer_settings, OnExpiry, PeerLeases};
 use layr0_sdk::delegation_v2::{normalize_addr_spec, PolicyPredicate};
+use layr0_sdk::egress::EgressPolicy;
 
 pub use layr0_mcp::leases::PeerMode;
 
@@ -116,6 +117,14 @@ pub struct PolicyConfig {
     /// passed to `layr0 agent`. When populated, enforces a strict allowlist (plus any
     /// explicit operator `--relay-url`). Never permits arbitrary untrusted URLs.
     pub allowed_relay_urls: Vec<String>,
+    /// Endpoints, normally the directory and the relay, that may resolve to a private address
+    /// (e.g. `["directory.layr0.dev", "relay.layr0.dev"]`). **Default empty:** every host must
+    /// resolve to public addresses. Entries are an exact `host` (port 443) or `host:port`.
+    /// This permits no relay: `allowed_relay_urls` still applies. See [`EgressPolicy`].
+    pub allow_private_dns_endpoints: Vec<String>,
+    /// HTTP `CONNECT` proxy (`http://host:port`) for `allow_private_dns_endpoints`, and for
+    /// nothing else. The daemon ignores proxy variables in the environment.
+    pub https_proxy: Option<String>,
     /// Seconds a parked out-of-policy request waits for `layr0 approve` before failing closed.
     pub approval_timeout_secs: u64,
     /// Whether `AgentOp::Send` with `sealed: None` may automatically fall back to non-FS
@@ -154,6 +163,8 @@ impl Default for PolicyConfig {
             multimail_service_did: None,
             allowed_http_hosts: Vec::new(),
             allowed_relay_urls: Vec::new(),
+            allow_private_dns_endpoints: Vec::new(),
+            https_proxy: None,
             approval_timeout_secs: 30,
             allow_sealed_fallback: true,
             trusted_owner_roots: Vec::new(),
@@ -208,6 +219,14 @@ impl PolicyConfig {
     /// Refuse peer settings that would silently have no effect.
     fn validate_peers(&self) -> Result<(), String> {
         check_peer_settings(self.peer_mode, &self.allowed_peers, &self.peer_leases)
+    }
+
+    /// The endpoints that may be reached through private DNS or `https_proxy`.
+    pub fn egress_policy(&self) -> Result<EgressPolicy, String> {
+        EgressPolicy::new(
+            &self.allow_private_dns_endpoints,
+            self.https_proxy.as_deref(),
+        )
     }
 
     /// Text of a new `policy.toml`, with the comment block that explains the peer settings.
@@ -914,5 +933,20 @@ mod tests {
             assert_eq!(loaded.peer_mode, peer_mode);
             assert_eq!(loaded.allowed_peers, allowed_peers);
         }
+    }
+
+    #[test]
+    fn egress_settings_are_off_by_default_and_never_permit_a_relay() {
+        let default = PolicyConfig::default();
+        assert_eq!(default.egress_policy(), Ok(EgressPolicy::default()));
+
+        let text = "allow_private_dns_endpoints = [\"relay.example.com\"]\n\
+                    https_proxy = \"http://proxy.corp.internal:3128\"\n";
+        let (policy, _) = PolicyConfig::from_toml(text).unwrap();
+        assert_ne!(policy.egress_policy().unwrap(), EgressPolicy::default());
+        assert!(matches!(
+            policy.evaluate_relay_url("https://relay.example.com", None),
+            PolicyDecision::Denied(_)
+        ));
     }
 }

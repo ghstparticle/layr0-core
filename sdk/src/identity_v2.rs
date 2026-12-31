@@ -5,7 +5,7 @@
 //! - `mldsa65`: primary ML-DSA-65 signing keypair
 //! - `x25519`: independent static X25519 `keyAgreement` keypair (NOT derived from Ed25519)
 //! - `legacy_ed25519`: optional legacy Ed25519 key (overlap only, reciprocally linked in `alsoKnownAs`)
-//! - `next_update_key`: single-use pre-rotated Ed25519 `did:webvh` update key
+//! - `next_update_key`: single-use pre-rotated `did:webvh` update key (ML-DSA-65 by default, or legacy Ed25519)
 //! - `verified_log`: current verified `did.jsonl` log
 //!
 //! - `mlkem768_pub`: optional static ML-KEM-768 encapsulation key, published as `#mlkem768`
@@ -28,7 +28,7 @@ use crate::error::{Result, SdkError};
 use crate::webvh::{
     alias_proof_message, create_initial_entry, create_update_entry, parse_utc_iso8601,
     serialize_did_jsonl, verify_did_log, PreRotatedUpdateKey, VerifiedDidLog, WebvhLogEntry,
-    SCID_PLACEHOLDER,
+    DEFAULT_INIT_UPDATE_KEY_ALG, SCID_PLACEHOLDER,
 };
 
 /// Layr0 PQC v2 agent identity record (R8).
@@ -68,8 +68,8 @@ impl IdentityV2 {
         let mldsa65 = MlDsa65KeyPair::generate()
             .map_err(|e| SdkError::Serialization(format!("ML-DSA-65 keygen failed: {e}")))?;
         let x25519 = IdentityKeypair::generate();
-        let initial_update = PreRotatedUpdateKey::generate();
-        let next_update = PreRotatedUpdateKey::generate();
+        let initial_update = PreRotatedUpdateKey::generate_for(DEFAULT_INIT_UPDATE_KEY_ALG)?;
+        let next_update = PreRotatedUpdateKey::generate_for(DEFAULT_INIT_UPDATE_KEY_ALG)?;
 
         Self::create_with_keys(
             host,
@@ -280,7 +280,7 @@ impl IdentityV2 {
             .next_update_key
             .take()
             .ok_or_else(|| SdkError::Serialization("no pre-rotated update key available".into()))?;
-        let fresh_next = PreRotatedUpdateKey::generate();
+        let fresh_next = PreRotatedUpdateKey::generate_for(current_update.algorithm())?;
         let prev_vid = self
             .entries
             .last()
@@ -685,5 +685,47 @@ mod tests {
             .create(Some(&[0xff; ML_KEM_768_EK_LEN]), None)
             .unwrap_err();
         assert!(err.to_string().contains("ML-KEM-768"), "{err}");
+    }
+
+    #[test]
+    fn identity_v2_create_defaults_to_mldsa65_update_keys() {
+        use crate::webvh::{UpdateKeyAlgorithm, DI_CRYPTOSUITE_MLDSA65_JCS_2026};
+
+        let mut id = IdentityV2::create("example.test", &["agents", "pq-default"], None, T0)
+            .expect("IdentityV2::create succeeds");
+        assert!(
+            id.verified_log().uses_pq_update_keys(),
+            "IdentityV2::create must activate ML-DSA-65 update keys by default"
+        );
+        assert_eq!(
+            id.verified_log().versions()[0].update_key_algorithm(),
+            UpdateKeyAlgorithm::MlDsa65
+        );
+
+        let genesis_line = id.did_jsonl().unwrap();
+        let genesis: Value = serde_json::from_str(genesis_line.trim()).unwrap();
+        assert_eq!(
+            genesis["proof"][0]["cryptosuite"],
+            DI_CRYPTOSUITE_MLDSA65_JCS_2026
+        );
+        let next_key = id
+            .next_update_key
+            .as_ref()
+            .expect("next_update_key present");
+        assert_eq!(next_key.algorithm(), UpdateKeyAlgorithm::MlDsa65);
+        assert_eq!(
+            genesis["parameters"]["nextKeyHashes"],
+            json!([next_key.next_key_hash()])
+        );
+
+        // Subsequent rotation stays on ML-DSA-65 automatically.
+        id.rotate_mldsa65_key(MlDsa65KeyPair::generate().unwrap(), T1)
+            .unwrap();
+        assert!(id.verified_log().uses_pq_update_keys());
+        assert_eq!(id.verified_log().versions().len(), 2);
+        assert_eq!(
+            id.verified_log().versions()[1].update_key_algorithm(),
+            UpdateKeyAlgorithm::MlDsa65
+        );
     }
 }

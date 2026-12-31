@@ -386,6 +386,8 @@ async fn end_to_end_sealed_send_receipt_and_sanitized_doctor() {
                             peer_did: reporter_did_for_reply,
                             payload: serde_json::to_vec(&receipt).unwrap(),
                             sealed: Some(true),
+                            in_reply_to: None,
+                            request_receipt: false,
                         })
                         .await
                         .unwrap();
@@ -790,6 +792,8 @@ async fn queued_update_and_stale_receipt_are_surfaced_not_dropped_or_misattribut
                 peer_did: reporter.did.clone(),
                 payload: serde_json::to_vec(payload).unwrap(),
                 sealed: Some(true),
+                in_reply_to: None,
+                request_receipt: false,
             })
             .await;
         assert!(matches!(resp, AgentResponse::Sent { sealed: true, .. }));
@@ -1075,6 +1079,7 @@ async fn post_send_daemon_disconnect_still_reports_sent_with_receipt_error() {
                     peer_did,
                     payload,
                     sealed: Some(true),
+                    ..
                 } => {
                     saw_send = true;
                     AgentResponse::Sent {
@@ -1083,6 +1088,8 @@ async fn post_send_daemon_disconnect_still_reports_sent_with_receipt_error() {
                         packets_sent: 1,
                         wire_version: 2,
                         sealed: true,
+                        message_id: None,
+                        peer_has_contract: None,
                     }
                 }
                 AgentOp::RecvFrom { .. } => {
@@ -1222,6 +1229,7 @@ async fn failed_send_with_json_preserves_drained_earlier_messages() {
                         wire_version: 2,
                         sealed: true,
                         owner_auth_json: None,
+                        contract: Default::default(),
                     }],
                 },
                 AgentOp::Send { .. } => AgentResponse::Error {

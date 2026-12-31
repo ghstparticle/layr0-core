@@ -291,7 +291,7 @@ type AResult<T> = std::result::Result<T, ApprovalV1Error>;
 /// Failure classes shared by both record types (signature object validation and
 /// multi-key verification), mapped onto each record's error code space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SharedCode {
+pub(crate) enum SharedCode {
     UnknownField,
     InvalidSignatureObject,
     UnsupportedAlg,
@@ -300,9 +300,9 @@ enum SharedCode {
     SignatureInvalid,
 }
 
-struct SharedError {
+pub(crate) struct SharedError {
     code: SharedCode,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl SharedError {
@@ -363,7 +363,7 @@ impl MlDsa65SignatureV1 {
         MLDSA65_ALG_V1
     }
 
-    fn to_json(&self, include_kid: bool) -> Value {
+    pub(crate) fn to_json(&self, include_kid: bool) -> Value {
         let mut out = Map::new();
         out.insert("alg".into(), Value::String(MLDSA65_ALG_V1.into()));
         out.insert("value".into(), Value::String(self.value.clone()));
@@ -588,7 +588,7 @@ impl ApprovalRecordV1 {
 /// `Number.isSafeInteger(v) && v >= 0`. Integral JSON floats (`1.0`, `1e3`) are
 /// accepted exactly as the TypeScript reference accepts them; canonical bytes
 /// are always re-derived from the normalized integer.
-fn as_non_negative_safe_int(v: &Value) -> Option<u64> {
+pub(crate) fn as_non_negative_safe_int(v: &Value) -> Option<u64> {
     let Value::Number(n) = v else {
         return None;
     };
@@ -673,7 +673,10 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
-fn first_unknown_key<'a>(obj: &'a Map<String, Value>, allowed: &[&str]) -> Option<&'a str> {
+pub(crate) fn first_unknown_key<'a>(
+    obj: &'a Map<String, Value>,
+    allowed: &[&str],
+) -> Option<&'a str> {
     obj.keys()
         .map(String::as_str)
         .find(|k| !allowed.contains(k))
@@ -745,7 +748,7 @@ fn is_webvh_host(host: &str) -> bool {
     labels_ok && port_ok
 }
 
-fn is_valid_did(v: Option<&Value>) -> Option<String> {
+pub(crate) fn is_valid_did(v: Option<&Value>) -> Option<String> {
     match v {
         Some(Value::String(s)) if parse_webvh_did_v1(s).is_some() => Some(s.clone()),
         _ => None,
@@ -808,13 +811,15 @@ fn parse_addr_spec_ascii(raw: &str) -> Option<String> {
 // Signature object
 // ---------------------------------------------------------------------------
 
-struct SigMeta {
+pub(crate) struct SigMeta {
     sig: MlDsa65SignatureV1,
-    sig_bytes: Vec<u8>,
-    kid: Option<KeyIdMultihash>,
+    pub(crate) sig_bytes: Vec<u8>,
+    pub(crate) kid: Option<KeyIdMultihash>,
 }
 
-fn validate_signature_object(raw: Option<&Value>) -> std::result::Result<SigMeta, SharedError> {
+pub(crate) fn validate_signature_object(
+    raw: Option<&Value>,
+) -> std::result::Result<SigMeta, SharedError> {
     let Some(Value::Object(obj)) = raw else {
         return Err(SharedError::new(
             SharedCode::InvalidSignatureObject,
@@ -1576,14 +1581,14 @@ pub fn parse_approval_v1_json_value(raw: &str) -> AResult<Value> {
 // Canonical JCS, signing preimages & digests
 // ---------------------------------------------------------------------------
 
-fn jcs_string(value: &Value) -> String {
+pub(crate) fn jcs_string(value: &Value) -> String {
     // Records are flat (depth <= 3), far below `MAX_JCS_DEPTH`, and contain only
     // strings, booleans and safe integers, so canonicalization cannot fail.
     let bytes = canonicalize_value(value).expect("flat v1 record JSON is always JCS-encodable");
     String::from_utf8(bytes).expect("JCS output of a serde_json::Value is UTF-8")
 }
 
-fn domain_separated(label: &str, jcs: &str) -> Vec<u8> {
+pub(crate) fn domain_separated(label: &str, jcs: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(label.len() + 1 + jcs.len());
     out.extend_from_slice(label.as_bytes());
     out.push(0x00);
@@ -1648,7 +1653,7 @@ pub fn compute_action_digest_v1(payload: &Value) -> crate::error::Result<String>
 // Signers
 // ---------------------------------------------------------------------------
 
-fn sign_bytes(
+pub(crate) fn sign_bytes(
     signer: &dyn MlDsa65Signer,
     bytes: &[u8],
     include_kid: bool,
@@ -1789,7 +1794,7 @@ impl DelegationV1KeyResolver for WebvhKeyResolverV1<'_> {
     }
 }
 
-fn verify_signature_against_candidates(
+pub(crate) fn verify_signature_against_candidates(
     candidates: &[MlDsa65RawPublicKeyV1],
     signing_bytes: &[u8],
     sig_bytes: &[u8],

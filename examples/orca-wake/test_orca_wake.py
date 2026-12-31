@@ -9,11 +9,15 @@ Run with:
 import importlib.util
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "layr0-orca-wake.py")
@@ -673,6 +677,344 @@ class OrcaWakeIntegrationTests(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(proc.returncode, 2)
+
+    def test_ipc_token_reaches_layr0_but_not_orca(self):
+        self.write_policy(f'allowed_peers = ["{PINNED_DID}"]\n')
+        self.set_inbox(1, [{"from": PINNED_DID, "count": 1}])
+        code, err = self.run_once(env={"LAYR0_IPC_TOKEN": "ab" * 32})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.peeks()[0]["env"]["LAYR0_IPC_TOKEN"], "ab" * 32)
+        self.assertNotIn("ab" * 32, " ".join(self.peeks()[0]["args"]) + err)
+        self.assertNotIn("ab" * 32, json.dumps(self.wakes()))
+
+        self.set_inbox(2, [{"from": PINNED_DID, "count": 1}])
+        code, err = self.run_once("--ipc-token-file", "/run/t", env={"LAYR0_IPC_TOKEN": "ab" * 32})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.peeks()[1]["env"]["LAYR0_IPC_TOKEN_FILE"], "/run/t")
+        self.assertNotIn("LAYR0_IPC_TOKEN", self.peeks()[1]["env"])
+        self.assertNotIn("LAYR0_IPC_TOKEN_FILE", self.wakes()[1]["env"])
+
+
+# Answers from `<state-dir>/inbox.json`, and blocks like the real one while nothing is new.
+FAKE_PROFILE_LAYR0 = f"""#!{sys.executable}
+import json, os, sys, time
+args = sys.argv[1:]
+state_dir = args[args.index("--state-dir") + 1]
+with open(os.path.join(state_dir, "peeks.log"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"args": args, "env": dict(os.environ), "at": time.time()}}) + "\\n")
+after = int(args[args.index("--after-seq") + 1])
+deadline = time.time() + float(args[args.index("--timeout") + 1])
+while True:
+    try:
+        with open(os.path.join(state_dir, "inbox.json"), encoding="utf-8") as handle:
+            inbox = json.load(handle)
+    except ValueError:
+        continue
+    if "error" in inbox:
+        sys.stderr.write("PEER_TEXT")
+        sys.exit(inbox["error"])
+    pending = inbox["pending"] if inbox["seq"] > after else []
+    if pending or time.time() >= deadline:
+        break
+    time.sleep(0.05)
+print(json.dumps({{"seq": inbox["seq"], "daemon_boot_id": "boot", "pending": pending}}))
+sys.exit(0 if pending else 3)
+"""
+
+
+class ProfilesTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = os.path.realpath(self._tmp.name)
+        self.config = os.path.join(self.dir, "wake-profiles.toml")
+        for name, source in (("layr0", FAKE_PROFILE_LAYR0), ("orca", FAKE_ORCA)):
+            path = os.path.join(self.dir, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(source)
+            os.chmod(path, 0o755)
+        for name in ("alpha", "beta", "gamma"):
+            os.makedirs(os.path.join(self.dir, name))
+            self.write(name, "policy.toml", f'allowed_peers = ["{PINNED_DID}"]\n')
+            self.inbox(name, 0)
+
+    def write(self, name, file, text):
+        path = os.path.join(self.dir, name, file)
+        with open(path + ".new", "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(path + ".new", path)
+
+    def inbox(self, name, seq, sender=PINNED_DID, **extra):
+        pending = [{"from": sender, "count": seq}] if seq else []
+        self.write(name, "inbox.json", json.dumps({"seq": seq, "pending": pending, **extra}))
+
+    def entry(self, name, extra=""):
+        return (
+            f'[[profiles]]\nname = "{name}"\nto = "bot:{name}"\n'
+            f'state_dir = "{self.dir}/{name}"\ncooldown = 0\n{extra}\n'
+        )
+
+    def write_config(self, *entries, mode=0o600):
+        with open(self.config, "w", encoding="utf-8") as handle:
+            handle.write("version = 1\n" + "".join(entries))
+        os.chmod(self.config, mode)
+
+    def start(self, *args, env=None):
+        with open(os.path.join(self.dir, "stderr.log"), "wb") as stderr:
+            child = subprocess.Popen(
+                [sys.executable, SCRIPT, "--config", self.config, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": self.dir,
+                    "LAYR0_BIN": os.path.join(self.dir, "layr0"),
+                    "ORCA_BIN": os.path.join(self.dir, "orca"),
+                    **(env or {}),
+                },
+            )
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        return child
+
+    def run_to_end(self, *args, env=None):
+        return self.start(*args, env=env).wait(30), self.stderr()
+
+    def stderr(self):
+        with open(os.path.join(self.dir, "stderr.log"), encoding="utf-8") as handle:
+            return handle.read()
+
+    def records(self, *path):
+        try:
+            with open(os.path.join(self.dir, *path), encoding="utf-8") as handle:
+                return [json.loads(line) for line in handle if line.endswith("\n")]
+        except FileNotFoundError:
+            return []
+
+    def woken(self):
+        targets = [record["args"][record["args"].index("--to") + 1] for record in self.records("wakes.log")]
+        return sorted(target.split(":")[1] for target in targets)
+
+    def until(self, check, what):
+        deadline = time.time() + 15
+        while not check():
+            self.assertLess(time.time(), deadline, f"{what}: {self.stderr()}")
+            time.sleep(0.02)
+
+    def test_each_profile_wakes_its_own_bot_under_its_own_policy(self):
+        token = os.path.join(self.dir, "alpha", "ipc.token")
+        with open(token, "w", encoding="utf-8") as handle:
+            handle.write("ab" * 32)
+        self.write_config(
+            self.entry("alpha", f'ipc_token_file = "{token}"'), self.entry("beta"), self.entry("gamma")
+        )
+        self.inbox("alpha", 2)
+        self.inbox("beta", 1, sender=UNPINNED_DID)
+        self.inbox("gamma", 1)
+        self.write("gamma", "policy.toml", "peer_mode = [broken")
+        # A variable that is meant for one agent must not reach the profiles.
+        env = {
+            **SECRETS,
+            "LAYR0_AGENT_SOCKET": "/wrong.sock",
+            "LAYR0_IPC_TOKEN": "cd" * 32,
+            "LAYR0_WAKE_ALLOW_UNPINNED": "1",
+        }
+        code, err = self.run_to_end("--once", env=env)
+        self.assertEqual(code, 1, err)  # gamma
+        self.assertEqual(self.woken(), ["alpha"])
+        self.assertIn("layr0-orca-wake[gamma]: fail-closed: ", err)
+        self.assertIn("layr0-orca-wake[beta]: suppressed unpinned", err)
+
+        wake = self.records("wakes.log")[0]
+        self.assertIn("2 encrypted messages", " ".join(wake["args"]))
+        peek = {name: self.records(name, "peeks.log")[0] for name in ("alpha", "beta")}
+        self.assertEqual(peek["alpha"]["env"]["LAYR0_IPC_TOKEN_FILE"], token)
+        self.assertNotIn("LAYR0_IPC_TOKEN_FILE", peek["beta"]["env"])
+        self.assertNotIn("LAYR0_AGENT_SOCKET", peek["beta"]["env"])
+        for record in (wake, *peek.values()):
+            self.assertNotIn("LAYR0_IPC_TOKEN", record["env"])
+            for secret in SECRETS:
+                self.assertNotIn(secret, record["env"])
+        self.assertNotIn("LAYR0_IPC_TOKEN_FILE", wake["env"])
+        everything = err + json.dumps([wake["args"], peek["alpha"]["args"]])
+        for text in ("ab" * 32, "cd" * 32):
+            self.assertNotIn(text, everything)
+        for did in (PINNED_DID, UNPINNED_DID):
+            self.assertNotIn(did, err + json.dumps(wake))
+
+    def test_a_failing_profile_backs_off_and_does_not_delay_the_others(self):
+        self.write_config(self.entry("alpha"), self.entry("beta"))
+        self.inbox("beta", 0, error=1)
+        child = self.start()
+        self.until(lambda: self.records("beta", "peeks.log"), "beta peeks")
+        for seq in (1, 2, 3):
+            started = time.time()
+            self.inbox("alpha", seq)
+            self.until(lambda: len(self.woken()) == seq, f"wake {seq}")
+            self.assertLess(time.time() - started, 3)
+        self.assertEqual(self.woken(), ["alpha"] * 3)
+        self.assertLessEqual(len(self.records("beta", "peeks.log")), 5)
+        self.assertNotIn("PEER_TEXT", self.stderr())
+
+        self.inbox("beta", 1)
+        self.until(lambda: "[beta]: woke" in self.stderr(), "beta recovers")
+        started = time.time()
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(10), 0)
+        self.assertLess(time.time() - started, 4)
+        saved = os.path.join(self.dir, ".local", "state", "layr0-orca-wake", "profiles")
+        for name, seq in (("alpha", 3), ("beta", 1)):
+            with open(os.path.join(saved, f"{name}.json"), encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle)["seq"], seq)
+
+    def test_sighup_applies_a_valid_file_and_ignores_an_invalid_one(self):
+        self.write_config(self.entry("alpha"), self.entry("beta"))
+        child = self.start()
+
+        def peeks(name):
+            return len(self.records(name, "peeks.log"))
+
+        def reload(expected):
+            seen = self.stderr().count(expected)
+            child.send_signal(signal.SIGHUP)
+            self.until(lambda: self.stderr().count(expected) > seen, expected)
+
+        self.until(lambda: peeks("alpha") and peeks("beta"), "both start")
+        self.write_config(self.entry("alpha"), "[[profiles]\n")
+        reload("reload refused")
+        self.write_config(self.entry("alpha"), mode=0o666)
+        reload("reload refused")
+        self.inbox("beta", 1)
+        self.until(lambda: self.woken() == ["beta"], "beta still runs")
+
+        self.write_config(self.entry("alpha"), self.entry("gamma"))
+        reload("reloaded: 1 stopped, 1 started, 2 running")
+        self.assertEqual(peeks("alpha"), 1)  # Its first peek is still open.
+        self.inbox("beta", 2)
+        self.inbox("gamma", 1)
+        self.until(lambda: "gamma" in self.woken(), "gamma starts")
+        self.assertEqual(self.woken(), ["beta", "gamma"])
+
+        # The state file of beta is free again.
+        self.write_config(self.entry("alpha"), self.entry("beta"))
+        reload("reloaded: 1 stopped, 1 started, 2 running")
+        self.until(lambda: self.woken() == ["beta", "beta", "gamma"], "beta returns")
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(10), 0)
+
+    def test_a_signal_burst_neither_raises_nor_loses_the_stop_request(self):
+        numbers = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+        before = [signal.getsignal(number) for number in numbers]
+        signals = MOD.ProfileSignals()
+        try:
+            signals.handle(signal.SIGHUP, None)
+            signals.handle(signal.SIGHUP, None)
+            self.assertTrue(signals.wait_for_reload())
+            with self.assertRaises(BlockingIOError):  # Fill the pipe.
+                while True:
+                    os.write(signals.notify, b"x" * 512)
+            while True:
+                try:
+                    os.write(signals.notify, b"x")
+                except BlockingIOError:
+                    break
+            signals.handle(signal.SIGHUP, None)
+            signals.handle(signal.SIGTERM, None)
+            self.assertFalse(signals.wait_for_reload())
+        finally:
+            signals.close()
+        self.assertEqual([signal.getsignal(number) for number in numbers], before)
+        for fd in (signals.received, signals.notify):
+            self.assertRaises(OSError, os.fstat, fd)
+
+        self.write_config(self.entry("alpha"))
+        child = self.start()
+        self.until(lambda: self.records("alpha", "peeks.log"), "alpha starts")
+        for _ in range(500):
+            child.send_signal(signal.SIGHUP)
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(15), 0, self.stderr())
+        self.assertNotIn("Traceback", self.stderr())
+
+    def test_an_error_in_the_signal_loop_still_stops_the_workers(self):
+        self.write_config(*(
+            self.entry(name, f'state_file = "{self.dir}/{name}.json"')
+            for name in ("alpha", "beta")
+        ))
+        options = MOD.argparse.Namespace(
+            config=self.config,
+            once=False,
+            layr0=os.path.join(self.dir, "layr0"),
+            orca=os.path.join(self.dir, "orca"),
+        )
+        created = []
+
+        def signals():
+            created.append(signals_class())
+            return created[0]
+
+        def log(message):
+            if message.startswith("watching"):
+                running = {thread.name for thread in threading.enumerate()}
+                self.assertLessEqual({"alpha", "beta"}, running)
+                os.kill(os.getpid(), signal.SIGHUP)
+
+        signals_class = MOD.ProfileSignals
+        before = signal.getsignal(signal.SIGHUP)
+        with mock.patch.object(MOD, "ProfileSignals", signals), \
+                mock.patch.object(MOD, "log", log), \
+                mock.patch.object(MOD, "reload_workers", side_effect=RuntimeError("reload")):
+            self.assertRaisesRegex(RuntimeError, "reload", MOD.run_profiles, options)
+        running = {thread.name for thread in threading.enumerate()}
+        self.assertFalse(running & {"alpha", "beta"})
+        self.assertEqual(signal.getsignal(signal.SIGHUP), before)
+        for fd in (created[0].received, created[0].notify):
+            self.assertRaises(OSError, os.fstat, fd)
+
+    def test_invalid_configurations_are_refused(self):
+        alpha, beta = self.entry("alpha"), self.entry("beta")
+        os.symlink(os.path.join(self.dir, "alpha"), os.path.join(self.dir, "link"))
+        cases = [
+            ([], "no [[profiles]]"),
+            ([alpha, alpha], "this name"),
+            ([alpha, beta.replace("/beta", "/alpha")], "this state_dir"),
+            ([alpha, beta.replace("/beta", "/link")], "this state_dir"),
+            ([alpha + 'state_file = "/s"\n', beta + 'state_file = "/s"\n'], "this state_file"),
+            ([alpha + 'socket = "/s"\n', beta + 'socket = "/s"\n'], "this socket"),
+            ([alpha, beta + f'socket = "{self.dir}/link/agent.sock"\n'], "this socket"),
+            ([alpha + "surprise = 1\n"], "surprise"),
+            ([alpha + 'version = "x"\n'], "version"),
+            ([alpha.replace('"alpha"', '"Alpha"')], "name must match"),
+            ([alpha.replace(f"{self.dir}/", "")], "state_dir must be an absolute path"),
+            ([alpha.replace('to = "bot:alpha"\n', "")], "to is missing"),
+            ([alpha.replace("cooldown = 0", "cooldown = true")], "cooldown"),
+            ([alpha.replace("cooldown = 0", "cooldown = nan")], "cooldown"),
+            (["profiles = 1\n"], "no [[profiles]]"),
+            (["broken"], "not valid TOML"),
+        ]
+        programs = MOD.argparse.Namespace(layr0="layr0", orca="orca")
+        for entries, expected in cases:
+            self.write_config(*entries)
+            for force_fallback in (True, False):
+                with self.subTest(expected=expected, force_fallback=force_fallback):
+                    with self.assertRaises(MOD.ConfigError) as caught:
+                        MOD.load_config(self.config, programs, force_fallback=force_fallback)
+                    self.assertIn(expected, str(caught.exception))
+
+        for mode in (0o620, 0o602, 0o666):
+            self.write_config(alpha, mode=mode)
+            self.assertRaises(MOD.ConfigError, MOD.load_config, self.config, programs)
+        self.write_config(alpha, mode=0o644)
+        self.assertEqual(list(MOD.load_config(self.config, programs)), ["alpha"])
+        link = os.path.join(self.dir, "config-link.toml")
+        os.symlink(self.config, link)
+        self.assertRaises(MOD.ConfigError, MOD.load_config, link, programs)
+
+        self.write_config()
+        self.assertEqual(self.run_to_end()[0], 2)
+        self.assertEqual(self.run_to_end("--to", "bot:x")[0], 2)
+        self.assertEqual(self.records("wakes.log"), [])
 
 
 if __name__ == "__main__":

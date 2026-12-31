@@ -17,8 +17,8 @@ use crate::crypto::replay::ReplayWindow;
 use crate::crypto::{aead, kdf, mac};
 use crate::error::ProofNetError;
 use crate::protocol::wire::{
-    HandshakeInitPQ, HandshakeRespPQ, COOKIE_SIZE, HANDSHAKE_CONFIRM_BLOCK_SIZE, WIRE_VERSION_1,
-    WIRE_VERSION_2, WIRE_VERSION_BIT_V2,
+    HandshakeInitPQ, HandshakeRespPQ, COOKIE_SIZE, HANDSHAKE_CONFIRM_BLOCK_SIZE,
+    WIRE_FEATURE_MESSAGE_CONTRACT, WIRE_VERSION_1, WIRE_VERSION_2, WIRE_VERSION_BIT_V2,
 };
 use crate::types::{Counter, KeyPair, KeyPhase, ReceiverIndex, SessionState};
 
@@ -386,6 +386,9 @@ pub struct Session {
     config: SessionConfig,
     clock: Arc<dyn SessionClock>,
     wire_version: u16,
+    /// Both sides understand [`crate::message::contract`]. Set when the session is made, or for
+    /// an initiator when the `0x08` verifies, and then kept across rekeys.
+    message_contract: AtomicBool,
     peer_static_public: PublicKey,
     our_static_bytes: Zeroizing<[u8; 32]>,
     our_static_public: PublicKey,
@@ -494,6 +497,7 @@ impl Session {
             config: config.clone(),
             clock,
             wire_version: WIRE_VERSION_1,
+            message_contract: AtomicBool::new(false),
             peer_static_public,
             our_static_bytes,
             our_static_public,
@@ -1213,6 +1217,7 @@ impl Session {
             config: config.clone(),
             clock,
             wire_version: WIRE_VERSION_2,
+            message_contract: AtomicBool::new(false),
             peer_static_public,
             our_static_bytes,
             our_static_public,
@@ -1319,6 +1324,31 @@ impl Session {
         config: &SessionConfig,
         clock: Arc<dyn SessionClock>,
     ) -> Result<(Self, HandshakeRespPQ), ProofNetError> {
+        Self::new_v2_responder_with_contract(
+            our_static,
+            our_static_public,
+            peer_static_public,
+            our_receiver_index,
+            init,
+            config,
+            clock,
+            false,
+        )
+    }
+
+    /// [`Self::new_v2_responder_with_clock`], accepting an offered message contract if
+    /// `message_contract` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_v2_responder_with_contract(
+        our_static: &StaticSecret,
+        our_static_public: PublicKey,
+        peer_static_public: PublicKey,
+        our_receiver_index: ReceiverIndex,
+        init: &HandshakeInitPQ,
+        config: &SessionConfig,
+        clock: Arc<dyn SessionClock>,
+        message_contract: bool,
+    ) -> Result<(Self, HandshakeRespPQ), ProofNetError> {
         if init.offered_versions & WIRE_VERSION_BIT_V2 == 0 {
             return Err(ProofNetError::DowngradeRejected(
                 "0x07 HandshakeInitPQ does not offer wire version 2".into(),
@@ -1350,9 +1380,16 @@ impl Session {
         // Fresh ML-KEM-768 encapsulation (validates ek before encapsulating).
         let (mlkem_ct, mlkem_ss) = pq::encapsulate(&init.mlkem_ek)?;
 
+        // An initiator that did not make the offer refuses any other version than 2.
+        let selected_version =
+            if message_contract && init.offered_versions & WIRE_FEATURE_MESSAGE_CONTRACT != 0 {
+                WIRE_VERSION_2 | WIRE_FEATURE_MESSAGE_CONTRACT
+            } else {
+                WIRE_VERSION_2
+            };
         let mut resp = HandshakeRespPQ {
             signal: crate::types::SignalByte::default(),
-            selected_version: WIRE_VERSION_2,
+            selected_version,
             receiver_index: init.sender_index,
             sender_index: our_receiver_index,
             counter: init.counter,
@@ -1371,19 +1408,19 @@ impl Session {
             resp.selected_version,
         );
 
-        let secrets = V2HybridSecrets {
+        let hybrid = V2HybridSecrets {
             ss: &static_shared,
             ee: &ee,
             es: &es,
             se: &se,
             mlkem_ss: &mlkem_ss,
         };
-        let (confirm_key, confirm_tag) = kdf::derive_v2_confirm(&secrets, &transcript_hash);
+        let (confirm_key, confirm_tag) = kdf::derive_v2_confirm(&hybrid, &transcript_hash);
         let mut confirm_buf = BytesMut::from(confirm_tag.as_slice());
         aead::encrypt_in_place(&confirm_key, resp.counter, &resp_aad, &mut confirm_buf)?;
         resp.confirm_block.copy_from_slice(&confirm_buf);
 
-        let (session_keys, phase) = kdf::derive_v2_handshake(&secrets, &transcript_hash, false);
+        let (session_keys, phase) = kdf::derive_v2_handshake(&hybrid, &transcript_hash, false);
 
         let our_static_bytes = Zeroizing::new(*our_static.as_bytes());
         let mut replay = ReplayWindow::new(KeyPhase(0));
@@ -1394,6 +1431,7 @@ impl Session {
             config: config.clone(),
             clock,
             wire_version: WIRE_VERSION_2,
+            message_contract: AtomicBool::new(selected_version != WIRE_VERSION_2),
             peer_static_public,
             our_static_bytes,
             our_static_public,
@@ -1467,9 +1505,6 @@ impl Session {
             });
         }
 
-        if resp.selected_version != WIRE_VERSION_2 {
-            return Err(ProofNetError::HandshakeConfirmFailed);
-        }
         if resp.sender_index == ReceiverIndex::NONE {
             return Err(ProofNetError::InvalidReceiverIndex(0));
         }
@@ -1478,6 +1513,12 @@ impl Session {
         let pending = pending_guard
             .as_ref()
             .ok_or(ProofNetError::HandshakeConfirmFailed)?;
+        let offered_contract = pending.init.offered_versions & WIRE_FEATURE_MESSAGE_CONTRACT != 0;
+        let has_contract = match resp.selected_version {
+            WIRE_VERSION_2 => false,
+            v if offered_contract && v == WIRE_VERSION_2 | WIRE_FEATURE_MESSAGE_CONTRACT => true,
+            _ => return Err(ProofNetError::HandshakeConfirmFailed),
+        };
 
         let expected_recv_idx = if pending.is_rekey {
             self.pending_receiver_index
@@ -1531,15 +1572,14 @@ impl Session {
             resp.selected_version,
         );
 
-        let secrets = V2HybridSecrets {
+        let hybrid = V2HybridSecrets {
             ss: &self.static_shared,
             ee: &ee,
             es: &es,
             se: &se,
             mlkem_ss: &mlkem_ss,
         };
-        let (confirm_key, expected_confirm_tag) =
-            kdf::derive_v2_confirm(&secrets, &transcript_hash);
+        let (confirm_key, expected_confirm_tag) = kdf::derive_v2_confirm(&hybrid, &transcript_hash);
 
         let mut confirm_buf = BytesMut::from(resp.confirm_block.as_slice());
         aead::decrypt_in_place(&confirm_key, resp.counter, &resp_aad, &mut confirm_buf)
@@ -1575,7 +1615,7 @@ impl Session {
         let displaced_old_index = if is_rekey {
             let current_phase = self.current.read().phase;
             let (new_keys, new_phase) =
-                kdf::derive_v2_rekey(&secrets, &transcript_hash, true, current_phase);
+                kdf::derive_v2_rekey(&hybrid, &transcript_hash, true, current_phase);
             let old_epoch = {
                 let mut current = self.current.write();
                 std::mem::replace(
@@ -1600,12 +1640,13 @@ impl Session {
             *self.rekey_retries.write() = 0;
             displaced
         } else {
-            let (session_keys, phase) = kdf::derive_v2_handshake(&secrets, &transcript_hash, true);
+            let (session_keys, phase) = kdf::derive_v2_handshake(&hybrid, &transcript_hash, true);
             *self.current.write() = EpochState::new(session_keys, phase, resp.sender_index);
             self.current_epoch_confirmed_by_peer
                 .store(true, Ordering::Release);
             *self.upgrade_deadline.write() = None;
             *self.their_ephemeral_public.write() = Some(their_eph);
+            self.message_contract.store(has_contract, Ordering::Release);
             None
         };
 
@@ -1961,14 +2002,14 @@ impl Session {
             resp.selected_version,
         );
 
-        let secrets = V2HybridSecrets {
+        let hybrid = V2HybridSecrets {
             ss: &self.static_shared,
             ee: &ee,
             es: &es,
             se: &se,
             mlkem_ss: &mlkem_ss,
         };
-        let (confirm_key, confirm_tag) = kdf::derive_v2_confirm(&secrets, &transcript_hash);
+        let (confirm_key, confirm_tag) = kdf::derive_v2_confirm(&hybrid, &transcript_hash);
         let mut confirm_buf = BytesMut::from(confirm_tag.as_slice());
         aead::encrypt_in_place(&confirm_key, resp.counter, &resp_aad, &mut confirm_buf)?;
         resp.confirm_block.copy_from_slice(&confirm_buf);
@@ -2007,7 +2048,7 @@ impl Session {
 
         let current_phase = self.current.read().phase;
         let (new_keys, new_phase) =
-            kdf::derive_v2_rekey(&secrets, &transcript_hash, false, current_phase);
+            kdf::derive_v2_rekey(&hybrid, &transcript_hash, false, current_phase);
 
         let replaced_unconfirmed_index = self
             .next_unconfirmed
@@ -2187,6 +2228,11 @@ impl Session {
     }
 
     // --- Getters ---
+
+    /// Whether both sides of this session understand [`crate::message::contract`].
+    pub fn has_message_contract(&self) -> bool {
+        self.message_contract.load(Ordering::Acquire)
+    }
 
     pub fn wire_version(&self) -> u16 {
         self.wire_version

@@ -4,8 +4,12 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use layr0_core::message::contract::MessageId;
 use layr0_mcp::leases::{parse_duration_secs, OnExpiry, Timestamp};
 use layr0_sdk::WakeMode;
+
+use crate::agent::inbox_store::{MAX_LEASE_SECS, MIN_LEASE_SECS};
+use crate::custody::lifecycle::{DEFAULT_KEM_GRACE_DAYS, MAX_KEM_GRACE_DAYS};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -15,6 +19,9 @@ use layr0_sdk::WakeMode;
     after_help = "Bug reports (opt-in, locally scrubbed, sealed-pq-v1 encrypted): inspect with `layr0 report-bug --dry-run` or submit with `layr0 report-bug`."
 )]
 pub struct Cli {
+    /// File holding the IPC token for agent.sock, for a profile with ipc_auth = "token" (default: $LAYR0_IPC_TOKEN, then the file in $LAYR0_IPC_TOKEN_FILE)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub ipc_token_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -26,6 +33,13 @@ pub enum Command {
     Agent {
         #[command(subcommand)]
         action: Option<AgentSubcommand>,
+        /// Host every profile in this TOML file in one daemon. SIGHUP reloads it. See docs/multi-profile-daemon.md
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["state_dir", "socket", "operator_socket", "listen", "allow_uid", "allow_gid"]
+        )]
+        profiles_config: Option<PathBuf>,
         /// State directory holding lock, identity.cbor, peers.cbor, policy.toml, audit.jsonl
         #[arg(long)]
         state_dir: Option<PathBuf>,
@@ -126,6 +140,12 @@ pub enum Command {
         /// Explicitly opt in to same-UID software custody (required on Linux without dedicated UID)
         #[arg(long, default_value_t = false)]
         accept_weak_custody: bool,
+        /// Also create an offline recovery key and write it to this new file (see `layr0 recover`)
+        #[arg(long, value_name = "FILE")]
+        recovery_key_out: Option<PathBuf>,
+        /// Use post-quantum ML-DSA-65 (`mldsa65-jcs-2026`) `did:webvh` update and recovery keys (default; kept for compatibility)
+        #[arg(long, default_value_t = false)]
+        pq_update_keys: bool,
         /// Overwrite an existing identity (still refused while a daemon holds <state_dir>/lock)
         #[arg(long, default_value_t = false)]
         force: bool,
@@ -164,11 +184,26 @@ pub enum Command {
         #[arg(long)]
         mcp_protocol: Option<String>,
         /// Explicit layr0 agent Unix socket (defaults to <state_dir>/agent.sock or $LAYR0_AGENT_SOCKET)
-        #[arg(long)]
+        #[arg(long, global = true)]
         socket: Option<PathBuf>,
         /// State directory holding agent.sock and aliases.toml (defaults --socket to <state_dir>/agent.sock)
-        #[arg(long)]
+        #[arg(long, global = true)]
         state_dir: Option<PathBuf>,
+        /// With --http: replace the static token with OAuth 2.1, for a remote connector that
+        /// reaches this server through your own HTTPS tunnel. Still listens on 127.0.0.1 only
+        #[arg(long, requires = "http", requires = "public_url")]
+        oauth: bool,
+        /// With --oauth: the https:// origin your tunnel serves, e.g. https://mcp.example.com
+        #[arg(long, requires = "oauth", value_name = "ORIGIN")]
+        public_url: Option<String>,
+        /// With --oauth: also accept requests that carry this Origin header (repeatable)
+        #[arg(long, requires = "oauth", value_name = "ORIGIN")]
+        oauth_allowed_origin: Vec<String>,
+        /// Development only: accept an http:// loopback --public-url
+        #[arg(long, requires = "oauth")]
+        allow_insecure_local_oauth: bool,
+        #[command(subcommand)]
+        action: Option<McpAction>,
     },
 
     /// Run the RFC 9421 outbound signing forward proxy (CONNECT tunnels pass through unsigned)
@@ -201,6 +236,18 @@ pub enum Command {
 
     /// Block until a message arrives, then print it (exit 3 if --timeout passes first)
     Wait(WaitArgs),
+
+    /// Print the messages that are here now and exit. With --lease or --peek they are not lost if this process fails. See docs/message-contract.md
+    Receive(ReceiveArgs),
+
+    /// Remove a leased or waiting message for good, and tell the sender if it asked for a receipt
+    Complete(CompleteArgs),
+
+    /// Give a leased message back at once, or put a dead letter back into the inbox
+    Nack(NackArgs),
+
+    /// Show messages this agent sent and the verified receipts for them
+    Receipts(ReceiptsArgs),
 
     /// Manage local peer nicknames in `<state_dir>/aliases.toml`
     Alias {
@@ -293,6 +340,15 @@ pub enum Command {
         json: bool,
     },
 
+    /// Replace this agent's keys without changing its DID, and have a running agent use them at once
+    Rotate(RotateArgs),
+
+    /// Deactivate this agent's DID forever and destroy its keys
+    Revoke(RevokeArgs),
+
+    /// Replace all keys of a DID with its offline recovery key, after a host was lost or compromised
+    Recover(RecoverArgs),
+
     /// Inspect `<state_dir>/audit.jsonl` entries
     Audit {
         #[arg(long)]
@@ -304,10 +360,36 @@ pub enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum McpAction {
+    /// Print the owner secret that approves a connection on the --oauth consent page
+    #[command(name = "oauth-secret")]
+    OauthSecret {
+        /// Replace the secret, which disconnects every app at once
+        #[arg(long)]
+        rotate: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum AgentSubcommand {
     /// Print a hardened Linux systemd system unit that restarts the daemon after a reboot
     #[command(name = "print-systemd")]
     PrintSystemd(PrintSystemdArgs),
+    /// Show the health of every profile in a daemon started with --profiles-config
+    Status(HostStatusArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct HostStatusArgs {
+    /// Configuration file of the daemon, which names its control socket
+    #[arg(long, value_name = "PATH", required_unless_present = "control_socket")]
+    pub profiles_config: Option<PathBuf>,
+    /// Control socket of the daemon
+    #[arg(long, value_name = "PATH", conflicts_with = "profiles_config")]
+    pub control_socket: Option<PathBuf>,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// Every value is checked against an allowlist before it is written into the unit.
@@ -330,7 +412,7 @@ pub struct PrintSystemdArgs {
     pub require_pq: bool,
 }
 
-/// How `send`, `ask`, and `wait` reach the custody daemon and its relay.
+/// How the messaging commands reach the custody daemon and its relay.
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
     /// Relay origin URL. Switches the daemon to this relay if it is on another one
@@ -357,6 +439,12 @@ pub struct SendArgs {
     /// Send a sealed-pq-v1 envelope the peer can open later, instead of a live Wire v2 session
     #[arg(long, default_value_t = false)]
     pub sealed: bool,
+    /// Id of the message this one answers
+    #[arg(long, value_name = "MESSAGE_ID")]
+    pub in_reply_to: Option<MessageId>,
+    /// Ask the peer for a signed receipt. Read it with `layr0 receipts`
+    #[arg(long, default_value_t = false)]
+    pub request_receipt: bool,
     /// Pin the peer's base64 X25519 public key instead of taking it from its DID
     #[arg(long)]
     pub pin_x25519: Option<String>,
@@ -405,6 +493,73 @@ pub struct WaitArgs {
     /// With --peek, reset `--after-seq` to 0 when the daemon's `daemon_boot_id` differs from this value
     #[arg(long, requires = "peek")]
     pub after_boot_id: Option<String>,
+    /// Lease the message for this many seconds instead of taking it. It comes back unless `layr0 complete` follows in time
+    #[arg(long, value_name = "SECS", conflicts_with = "peek", value_parser = lease_secs())]
+    pub lease: Option<u64>,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+fn lease_secs() -> clap::builder::RangedU64ValueParser {
+    clap::value_parser!(u64).range(MIN_LEASE_SECS..=MAX_LEASE_SECS)
+}
+
+#[derive(Args, Debug)]
+pub struct ReceiveArgs {
+    /// Only messages from this peer (DID or alias); others stay queued
+    #[arg(long)]
+    pub from: Option<String>,
+    /// At most this many messages
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+    pub max: u16,
+    /// Lease the messages for this many seconds instead of taking them. They come back unless `layr0 complete` follows in time
+    #[arg(long, value_name = "SECS", conflicts_with = "peek", value_parser = lease_secs())]
+    pub lease: Option<u64>,
+    /// Print the messages and leave them queued
+    #[arg(long, default_value_t = false)]
+    pub peek: bool,
+    /// With --peek, print the messages that were leased too often without being completed
+    #[arg(long, default_value_t = false, requires = "peek")]
+    pub dead_letters: bool,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct CompleteArgs {
+    /// `message_id` of the message
+    pub message_id: MessageId,
+    /// `lease_token` of the lease. With it, a message that somebody else leased meanwhile is left alone
+    #[arg(long)]
+    pub lease_token: Option<String>,
+    /// Report the message as rejected instead of completed
+    #[arg(long, default_value_t = false)]
+    pub reject: bool,
+    /// Send a signed receipt even if the sender did not ask for one
+    #[arg(long, default_value_t = false, conflicts_with = "no_receipt")]
+    pub receipt: bool,
+    /// Send no receipt even if the sender asked for one
+    #[arg(long, default_value_t = false)]
+    pub no_receipt: bool,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct NackArgs {
+    /// `message_id` of the message
+    pub message_id: MessageId,
+    /// `lease_token` of the lease. Leave it out to put a dead letter back
+    #[arg(long)]
+    pub lease_token: Option<String>,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct ReceiptsArgs {
+    /// Only this message
+    pub message_id: Option<MessageId>,
     #[command(flatten)]
     pub daemon: DaemonArgs,
 }
@@ -690,6 +845,89 @@ pub struct PeerCommonArgs {
     pub json: bool,
 }
 
+/// Options shared by `rotate`, `revoke`, and `recover`.
+#[derive(Args, Debug)]
+pub struct LifecycleArgs {
+    /// Change only the local keys and log. Peers and relays learn of it when the log is published
+    #[arg(long, default_value_t = false)]
+    pub offline: bool,
+    /// Directory base URL (default: derived from the DID)
+    #[arg(long, conflicts_with = "offline")]
+    pub directory: Option<String>,
+    /// Allow the --directory host to differ from the host of the DID
+    #[arg(long, default_value_t = false, conflicts_with = "offline")]
+    pub allow_directory_mismatch: bool,
+    /// Accept same-UID software custody. Only used while no agent is running
+    #[arg(long, default_value_t = false)]
+    pub accept_weak_custody: bool,
+    /// Operator Unix socket path (default: <state_dir>/operator.sock when --state-dir is set, else $LAYR0_OPERATOR_SOCKET, else <default_state_dir>/operator.sock)
+    #[arg(long)]
+    pub operator_socket: Option<PathBuf>,
+    /// State directory of the agent
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RotateArgs {
+    /// Replace the ML-DSA-65 signing key only
+    #[arg(long, default_value_t = false, conflicts_with = "kem_only")]
+    pub sign_only: bool,
+    /// Replace the X25519 and ML-KEM-768 encryption keys only
+    #[arg(long, default_value_t = false)]
+    pub kem_only: bool,
+    /// Days for which the replaced encryption keys still open sealed messages already on their way (0 to 30)
+    #[arg(long, value_name = "DAYS", default_value_t = DEFAULT_KEM_GRACE_DAYS, conflicts_with = "sign_only", value_parser = clap::value_parser!(u64).range(0..=MAX_KEM_GRACE_DAYS))]
+    pub kem_grace_days: u64,
+    /// Create a new offline recovery key, write it to this new file, and drop the previous one
+    #[arg(long, value_name = "FILE")]
+    pub recovery_key_out: Option<PathBuf>,
+    /// Explicitly drop an existing offline recovery key (required when upgrading Ed25519 -> ML-DSA-65 with `--pq-update-keys` without `--recovery-key-out`)
+    #[arg(long, default_value_t = false, conflicts_with = "recovery_key_out")]
+    pub drop_recovery_key: bool,
+    /// Upgrade pre-rotated `did:webvh` update (and recovery) keys to post-quantum ML-DSA-65 (`mldsa65-jcs-2026`); identities already using ML-DSA-65 stay on ML-DSA-65 automatically
+    #[arg(long, default_value_t = false)]
+    pub pq_update_keys: bool,
+    #[command(flatten)]
+    pub common: LifecycleArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct RevokeArgs {
+    /// Confirm that this DID shall stop working forever. Required
+    #[arg(long, visible_alias = "yes", default_value_t = false)]
+    pub confirm_revoke: bool,
+    #[command(flatten)]
+    pub common: LifecycleArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct RecoverArgs {
+    /// Recovery key file from `init`, `rotate`, or an earlier `recover`. It works once
+    #[arg(long, value_name = "FILE")]
+    pub recovery_key: PathBuf,
+    /// Write the next recovery key to this new file
+    #[arg(long, value_name = "FILE")]
+    pub recovery_key_out: PathBuf,
+    /// DID to recover (default: the one in the recovery key file)
+    #[arg(long)]
+    pub did: Option<String>,
+    /// With --offline: continue the DID log in this file instead of the local one
+    #[arg(long, value_name = "FILE", requires = "offline")]
+    pub log: Option<PathBuf>,
+    /// Days for which local encryption keys still open sealed messages already on their way (0 to 30). Keep 0 if they may be compromised
+    #[arg(long, value_name = "DAYS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=MAX_KEM_GRACE_DAYS))]
+    pub kem_grace_days: u64,
+    /// Generate post-quantum ML-DSA-65 (`mldsa65-jcs-2026`) next update and recovery keys; automatically enabled if the log or recovery key already uses ML-DSA-65
+    #[arg(long, default_value_t = false)]
+    pub pq_update_keys: bool,
+    #[command(flatten)]
+    pub common: LifecycleArgs,
+}
+
 /// When a lease ends and what happens then.
 #[derive(Args, Debug)]
 pub struct LeaseArgs {
@@ -716,7 +954,7 @@ pub struct PeerAddArgs {
     /// If the agent admits everyone, switch it to an allowlist that holds only this peer
     #[arg(long, default_value_t = false)]
     pub pin: bool,
-    /// Do not ask for confirmation
+    /// Accepted for backward compatibility (`peer add` no longer prompts for confirmation)
     #[arg(long, short = 'y', default_value_t = false)]
     pub yes: bool,
     /// Relay on which to answer an invite. Switches the daemon to it if it is on another one

@@ -557,6 +557,17 @@ impl AgentDaemon {
         self.inbox_notify.notify_waiters();
     }
 
+    /// Note a message that waits again after its lease ended.
+    pub(super) fn note_redelivery(&self, from_did: &str) {
+        self.inbox_tracker.lock().bump(from_did);
+        self.inbox_notify.notify_waiters();
+    }
+
+    /// Whether the peer proved a moment ago that it holds our current session.
+    pub(super) fn has_fresh_session(&self, did: &str) -> bool {
+        self.inbox_tracker.lock().session_is_fresh(did)
+    }
+
     /// Note a session confirmation. It proves the peer is alive and carries no message.
     pub(super) fn note_session_confirmed(&self, from_did: &str) {
         self.inbox_tracker.lock().confirm_session(from_did);
@@ -1068,9 +1079,10 @@ impl AgentDaemon {
     }
 
     fn pending_senders(&self, from_did: Option<&str>) -> (u64, Vec<PendingSender>) {
+        self.expire_message_leases();
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for msg in self.inbound_queue.lock().iter() {
-            *counts.entry(msg.from_did.clone()).or_default() += 1;
+        for from_did in self.inbound_queue.lock().waiting() {
+            *counts.entry(from_did.to_string()).or_default() += 1;
         }
         let mut tracker = self.inbox_tracker.lock();
         for envelope in tracker.sealed.envelopes.values().filter(|e| e.waiting) {
@@ -1527,7 +1539,12 @@ mod tests {
         };
         assert!(
             !daemon
-                .process_relay_session_setup(&relay_client, &denied_setup, &mut acks)
+                .process_relay_session_setup(
+                    &relay_client,
+                    &denied_setup,
+                    &mut acks,
+                    &mut crate::agent::PollDidFetchState::default(),
+                )
                 .await
         );
 
@@ -1541,7 +1558,11 @@ mod tests {
             setup_mac: None,
             created_at: None,
         };
-        assert!(!daemon.process_relay_data_message(&denied_msg, &mut acks));
+        assert!(
+            !daemon
+                .process_relay_data_message(&denied_msg, &mut acks)
+                .await
+        );
 
         let denied_sealed = crate::agent::relay_http::RelayInboxEnvelope {
             id: "env-sealed-1".to_string(),
@@ -1566,7 +1587,7 @@ mod tests {
         assert_eq!(acks, vec!["env-setup-1", "env-msg-1", "env-sealed-1"]);
         assert!(staged.is_empty());
         assert_eq!(did_fetch_state.fetches_used, 0);
-        assert!(daemon.inbound_queue.lock().is_empty());
+        assert!(daemon.inbound_queue.lock().len() == 0);
         assert!(daemon.pending_senders(None).1.is_empty());
 
         let audit = std::fs::read_to_string(_dir.path().join("audit.jsonl")).unwrap();

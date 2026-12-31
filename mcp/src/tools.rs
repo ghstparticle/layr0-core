@@ -9,7 +9,7 @@ use std::sync::Arc;
 use base64::prelude::*;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
@@ -17,6 +17,7 @@ use layr0_core::crypto::pq::ML_KEM_768_EK_LEN;
 use layr0_core::identity::fingerprint::Fingerprint;
 use layr0_core::identity::keypair::SigningIdentity;
 use layr0_core::identity::mldsa::ML_DSA_65_PK_LEN;
+use layr0_core::message::contract::MessageId;
 use layr0_core::routing::allowed_ips::PeerId;
 use layr0_core::session_manager::SetupRole;
 use layr0_sdk::agent_card::{AgentCard, Capability};
@@ -25,10 +26,11 @@ use layr0_sdk::delegation_v1::{
     MAX_PARENT_CANDIDATES_V1, MAX_RECORD_JSON_BYTES_V1,
 };
 use layr0_sdk::directory::{DirectoryClient, SearchQuery, HEADER_X_LAYR0_DID};
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::httpsig::HEADER_LAYR0_DID;
 use layr0_sdk::jcs::parse_json_no_duplicate_keys;
 use layr0_sdk::standalone::{StandaloneAgent, RELAY_FRAGMENT_BUDGET};
-use layr0_sdk::webvh::fetch_verified_did_log_with_raw;
+use layr0_sdk::webvh::{fetch_verified_did_log_with_egress, DID_LOG_FETCH_TIMEOUT};
 use layr0_sdk::ws_relay::WsRelayClient;
 use layr0_sdk::ValidatedPeerDid;
 
@@ -94,6 +96,10 @@ pub struct DaemonSendAuthorizedRequest {
     pub action_resource: Option<String>,
     pub action_amount_minor: Option<u64>,
     pub action_currency: Option<String>,
+    /// The message this one answers.
+    pub in_reply_to: Option<MessageId>,
+    /// Ask the peer for a signed receipt.
+    pub request_receipt: bool,
 }
 
 /// Request to verify a `layr0-delegation-v1` chain via `layr0 agent`.
@@ -240,6 +246,52 @@ pub trait DaemonBridge: Send + Sync {
         max_messages: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>>;
 
+    /// [`Self::send_message_with_mode`] with `in_reply_to` and `request_receipt` of `req`. The
+    /// owner fields are ignored.
+    fn send_message_with_contract(
+        &self,
+        req: DaemonSendAuthorizedRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        if req.in_reply_to.is_some() || req.request_receipt {
+            return unsupported("in_reply_to and request_receipt");
+        }
+        self.send_message_with_mode(req.peer_did, req.payload, req.sealed)
+    }
+
+    /// [`Self::recv_messages`] without removing the messages.
+    fn recv_messages_as(
+        &self,
+        max_messages: usize,
+        mode: ReceiveMode,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>> {
+        match mode {
+            ReceiveMode::Take => self.recv_messages(max_messages),
+            _ => unsupported("leasing and peeking"),
+        }
+    }
+
+    fn complete_message(
+        &self,
+        _req: DaemonCompleteRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        unsupported("complete_message")
+    }
+
+    fn nack_message(
+        &self,
+        _message_id: MessageId,
+        _lease_token: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        unsupported("nack_message")
+    }
+
+    fn message_status(
+        &self,
+        _message_id: Option<MessageId>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+        unsupported("message_status")
+    }
+
     fn sign_http_request(
         &self,
         method: String,
@@ -327,6 +379,58 @@ pub trait DaemonBridge: Send + Sync {
     }
 }
 
+/// End of the error for what only `layr0 agent` can do.
+const NEEDS_DAEMON: &str = "requires custody daemon mode (`layr0 agent` via `LAYR0_AGENT_SOCKET`)";
+
+fn bool_arg(args: &Value, name: &str) -> Result<Option<bool>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{name} must be a boolean")),
+    }
+}
+
+fn string_arg(args: &Value, name: &str) -> Result<Option<String>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{name} must be a string")),
+    }
+}
+
+fn message_id_arg(args: &Value, name: &str) -> Result<Option<MessageId>, String> {
+    let id = string_arg(args, name)?.map(|id| id.parse());
+    id.transpose().map_err(|e| format!("{name}: {e}"))
+}
+
+fn receive_mode(args: &Value) -> Result<ReceiveMode, String> {
+    let peek = bool_arg(args, "peek")?.unwrap_or(false);
+    let dead_letters = bool_arg(args, "dead_letters")?.unwrap_or(false);
+    match args.get("lease_secs") {
+        None | Some(Value::Null) if peek => Ok(ReceiveMode::Peek { dead_letters }),
+        _ if dead_letters => Err("dead_letters needs peek: true".to_string()),
+        None | Some(Value::Null) => Ok(ReceiveMode::Take),
+        Some(_) if peek => Err("lease_secs and peek exclude each other".to_string()),
+        Some(secs) => match secs.as_u64() {
+            Some(secs @ 1..=43_200) => Ok(ReceiveMode::Lease { secs }),
+            _ => Err("lease_secs must be an integer from 1 to 43200".to_string()),
+        },
+    }
+}
+
+fn unsupported<T: Send + 'static>(
+    what: &str,
+) -> Pin<Box<dyn Future<Output = Result<T, String>> + Send>> {
+    let message = format!("{what}: not supported by this daemon bridge");
+    Box::pin(async { Err(message) })
+}
+
+tokio::task_local! {
+    /// Principal of the request that this task serves. Set only by the OAuth transport, where
+    /// each client is its own principal.
+    pub(crate) static REQUEST_PRINCIPAL: String;
+}
+
 /// Shared application state for the HTTP server.
 /// Wraps AgentState in a Mutex so background tasks and HTTP handlers can share it.
 pub struct AppState {
@@ -358,6 +462,9 @@ impl AppState {
     /// transport before dispatch), so the principal is a digest of that
     /// token; stdio callers are the local process owner. Never the raw token.
     pub fn principal_id(&self) -> String {
+        if let Ok(principal) = REQUEST_PRINCIPAL.try_with(String::clone) {
+            return principal;
+        }
         match &self.api_token {
             Some(token) => format!("bearer:{}", hex_sha256(token.as_bytes())),
             None => "stdio".to_string(),
@@ -524,6 +631,27 @@ pub struct InboxMessage {
     /// attached when an inbound peer message carried an owner-authorization envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_auth: Option<Value>,
+    /// `message_id` and the other fields of `docs/message-contract.md`. Empty in standalone mode.
+    #[serde(flatten, default)]
+    pub contract: Map<String, Value>,
+}
+
+/// What `layr0_receive` does with the messages in the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveMode {
+    Take,
+    Lease { secs: u64 },
+    Peek { dead_letters: bool },
+}
+
+/// Arguments of `layr0_complete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonCompleteRequest {
+    pub message_id: MessageId,
+    pub lease_token: Option<String>,
+    pub rejected: bool,
+    /// `None`: send a receipt if the sender asked for one.
+    pub receipt: Option<bool>,
 }
 
 /// An entry in the local allowlist (graduated peers from prior interactions).
@@ -1413,8 +1541,9 @@ pub async fn resolve_peer_keys(
     peer: &ValidatedPeerDid,
     args: &Value,
     allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
 ) -> Result<PeerKeys, String> {
-    resolve_peer_keys_with_evidence(peer, args, allow_insecure_local_did)
+    resolve_peer_keys_with_evidence(peer, args, allow_insecure_local_did, egress)
         .await
         .map_err(|e| e.message)
 }
@@ -1427,6 +1556,7 @@ pub async fn resolve_peer_keys_with_evidence(
     peer: &ValidatedPeerDid,
     args: &Value,
     allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
 ) -> Result<PeerKeys, PeerKeyResolutionError> {
     let mut x25519 =
         pinned_key_arg(args, "peer_x25519_pub_b64", 32).map_err(PeerKeyResolutionError::plain)?;
@@ -1453,7 +1583,14 @@ pub async fn resolve_peer_keys_with_evidence(
             report["x25519"] = json!("did_key");
         }
     } else if !all_pinned {
-        match fetch_verified_did_log_with_raw(peer, allow_insecure_local_did).await {
+        match fetch_verified_did_log_with_egress(
+            peer,
+            allow_insecure_local_did,
+            egress,
+            DID_LOG_FETCH_TIMEOUT,
+        )
+        .await
+        {
             Ok(fetched) => {
                 let log = &fetched.log;
                 let current_id = log.latest_document().get("id").and_then(|v| v.as_str());
@@ -1577,9 +1714,10 @@ fn did_key_x25519(did: &str) -> Result<[u8; 32], String> {
 pub(crate) async fn resolve_peer_x25519(
     did: &str,
     allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
 ) -> Result<x25519_dalek::PublicKey, String> {
     let peer = ValidatedPeerDid::parse(did).map_err(|e| e.to_string())?;
-    let keys = resolve_peer_keys(&peer, &Value::Null, allow_insecure_local_did).await?;
+    let keys = resolve_peer_keys(&peer, &Value::Null, allow_insecure_local_did, egress).await?;
     Ok(x25519_dalek::PublicKey::from(keys.x25519))
 }
 
@@ -1589,18 +1727,20 @@ async fn connect_daemon_peer(
     peer: &ValidatedPeerDid,
     args: &Value,
     allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
 ) -> Result<Value, String> {
-    let keys = match resolve_peer_keys_with_evidence(peer, args, allow_insecure_local_did).await {
-        Ok(keys) => keys,
-        Err(err) => {
-            if let Some(disabling_log) = err.disabling_webvh_log {
-                bridge
-                    .observe_webvh_log(peer.to_string(), disabling_log)
-                    .await?;
+    let keys =
+        match resolve_peer_keys_with_evidence(peer, args, allow_insecure_local_did, egress).await {
+            Ok(keys) => keys,
+            Err(err) => {
+                if let Some(disabling_log) = err.disabling_webvh_log {
+                    bridge
+                        .observe_webvh_log(peer.to_string(), disabling_log)
+                        .await?;
+                }
+                return Err(err.message);
             }
-            return Err(err.message);
-        }
-    };
+        };
     let peer_addr = args
         .get("peer_addr")
         .and_then(|v| v.as_str())
@@ -2159,6 +2299,7 @@ impl AgentState {
             env_url.as_deref(),
         ))
         .with_insecure_local_did(self.allow_insecure_local_did)
+        .with_egress_policy(self.egress_policy())
     }
 
     pub fn new(relay_url: Option<String>, agent_name: Option<String>) -> Result<Self, String> {
@@ -2286,6 +2427,13 @@ impl AgentState {
     /// `blocklist.json`, and `peers.json`).
     pub fn set_state_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.state_dir = dir;
+    }
+
+    /// Endpoints that `policy.toml` in the state directory allows to resolve privately.
+    pub(crate) fn egress_policy(&self) -> EgressPolicy {
+        self.aliases_dir()
+            .map(|dir| crate::leases::load_egress_policy(&dir))
+            .unwrap_or_default()
     }
 
     /// Resolved state directory for this MCP session (explicit `state_dir` or `config_dir()`).
@@ -2508,7 +2656,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_send",
-            "description": "Send an end-to-end encrypted message to a peer DID (or alias from aliases.toml) via the custody daemon (Wire v2 session or sealed: true offline sealed-pq-v1 envelope, with optional owner_delegation/owner_approval; automatically opens a session on demand for a peer previously remembered by layr0_discover) or via standalone AEAD over the relay. Does not auto-trust or promote the peer, does not wait for a reply (use layr0_receive, layr0_invoke, or `layr0 wait`), does not send to permanently blocked peers or accept orphan owner_approval/action_* without owner_delegation, does not support sealed: true or owner-auth outside custody-daemon mode, and offline sealed: true envelopes are not forward-secret across long-term KEM key compromise.",
+            "description": "Send an end-to-end encrypted message to a peer DID (or alias from aliases.toml) via the custody daemon (Wire v2 session or sealed: true offline sealed-pq-v1 envelope, with optional owner_delegation/owner_approval; automatically opens a session on demand for a peer previously remembered by layr0_discover) or via standalone AEAD over the relay. Does not auto-trust or promote the peer, does not wait for a reply or a receipt (use layr0_receive, layr0_message_status, layr0_invoke, or `layr0 wait`), does not send to permanently blocked peers or accept orphan owner_approval/action_* without owner_delegation, does not support sealed: true or owner-auth outside custody-daemon mode, and offline sealed: true envelopes are not forward-secret across long-term KEM key compromise.",
             "annotations": {
                 "title": "Send Encrypted Message",
                 "readOnlyHint": false,
@@ -2529,14 +2677,16 @@ pub fn tool_list() -> Value {
                     "action_payload": { "description": "Optional canonical JSON action payload bound to owner_approval" },
                     "action_resource": { "type": "string", "description": "Optional concrete action resource bound to owner_approval" },
                     "action_amount_minor": { "type": "integer", "minimum": 0, "description": "Optional monetary amount in minor currency units bound to owner_approval" },
-                    "action_currency": { "type": "string", "description": "Optional ISO-4217 uppercase 3-letter currency bound to owner_approval" }
+                    "action_currency": { "type": "string", "description": "Optional ISO-4217 uppercase 3-letter currency bound to owner_approval" },
+                    "in_reply_to": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Optional message_id of the message this one answers (custody-daemon mode)" },
+                    "request_receipt": { "type": "boolean", "description": "Optional: ask the peer for a receipt signed with its ML-DSA-65 key; read it with layr0_message_status (custody-daemon mode)" }
                 },
                 "required": ["peer_did", "message"]
             }
         },
         {
             "name": "layr0_receive",
-            "description": "Pull queued decrypted messages from the custody daemon (up to 100 per call, polling the relay if connected) and drain the local inbox, filtering out blocked DIDs, injecting one-time trust notices for non-trusted peers, and wrapping output in untrusted_peer_data when enabled. When an inbound message carries a layr0-approval-v1 owner approval, the custody daemon verifies it and atomically consumes its single-use nonce on receipt — read owner_auth from the returned message and do not call layr0_verify_approval again on that same approval (which will return REPLAYED_NONCE). Does not block or wait for new inbound messages (returns immediately even when count is 0; use `layr0 wait` CLI to wait), does not auto-approve or auto-trust senders, and does not retain drained messages across retries unless called with an io.layr0/idempotencyKey.",
+            "description": "Pull queued decrypted messages from the custody daemon (up to 100 per call, polling the relay if connected) and drain the local inbox, filtering out blocked DIDs, injecting one-time trust notices for non-trusted peers, and wrapping output in untrusted_peer_data when enabled. By default it removes the messages; pass lease_secs to keep them in the daemon until layr0_complete, or peek to only look. When an inbound message carries a layr0-approval-v1 owner approval, the custody daemon verifies it and atomically consumes its single-use nonce on receipt — read owner_auth from the returned message and do not call layr0_verify_approval again on that same approval (which will return REPLAYED_NONCE). Does not block or wait for new inbound messages (returns immediately even when count is 0; use `layr0 wait` CLI to wait), does not auto-approve or auto-trust senders, and does not retain drained messages across retries unless called with lease_secs, peek, or an io.layr0/idempotencyKey.",
             "annotations": {
                 "title": "Receive Pending Messages",
                 "readOnlyHint": false,
@@ -2544,7 +2694,73 @@ pub fn tool_list() -> Value {
                 "idempotentHint": false,
                 "openWorldHint": true
             },
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lease_secs": { "type": "integer", "minimum": 1, "maximum": 43200, "description": "Optional: hide the messages for this many seconds instead of removing them. Each comes back unless layr0_complete is called with its message_id and lease_token in time (custody-daemon mode)" },
+                    "peek": { "type": "boolean", "description": "Optional: return the messages and leave them queued. Owner approvals are not checked. Not together with lease_secs (custody-daemon mode)" },
+                    "dead_letters": { "type": "boolean", "description": "Optional, with peek: return the messages that were leased too often without being completed" }
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "layr0_complete",
+            "description": "Remove a message from the custody daemon for good after handling it, by the message_id (and lease_token) that layr0_receive returned, and send its sender a receipt signed with this agent's ML-DSA-65 key if the sender asked for one. Calling it again for the same message is harmless. Does not reply to the sender (use layr0_send with in_reply_to), does not remove a message that somebody else has leased since (returns lease_lost), does not work in standalone mode, and does not wait until the receipt is delivered.",
+            "annotations": {
+                "title": "Complete Message",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "message_id of the message" },
+                    "lease_token": { "type": "string", "description": "Optional lease_token of the lease; protects a message that somebody else leased meanwhile" },
+                    "reject": { "type": "boolean", "description": "Optional: report the message as rejected instead of completed" },
+                    "receipt": { "type": "boolean", "description": "Optional: true sends a receipt even if none was requested, false never sends one (default: send one if requested)" }
+                },
+                "required": ["message_id"]
+            }
+        },
+        {
+            "name": "layr0_nack",
+            "description": "Give a leased message back to the custody daemon at once so that it can be received again, or put a dead letter back into the inbox. Does not delete the message or tell its sender (use layr0_complete with reject: true), does not undo layr0_complete, does not reset how often the message was delivered unless it was a dead letter, and does not work in standalone mode.",
+            "annotations": {
+                "title": "Return Message to Inbox",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "message_id of the message" },
+                    "lease_token": { "type": "string", "description": "Optional lease_token of the lease. Leave it out to put a dead letter back" }
+                },
+                "required": ["message_id"]
+            }
+        },
+        {
+            "name": "layr0_message_status",
+            "description": "List messages that this agent's custody daemon sent, newest first, with the status (delivered, completed or rejected) of each receipt whose ML-DSA-65 signature verified against the peer's current key. Does not ask the peer for anything, does not prove that a message without a receipt was lost, does not list received messages (use layr0_receive with peek), and does not work in standalone mode.",
+            "annotations": {
+                "title": "Sent Message Status",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Optional: only this message" }
+                },
+                "required": []
+            }
         },
         {
             "name": "layr0_invoke",
@@ -3263,6 +3479,7 @@ pub async fn handle_tool_call(
                     &peer,
                     &args,
                     state.allow_insecure_local_did,
+                    &state.egress_policy(),
                 )
                 .await?;
                 let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
@@ -3310,7 +3527,13 @@ pub async fn handle_tool_call(
                     )
                 })?;
             }
-            let keys = resolve_peer_keys(&peer, &args, state.allow_insecure_local_did).await?;
+            let keys = resolve_peer_keys(
+                &peer,
+                &args,
+                state.allow_insecure_local_did,
+                &state.egress_policy(),
+            )
+            .await?;
             let peer_public_key = x25519_dalek::PublicKey::from(keys.x25519);
 
             // Establish AEAD crypto session via SessionManager
@@ -3396,6 +3619,8 @@ pub async fn handle_tool_call(
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err("attach_owner_delegation must be a boolean".to_string()),
             };
+            let in_reply_to = message_id_arg(&args, "in_reply_to")?;
+            let request_receipt = bool_arg(&args, "request_receipt")?.unwrap_or(false);
             let owner_delegation_json = optional_json_field_to_string(
                 args.get("owner_delegation"),
                 "owner_delegation",
@@ -3465,17 +3690,15 @@ pub async fn handle_tool_call(
                     action_resource,
                     action_amount_minor,
                     action_currency,
+                    in_reply_to,
+                    request_receipt,
                 };
                 let send = || {
                     let request = request.clone();
                     if has_owner_auth {
                         bridge.send_authorized_message(request)
                     } else {
-                        bridge.send_message_with_mode(
-                            request.peer_did,
-                            request.payload,
-                            request.sealed,
-                        )
+                        bridge.send_message_with_contract(request)
                     }
                 };
                 let mut sent = send().await;
@@ -3490,6 +3713,7 @@ pub async fn handle_tool_call(
                         &peer,
                         &Value::Null,
                         state.allow_insecure_local_did,
+                        &state.egress_policy(),
                     )
                     .await?;
                     sent = send().await;
@@ -3505,6 +3729,10 @@ pub async fn handle_tool_call(
                     "owner_delegation / owner_approval messaging requires custody daemon mode (`layr0 agent` via `LAYR0_AGENT_SOCKET`)"
                         .to_string(),
                 );
+            }
+
+            if in_reply_to.is_some() || request_receipt {
+                return Err(format!("in_reply_to and request_receipt {NEEDS_DAEMON}"));
             }
 
             if sealed == Some(true) {
@@ -3561,17 +3789,55 @@ pub async fn handle_tool_call(
             Ok(sent_resp)
         }
 
+        "layr0_complete" => {
+            let request = DaemonCompleteRequest {
+                message_id: message_id_arg(&args, "message_id")?
+                    .ok_or("missing required parameter: message_id")?,
+                lease_token: string_arg(&args, "lease_token")?,
+                rejected: bool_arg(&args, "reject")?.unwrap_or(false),
+                receipt: bool_arg(&args, "receipt")?,
+            };
+            let bridge = state.daemon_bridge.as_ref().cloned();
+            let bridge = bridge.ok_or_else(|| format!("layr0_complete {NEEDS_DAEMON}"))?;
+            bridge.complete_message(request).await
+        }
+
+        "layr0_nack" => {
+            let message_id = message_id_arg(&args, "message_id")?
+                .ok_or("missing required parameter: message_id")?;
+            let lease_token = string_arg(&args, "lease_token")?;
+            let bridge = state.daemon_bridge.as_ref().cloned();
+            let bridge = bridge.ok_or_else(|| format!("layr0_nack {NEEDS_DAEMON}"))?;
+            bridge.nack_message(message_id, lease_token).await
+        }
+
+        "layr0_message_status" => {
+            let message_id = message_id_arg(&args, "message_id")?;
+            let bridge = state.daemon_bridge.as_ref().cloned();
+            let bridge = bridge.ok_or_else(|| format!("layr0_message_status {NEEDS_DAEMON}"))?;
+            bridge.message_status(message_id).await
+        }
+
         "layr0_receive" => {
+            let mode = receive_mode(&args)?;
             // If connected to `layr0 agent` custody daemon, pull any queued
             // decrypted messages from the daemon first — surface errors fail-closed (P2 #12)!
-            if let Some(bridge) = state.daemon_bridge.as_ref().cloned() {
+            let bridge = state.daemon_bridge.as_ref().cloned();
+            let mut kept_by_daemon = Vec::new();
+            if let Some(bridge) = &bridge {
                 let daemon_msgs = bridge
-                    .recv_messages(100)
+                    .recv_messages_as(100, mode)
                     .await
                     .map_err(|e| format!("daemon recv failed: {e}"))?;
-                for msg in daemon_msgs {
-                    state.inbox_push(msg);
+                if mode == ReceiveMode::Take {
+                    for msg in daemon_msgs {
+                        state.inbox_push(msg);
+                    }
+                } else {
+                    kept_by_daemon = daemon_msgs;
                 }
+            } else if mode != ReceiveMode::Take {
+                return Err(format!("lease_secs, peek and dead_letters {NEEDS_DAEMON}"));
             }
 
             // Drain inbox, then filter out messages from blocked DIDs as a safety
@@ -3582,7 +3848,28 @@ pub async fn handle_tool_call(
             let aliases = aliases_dir
                 .as_deref()
                 .and_then(|dir| crate::aliases::PeerAliases::load(dir).ok());
-            let drained: Vec<InboxMessage> = state.inbox.drain(..).collect();
+            let drained: Vec<InboxMessage> = if mode == ReceiveMode::Take {
+                state.inbox.drain(..).collect()
+            } else {
+                kept_by_daemon
+            };
+            // A leased message of a blocked peer would come back again and again.
+            for msg in drained.iter().filter(|m| state.is_blocked(&m.from)) {
+                let id = msg.contract.get("message_id").and_then(Value::as_str);
+                let token = msg.contract.get("lease_token").and_then(Value::as_str);
+                if let (Some(bridge), Some(Ok(message_id)), Some(token)) =
+                    (&bridge, id.map(str::parse), token)
+                {
+                    bridge
+                        .complete_message(DaemonCompleteRequest {
+                            message_id,
+                            lease_token: Some(token.to_string()),
+                            rejected: true,
+                            receipt: Some(false),
+                        })
+                        .await?;
+                }
+            }
             let messages: Vec<Value> = drained
                 .into_iter()
                 .filter(|m| !state.is_blocked(&m.from))
@@ -5917,6 +6204,7 @@ mod tests {
                 payload: "reply".to_string(),
                 received_at: "1000".to_string(),
                 owner_auth: None,
+                contract: Default::default(),
             });
         });
 
@@ -5950,12 +6238,14 @@ mod tests {
             payload: "from A".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         state.inbox_push(InboxMessage {
             from: "did:key:zPeerB".to_string(),
             payload: "from B".to_string(),
             received_at: "2000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         let reply = state
@@ -6017,6 +6307,7 @@ mod tests {
                     .to_string(),
                 received_at: "1000".to_string(),
                 owner_auth: None,
+                contract: Default::default(),
             },
         );
         assert!(delivered, "correlated reply should go to invoke waiter");
@@ -6050,6 +6341,7 @@ mod tests {
                     .to_string(),
                 received_at: "2000".to_string(),
                 owner_auth: None,
+                contract: Default::default(),
             },
         ));
         assert!(state.deliver_invoke_reply(
@@ -6061,6 +6353,7 @@ mod tests {
                     .to_string(),
                 received_at: "1000".to_string(),
                 owner_auth: None,
+                contract: Default::default(),
             },
         ));
 
@@ -6075,7 +6368,7 @@ mod tests {
     fn tool_list_has_23_tools_and_zero_operator_tools() {
         let tools = tool_list();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 23);
+        assert_eq!(arr.len(), 26);
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for required in [
             "email_list",
@@ -6100,7 +6393,7 @@ mod tests {
     fn tool_list_entries_have_required_fields() {
         let tools = tool_list();
         let arr = tools.as_array().expect("tool_list returns an array");
-        assert_eq!(arr.len(), 23);
+        assert_eq!(arr.len(), 26);
         for tool in arr {
             let name = tool
                 .get("name")
@@ -6172,10 +6465,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn contract_options_without_a_daemon_fail_and_lose_nothing() {
+        let mut state = AgentState::new_with_options(None, None, false, None, None).unwrap();
+        state.inbox_push(InboxMessage {
+            from: "did:key:peer".into(),
+            payload: "kept".into(),
+            received_at: "1".into(),
+            owner_auth: None,
+            contract: Default::default(),
+        });
+        let id = MessageId::generate(false).to_string();
+        for (tool, args) in [
+            ("layr0_receive", json!({ "lease_secs": 60 })),
+            ("layr0_receive", json!({ "peek": true })),
+            ("layr0_complete", json!({ "message_id": id })),
+            ("layr0_nack", json!({ "message_id": id })),
+            ("layr0_message_status", json!({})),
+        ] {
+            let error = handle_tool_call(tool, args, &mut state).await.unwrap_err();
+            assert!(error.contains(NEEDS_DAEMON), "{tool}: {error}");
+        }
+        let received = handle_tool_call("layr0_receive", json!({}), &mut state).await;
+        assert_eq!(received.unwrap()["count"], 1);
+    }
+
     #[test]
     fn tool_list_annotations_match_handler_semantics() {
         // (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected: [(&str, bool, bool, bool, bool); 23] = [
+        let expected: [(&str, bool, bool, bool, bool); 26] = [
             ("email_list", true, false, true, true),
             // email_read verifies attached raw delegation chains, which may persist DID-log pins/peer updates.
             ("email_read", false, false, true, true),
@@ -6183,6 +6501,8 @@ mod tests {
             ("email_status", true, false, true, false),
             ("layr0_add_peer", false, false, true, true),
             ("layr0_bail", false, true, true, true),
+            // layr0_complete deletes the message and may send a receipt.
+            ("layr0_complete", false, true, true, true),
             // layr0_connect_relay resets standalone peer handshakes, session tickets, and pending invoke waiters.
             ("layr0_connect_relay", false, true, false, true),
             ("layr0_create_identity", false, true, false, false),
@@ -6192,6 +6512,9 @@ mod tests {
             ("layr0_discover", false, false, true, true),
             ("layr0_invoke", false, false, false, true),
             ("layr0_load_identity", false, true, true, false),
+            // layr0_message_status verifies receipts that came in, which may fetch a DID log.
+            ("layr0_message_status", false, false, true, true),
+            ("layr0_nack", false, false, true, false),
             ("layr0_proceed", false, false, true, true),
             ("layr0_promote", false, false, true, false),
             ("layr0_publish", false, false, true, true),
@@ -6565,6 +6888,7 @@ mod tests {
                 payload: "for the old identity".into(),
                 received_at: "0".into(),
                 owner_auth: None,
+                contract: Default::default(),
             });
             let mut waiter = state.register_invoke_reply(did.clone(), "request".into());
 
@@ -6706,6 +7030,7 @@ mod tests {
             payload: "hello".to_string(),
             received_at: "1234".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -6804,6 +7129,7 @@ mod tests {
             payload: "hello from unknown".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
@@ -6836,6 +7162,7 @@ mod tests {
             payload: "first message".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result1 = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -6848,6 +7175,7 @@ mod tests {
             payload: "second message".to_string(),
             received_at: "2000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result2 = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -6877,6 +7205,7 @@ mod tests {
             payload: "hello from provisional".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
@@ -6914,6 +7243,7 @@ mod tests {
             payload: "hello from trusted".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
@@ -7038,6 +7368,7 @@ mod tests {
             payload: "post-graduation message".to_string(),
             received_at: "3000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -7068,6 +7399,7 @@ mod tests {
             payload: "first provisional message".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result1 = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -7082,6 +7414,7 @@ mod tests {
             payload: "second provisional message".to_string(),
             received_at: "2000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result2 = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -7112,6 +7445,7 @@ mod tests {
             payload: "post proceed".to_string(),
             received_at: "3000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
@@ -7130,6 +7464,7 @@ mod tests {
             payload: "hello".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result = handle_tool_call("layr0_receive", json!({}), state)
             .await
@@ -7430,6 +7765,7 @@ mod tests {
             payload: "back again".to_string(),
             received_at: "4000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
             .await
@@ -7573,12 +7909,14 @@ mod tests {
             payload: "should be filtered".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
         state.inbox_push(InboxMessage {
             from: normal_did.to_string(),
             payload: "should arrive".to_string(),
             received_at: "2000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         let result = handle_tool_call("layr0_receive", json!({}), &mut state)
@@ -7618,6 +7956,7 @@ mod tests {
             payload: "dropped".to_string(),
             received_at: "1000".to_string(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         handle_tool_call(
@@ -7740,6 +8079,7 @@ mod inbox_budget_regressions {
                 payload: "x".repeat(12 * 1024 * 1024),
                 received_at: "1".into(),
                 owner_auth: None,
+                contract: Default::default(),
             });
         }
         assert_eq!(state.inbox.len(), 2);
@@ -7752,6 +8092,7 @@ mod inbox_budget_regressions {
             payload: "x".repeat(12 * 1024 * 1024),
             received_at: "2".into(),
             owner_auth: None,
+            contract: Default::default(),
         });
         assert_eq!(state.inbox.len(), 1);
     }
@@ -7787,6 +8128,7 @@ mod inbox_budget_regressions {
             payload: "hello via alias".into(),
             received_at: "2026-01-01T00:00:00Z".into(),
             owner_auth: None,
+            contract: Default::default(),
         });
 
         // layr0_receive annotates deterministic lexicographically smallest peer_alias while

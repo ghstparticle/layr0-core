@@ -206,12 +206,15 @@ cp "$SERVE/good/$ARCHIVE" "$SERVE/bad-name/$ARCHIVE"
 printf '%s  layr0-0.1.0-wrong-target.tar.gz\n' "$GOOD_SHA" > "$SERVE/bad-name/${ARCHIVE}.sha256"
 
 PORT_FILE="$WORK/http.port"
-python3 - "$SERVE" "$PORT_FILE" <<'PY' &
+API_LOG="$WORK/api-hits.log"
+: > "$API_LOG"
+python3 - "$SERVE" "$PORT_FILE" "$API_LOG" <<'PY' &
 import http.server, json, os, socketserver, sys
 from urllib.parse import urlparse, parse_qs
 
 serve_root = sys.argv[1]
 port_file = sys.argv[2]
+api_log = sys.argv[3]
 
 class FixtureHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -220,11 +223,86 @@ class FixtureHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def send_redirect(self, location, status=302):
+        self.send_response(status)
+        if location is not None:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         page = qs.get("page", ["1"])[0]
+
+        redirect_routes = {
+            "/latest-ok": "https://github.com/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-v-tag": "https://github.com/ghstparticle/layr0-core/releases/tag/v0.5.0",
+            "/latest-other-pkg": "https://github.com/ghstparticle/layr0-core/releases/tag/mcp-v0.4.1",
+            "/latest-no-releases": "https://github.com/ghstparticle/layr0-core/releases",
+            "/latest-evil-host": "https://evil.example/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-lookalike-host": "https://github.com.evil.example/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-wrong-repo": "https://github.com/attacker/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-http": "http://github.com/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-creds": "https://github.com@evil.example/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-bad-tag-traversal": "https://github.com/ghstparticle/layr0-core/releases/tag/layr0-v../evil",
+            "/latest-bad-tag-slash": "https://github.com/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0/extra",
+            "/latest-bad-tag-alpha": "https://github.com/ghstparticle/layr0-core/releases/tag/layr0-vabc",
+            "/latest-bad-port": "https://github.com:444/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-bad-query": "https://github.com?q/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-bad-frag": "https://github.com#f/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0",
+            "/latest-empty-location": None,
+        }
+        if parsed.path in redirect_routes:
+            self.send_redirect(redirect_routes[parsed.path])
+            return
+
+        if parsed.path == "/latest-non-ascii":
+            # Send raw UTF-8 é in Location header to test LC_ALL=C ASCII tag enforcement.
+            raw = (
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: https://github.com/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0-\xc3\xa9\r\n"
+                b"Content-Length: 0\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            self.wfile.write(raw)
+            return
+
+        if parsed.path == "/latest-dup-location":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0")
+            self.send_header("Location", "https://github.com/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if parsed.path.startswith("/asset-dup-location/"):
+            rel = parsed.path[len("/asset-dup-location/"):]
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/layr0.tar.gz")
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/good/{rel}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if parsed.path.startswith("/asset-evil-redirect/"):
+            self.send_redirect("https://evil.example/layr0-0.1.0.tar.gz")
+            return
+        if parsed.path.startswith("/asset-good-redirect/"):
+            rel = parsed.path[len("/asset-good-redirect/"):]
+            self.send_redirect(f"http://127.0.0.1:{self.server.server_address[1]}/good/{rel}")
+            return
+
+        if parsed.path == "/trap-api/repos/ghstparticle/layr0-core/releases":
+            with open(api_log, "a") as f:
+                f.write(self.path + "\n")
+            self.send_response(403)
+            self.end_headers()
+            return
+
         if parsed.path == "/paginated/repos/ghstparticle/layr0-core/releases":
+            with open(api_log, "a") as f:
+                f.write(self.path + "\n")
             if page == "1":
                 payload = [
                     {"tag_name": "mcp-v0.4.1", "draft": False, "prerelease": False},
@@ -272,9 +350,221 @@ if [ -z "$PORT" ]; then
   exit 1
 fi
 
-# 4a. Paginated GitHub releases API skips mcp-v*, drafts, prereleases and finds page 2 layr0-v0.1.0
-paginated_out="$(
+# 4a. Redirect-based latest-release resolution parses layr0-v0.5.0 with ZERO API calls (and no jq/python3 needed)
+NO_JSON_BIN="$WORK/bin-no-json"
+mkdir -p "$NO_JSON_BIN"
+for tool in sh uname tr curl mktemp rm awk cat printf; do
+  if p="$(command -v "$tool" 2>/dev/null)"; then
+    ln -sf "$p" "$NO_JSON_BIN/$tool"
+  fi
+done
+
+: > "$API_LOG"
+redir_ok_out="$(
   env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL \
+  PATH="$NO_JSON_BIN" \
+  LAYR0_LATEST_RELEASE_URL="http://127.0.0.1:${PORT}/latest-ok" \
+  GITHUB_API_URL="http://127.0.0.1:${PORT}/trap-api" \
+  "$NO_JSON_BIN/sh" "$INSTALL_SH" --print-release-resolution
+)"
+if printf '%s' "$redir_ok_out" | grep -q '^RELEASE_TAG=layr0-v0.5.0$' &&
+   printf '%s' "$redir_ok_out" | grep -q '^VERSION=0.5.0$' &&
+   printf '%s' "$redir_ok_out" | grep -q "^ASSET_URL=https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.5.0/layr0-0.5.0-${HOST_TARGET}.tar.gz$" &&
+   [ ! -s "$API_LOG" ]; then
+  ok "redirect latest-tag resolution parses layr0-v0.5.0 with zero API calls and no jq/python3"
+else
+  bad "redirect latest-tag resolution failed: out=[$redir_ok_out] api_log=[$(cat "$API_LOG")]"
+fi
+
+: > "$API_LOG"
+redir_v_out="$(
+  env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL \
+  LAYR0_LATEST_RELEASE_URL="http://127.0.0.1:${PORT}/latest-v-tag" \
+  GITHUB_API_URL="http://127.0.0.1:${PORT}/trap-api" \
+  sh "$INSTALL_SH" --print-release-resolution
+)"
+if printf '%s' "$redir_v_out" | grep -q '^RELEASE_TAG=layr0-v0.5.0$' && [ ! -s "$API_LOG" ]; then
+  ok "redirect latest-tag resolution accepts v0.5.0 tag with zero API calls"
+else
+  bad "redirect v-tag resolution failed: out=[$redir_v_out] api_log=[$(cat "$API_LOG")]"
+fi
+
+# 4a2. Non-layr0 release tag or /releases falls back cleanly to GITHUB_API_URL pagination
+: > "$API_LOG"
+redir_fallback_out="$(
+  env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL \
+  LAYR0_LATEST_RELEASE_URL="http://127.0.0.1:${PORT}/latest-other-pkg" \
+  GITHUB_API_URL="http://127.0.0.1:${PORT}/paginated" \
+  sh "$INSTALL_SH" --print-release-resolution
+)"
+if printf '%s' "$redir_fallback_out" | grep -q '^RELEASE_TAG=layr0-v0.1.0$' && [ -s "$API_LOG" ]; then
+  ok "non-layr0 redirect tag (mcp-v0.4.1) falls back cleanly to GITHUB_API_URL"
+else
+  bad "non-layr0 redirect fallback failed: out=[$redir_fallback_out]"
+fi
+
+: > "$API_LOG"
+redir_norel_out="$(
+  env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL \
+  LAYR0_LATEST_RELEASE_URL="http://127.0.0.1:${PORT}/latest-no-releases" \
+  GITHUB_API_URL="http://127.0.0.1:${PORT}/paginated" \
+  sh "$INSTALL_SH" --print-release-resolution
+)"
+if printf '%s' "$redir_norel_out" | grep -q '^RELEASE_TAG=layr0-v0.1.0$' && [ -s "$API_LOG" ]; then
+  ok "/releases redirect (no latest) falls back cleanly to GITHUB_API_URL"
+else
+  bad "/releases redirect fallback failed: out=[$redir_norel_out]"
+fi
+
+# 4a3. Malicious / unexpected redirect hosts, non-HTTPS redirects, and malformed tags fail closed (ZERO API fallback!)
+check_bad_redirect() {
+  local label="$1" path="$2" expect_pat="$3"
+  local out rc
+  : > "$API_LOG"
+  out="$(
+    env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL \
+    LAYR0_LATEST_RELEASE_URL="http://127.0.0.1:${PORT}${path}" \
+    GITHUB_API_URL="http://127.0.0.1:${PORT}/trap-api" \
+    sh "$INSTALL_SH" --print-release-resolution 2>&1
+  )"
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -s "$API_LOG" ] && printf '%s' "$out" | grep -q "$expect_pat"; then
+    ok "$label"
+  else
+    bad "$label: rc=$rc api_hits=[$(cat "$API_LOG")] out=[$out]"
+  fi
+}
+
+check_bad_redirect "malicious redirect host fails closed without API fallback" "/latest-evil-host" "unexpected host"
+check_bad_redirect "lookalike redirect host fails closed without API fallback" "/latest-lookalike-host" "unexpected host"
+check_bad_redirect "wrong repo redirect fails closed without API fallback" "/latest-wrong-repo" "unexpected release redirect target"
+check_bad_redirect "non-HTTPS release redirect fails closed without API fallback" "/latest-http" "non-HTTPS release redirect"
+check_bad_redirect "embedded credentials in release redirect fail closed" "/latest-creds" "unsafe release redirect"
+check_bad_redirect "path-traversal redirect tag fails closed" "/latest-bad-tag-traversal" "malformed release tag"
+check_bad_redirect "multi-segment redirect tag fails closed" "/latest-bad-tag-slash" "malformed release tag"
+check_bad_redirect "non-numeric layr0-v redirect tag fails closed" "/latest-bad-tag-alpha" "version must start with a digit"
+check_bad_redirect "redirect missing Location header fails closed" "/latest-empty-location" "missing a Location header"
+check_bad_redirect "port in Location authority fails closed without API fallback" "/latest-bad-port" "unexpected release redirect target"
+check_bad_redirect "query in Location authority fails closed without API fallback" "/latest-bad-query" "unexpected release redirect target"
+check_bad_redirect "fragment in Location authority fails closed without API fallback" "/latest-bad-frag" "unexpected release redirect target"
+check_bad_redirect "duplicate Location headers in release redirect fail closed" "/latest-dup-location" "duplicate Location"
+check_bad_redirect "non-ASCII redirect tag fails closed under sh" "/latest-non-ascii" "malformed release tag"
+
+# Also prove non-ASCII redirect tag fails closed under bash --posix (locale-sensitive ranges).
+: > "$API_LOG"
+non_ascii_posix_out="$(
+  env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL \
+  LC_ALL="en_US.UTF-8" \
+  LAYR0_LATEST_RELEASE_URL="http://127.0.0.1:${PORT}/latest-non-ascii" \
+  GITHUB_API_URL="http://127.0.0.1:${PORT}/trap-api" \
+  bash --posix "$INSTALL_SH" --print-release-resolution 2>&1
+)"
+non_ascii_posix_rc=$?
+if [ "$non_ascii_posix_rc" -ne 0 ] && [ ! -s "$API_LOG" ] && printf '%s' "$non_ascii_posix_out" | grep -q "malformed release tag"; then
+  ok "non-ASCII redirect tag fails closed under bash --posix with UTF-8 locale"
+else
+  bad "non-ASCII tag under bash --posix should fail closed: rc=$non_ascii_posix_rc api=[$(cat "$API_LOG")] out=[$non_ascii_posix_out]"
+fi
+
+# 4a3b. Pre-set default GITHUB_API_URL=https://api.github.com (as in GitHub Actions) STILL uses redirect with 0 API calls
+MOCK_CURL_DIR="$WORK/mock-curl"
+MOCK_CURL_LOG="$WORK/mock-curl.log"
+mkdir -p "$MOCK_CURL_DIR"
+cat > "$MOCK_CURL_DIR/curl" <<'EOF'
+#!/usr/bin/env sh
+hdr=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -D) hdr="$2"; shift 2 ;;
+    -o|-w|--proto|--max-redirs) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$MOCK_CURL_LOG"
+case "$url" in
+  "https://github.com/ghstparticle/layr0-core/releases/latest")
+    printf 'HTTP/2 302\r\nlocation: https://github.com/ghstparticle/layr0-core/releases/tag/layr0-v0.5.0\r\n\r\n' > "$hdr"
+    printf '302'
+    exit 0
+    ;;
+  *)
+    printf '403'
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$MOCK_CURL_DIR/curl"
+
+for default_api in "https://api.github.com" "https://api.github.com/"; do
+  : > "$MOCK_CURL_LOG"
+  gha_out="$(
+    env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL -u LAYR0_LATEST_RELEASE_URL \
+    PATH="$MOCK_CURL_DIR:$PATH" \
+    MOCK_CURL_LOG="$MOCK_CURL_LOG" \
+    GITHUB_API_URL="$default_api" \
+    sh "$INSTALL_SH" --print-release-resolution 2>&1
+  )"
+  gha_rc=$?
+  if [ "$gha_rc" -eq 0 ] &&
+     printf '%s' "$gha_out" | grep -q '^RELEASE_TAG=layr0-v0.5.0$' &&
+     grep -qx 'https://github.com/ghstparticle/layr0-core/releases/latest' "$MOCK_CURL_LOG" &&
+     ! grep -q 'api\.github\.com' "$MOCK_CURL_LOG"; then
+    ok "pre-set default GITHUB_API_URL=${default_api} uses redirect with 0 api.github.com calls"
+  else
+    bad "pre-set default GITHUB_API_URL=${default_api} failed: rc=$gha_rc out=[$gha_out] calls=[$(cat "$MOCK_CURL_LOG")]"
+  fi
+done
+
+# 4a4. Asset download redirect to untrusted host or duplicate Location fails closed; trusted loopback redirect installs cleanly
+DUP_ASSET_DIR="$WORK/install-dup-asset"
+dup_asset_out="$(
+  env -u PROOFNET_INSTALL_DIR \
+  LAYR0_INSTALL_DIR="$DUP_ASSET_DIR" \
+  LAYR0_RELEASE_BASE_URL="http://127.0.0.1:${PORT}/asset-dup-location" \
+  sh "$INSTALL_SH" --version "$VERSION" 2>&1
+)"
+dup_asset_rc=$?
+if [ "$dup_asset_rc" -ne 0 ] && [ ! -e "$DUP_ASSET_DIR/layr0" ] &&
+   printf '%s' "$dup_asset_out" | grep -q "duplicate Location"; then
+  ok "asset download redirect with duplicate Location headers fails closed and installs nothing"
+else
+  bad "duplicate Location asset redirect should fail closed: rc=$dup_asset_rc out=[$dup_asset_out]"
+fi
+EVIL_ASSET_DIR="$WORK/install-evil-asset"
+evil_asset_out="$(
+  env -u PROOFNET_INSTALL_DIR \
+  LAYR0_INSTALL_DIR="$EVIL_ASSET_DIR" \
+  LAYR0_RELEASE_BASE_URL="http://127.0.0.1:${PORT}/asset-evil-redirect" \
+  sh "$INSTALL_SH" --version "$VERSION" 2>&1
+)"
+evil_asset_rc=$?
+if [ "$evil_asset_rc" -ne 0 ] && [ ! -e "$EVIL_ASSET_DIR/layr0" ] &&
+   printf '%s' "$evil_asset_out" | grep -q "refusing redirect to untrusted host"; then
+  ok "asset download redirect to untrusted host fails closed and installs nothing"
+else
+  bad "untrusted asset redirect should fail closed: rc=$evil_asset_rc out=[$evil_asset_out]"
+fi
+
+GOOD_REDIR_DIR="$WORK/install-good-redir"
+good_redir_out="$(
+  env -u PROOFNET_INSTALL_DIR \
+  LAYR0_INSTALL_DIR="$GOOD_REDIR_DIR" \
+  LAYR0_RELEASE_BASE_URL="http://127.0.0.1:${PORT}/asset-good-redirect" \
+  sh "$INSTALL_SH" --version "$VERSION" 2>&1
+)"
+good_redir_rc=$?
+if [ "$good_redir_rc" -eq 0 ] && [ -x "$GOOD_REDIR_DIR/layr0" ] &&
+   [ "$("$GOOD_REDIR_DIR/layr0")" = "layr0 0.1.0 (fixture)" ]; then
+  ok "allowed asset redirect installs cleanly after SHA-256 verification"
+else
+  bad "allowed asset redirect failed: rc=$good_redir_rc out=[$good_redir_out]"
+fi
+
+# 4a5. Paginated GitHub releases API skips mcp-v*, drafts, prereleases and finds page 2 layr0-v0.1.0
+paginated_out="$(
+  env -u LAYR0_VERSION -u LAYR0_RELEASE_BASE_URL -u LAYR0_LATEST_RELEASE_URL \
   GITHUB_API_URL="http://127.0.0.1:${PORT}/paginated" \
   sh "$INSTALL_SH" --print-release-resolution
 )"

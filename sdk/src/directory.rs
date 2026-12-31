@@ -24,6 +24,7 @@ use layr0_core::identity::{MlDsa65KeyPair, VerifyingKeyAny};
 
 use crate::agent_card::{AgentCard, WakeMode};
 use crate::cose::IssuerKeySet;
+use crate::egress::EgressPolicy;
 use crate::error::{Result, SdkError};
 use crate::httpsig::{sign_http_request_with_extra_headers, HEADER_LAYR0_DID};
 use crate::jcs::parse_json_no_duplicate_keys;
@@ -32,7 +33,7 @@ use crate::peer_did::ValidatedPeerDid;
 use crate::signed_request::hex_sha256;
 use crate::signed_request::{current_unix_ms, sign_request_overlap};
 use crate::signer::MlDsa65Signer;
-use crate::webvh::{fetch_active_did_log, DidLogFetchError, VerifiedDidLog};
+use crate::webvh::{fetch_active_did_log_with_egress, DidLogFetchError, VerifiedDidLog};
 
 #[cfg(test)]
 #[path = "directory_response_tests.rs"]
@@ -190,6 +191,7 @@ pub struct DirectoryClient {
     mldsa65: Option<Arc<MlDsa65KeyPair>>,
     signature_agent_url: Option<String>,
     allow_insecure_local_did: bool,
+    egress: EgressPolicy,
     search_verify_timeout: Duration,
 }
 
@@ -247,6 +249,7 @@ impl DirectoryClient {
             mldsa65: None,
             signature_agent_url: None,
             allow_insecure_local_did: false,
+            egress: EgressPolicy::default(),
             search_verify_timeout: DEFAULT_SEARCH_VERIFY_TIMEOUT,
         }
     }
@@ -263,6 +266,13 @@ impl DirectoryClient {
     /// Off by default and meant for local tests. No environment variable enables it.
     pub fn with_insecure_local_did(mut self, allow: bool) -> Self {
         self.allow_insecure_local_did = allow;
+        self
+    }
+
+    /// Apply the operator's [`EgressPolicy`] when fetching the `did:webvh` logs that verify
+    /// cards. Requests to the directory itself use the system's DNS and proxy settings.
+    pub fn with_egress_policy(mut self, egress: EgressPolicy) -> Self {
+        self.egress = egress;
         self
     }
 
@@ -515,7 +525,12 @@ impl DirectoryClient {
 
         let value = parse_card_response(raw, did)?;
         let card = if peer.is_webvh() {
-            let log = fetch_active_did_log(&peer, self.allow_insecure_local_did).await?;
+            let log = fetch_active_did_log_with_egress(
+                &peer,
+                self.allow_insecure_local_did,
+                &self.egress,
+            )
+            .await?;
             AgentCard::verify_v2_json_with_did_log(&raw_card(&value)?, &log)?
         } else {
             Self::verify_agent_card(&value, did)?
@@ -772,24 +787,28 @@ impl DirectoryClient {
         if !unique_webvh.is_empty() {
             let sem = Arc::new(tokio::sync::Semaphore::new(SEARCH_WEBVH_CONCURRENCY));
             let allow_local = self.allow_insecure_local_did;
+            let egress = Arc::new(self.egress.clone());
             let mut set = tokio::task::JoinSet::new();
             for peer in unique_webvh {
                 let sem = Arc::clone(&sem);
+                let egress = Arc::clone(&egress);
                 set.spawn(async move {
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return (peer.as_str().to_string(), FetchOutcome::Unavailable);
                     };
-                    let outcome = match fetch_active_did_log(&peer, allow_local).await {
-                        Ok(log) => FetchOutcome::Verified(log),
-                        Err(
-                            DidLogFetchError::Invalid(_) | DidLogFetchError::WitnessFetchFailed(_),
-                        ) => FetchOutcome::Invalid,
-                        Err(
-                            DidLogFetchError::Unavailable(_)
-                            | DidLogFetchError::WitnessUnavailable(_)
-                            | DidLogFetchError::Blocked(_),
-                        ) => FetchOutcome::Unavailable,
-                    };
+                    let outcome =
+                        match fetch_active_did_log_with_egress(&peer, allow_local, &egress).await {
+                            Ok(log) => FetchOutcome::Verified(log),
+                            Err(
+                                DidLogFetchError::Invalid(_)
+                                | DidLogFetchError::WitnessFetchFailed(_),
+                            ) => FetchOutcome::Invalid,
+                            Err(
+                                DidLogFetchError::Unavailable(_)
+                                | DidLogFetchError::WitnessUnavailable(_)
+                                | DidLogFetchError::Blocked(_),
+                            ) => FetchOutcome::Unavailable,
+                        };
                     (peer.as_str().to_string(), outcome)
                 });
             }

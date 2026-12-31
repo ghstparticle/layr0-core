@@ -16,10 +16,11 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use layr0_mcp::aliases::{alias_for_did_in_dir, resolve_peer_in_dir, PeerAliases};
-use layr0_mcp::leases::{OnExpiry, PeerLease, Timestamp};
+use layr0_mcp::leases::{load_egress_policy, OnExpiry, PeerLease, Timestamp};
 use layr0_mcp::tools::{forget_trust_in, stored_trust_level_in};
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::peer_did::ValidatedPeerDid;
-use layr0_sdk::webvh::fetch_verified_did_log;
+use layr0_sdk::webvh::{fetch_verified_did_log_with_egress, DID_LOG_FETCH_TIMEOUT};
 
 use crate::agent::invites::{did_host, token_hash};
 use crate::agent::ops::{AgentOp, AgentResponse, InviteInfo, LivePeer, SecretString};
@@ -193,11 +194,14 @@ impl Warnings {
     }
 }
 
-fn require_terminal_or_yes(yes: bool) -> CliResult<()> {
+fn require_terminal_or_yes_for_rm(yes: bool) -> CliResult<()> {
     if yes || std::io::stdin().is_terminal() {
         return Ok(());
     }
-    Err("this asks for confirmation, and stdin is not a terminal; pass --yes to go ahead".into())
+    Err(
+        "removing a peer asks for confirmation, and stdin is not a terminal; pass --yes to confirm removal"
+            .into(),
+    )
 }
 
 fn confirm(question: &str) -> CliResult<bool> {
@@ -271,14 +275,24 @@ fn lease_json(lease: Option<&PeerLease>, now: i64) -> Value {
 
 /// Fetch and verify the log of a `did:webvh`, and check that it belongs to an agent that can be
 /// messaged. A `did:key` proves itself and was checked when it was parsed.
-async fn verify_peer(did: &str, allow_insecure_local_did: bool) -> CliResult<()> {
+async fn verify_peer(
+    did: &str,
+    allow_insecure_local_did: bool,
+    egress: &EgressPolicy,
+) -> CliResult<()> {
     let parsed = ValidatedPeerDid::parse(did)?;
     if !parsed.is_webvh() {
         return Ok(());
     }
-    let log = fetch_verified_did_log(&parsed, allow_insecure_local_did)
-        .await
-        .map_err(|e| format!("cannot verify {did}: {e}"))?;
+    let log = fetch_verified_did_log_with_egress(
+        &parsed,
+        allow_insecure_local_did,
+        egress,
+        DID_LOG_FETCH_TIMEOUT,
+    )
+    .await
+    .map_err(|e| format!("cannot verify {did}: {e}"))?
+    .log;
     if log.is_deactivated() {
         return Err(format!("{did} is deactivated").into());
     }
@@ -291,7 +305,7 @@ async fn verify_peer(did: &str, allow_insecure_local_did: bool) -> CliResult<()>
     Ok(())
 }
 
-/// What the owner sees before deciding.
+/// Print the verified peer details for the operator.
 fn show_peer(did: &str, alias: Option<&str>) {
     if let Some(alias) = alias {
         say(&format!("  Alias  {alias}"));
@@ -313,7 +327,10 @@ fn show_peer(did: &str, alias: Option<&str>) {
 }
 
 async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
-    require_terminal_or_yes(args.yes)?;
+    // Accepted for backward compatibility; `peer add` verifies the peer's DID log, prints the
+    // verified details, and proceeds without blocking on an interactive `[y/N]` prompt. New peers
+    // start as `untrusted`; in allowlist mode, or with `--pin`, they are also pinned.
+    let _ = args.yes;
     let target = Target::open(&args.common).await?;
     let link = match looks_like_link(&args.peer) {
         true => Some(InviteLink::parse(&args.peer)?),
@@ -348,7 +365,7 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
         }
     }
 
-    // Read before the question, so that the answer is about the file that will be replaced.
+    // Read policy.toml before verifying and applying the edit, so concurrent edits fail closed.
     let policy = target.policy()?;
     let config = &policy.config;
     let now = now();
@@ -356,7 +373,8 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
     let lease = requested_lease(&args.lease, old_lease, now)?;
     let was_open = config.peer_mode == PeerMode::Open;
     let was_pinned = config.allowed_peers.contains(&did);
-    verify_peer(&did, args.allow_insecure_local_did).await?;
+    let egress = load_egress_policy(&target.state_dir);
+    verify_peer(&did, args.allow_insecure_local_did, &egress).await?;
 
     let mut warnings = Warnings::default();
     show_peer(&did, args.alias.as_deref().or(aliases.alias_for_did(&did)));
@@ -375,14 +393,6 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
     if lease.is_none() && old_lease.is_some_and(|l| l.is_expired(now)) {
         warnings
             .add("the lease of this peer stays expired; renew it with `layr0 peer renew`".into());
-    }
-    let question = match link {
-        Some(_) => "Accept the invite of this peer?",
-        None => "Add this peer?",
-    };
-    if !args.yes && !confirm(question)? {
-        say("nothing was changed");
-        return Ok(1);
     }
 
     // Find out that the agent cannot answer before the peer is admitted, not after.
@@ -493,7 +503,7 @@ fn report(
 }
 
 async fn run_rm(peer: &str, yes: bool, common: &PeerCommonArgs) -> CliResult<i32> {
-    require_terminal_or_yes(yes)?;
+    require_terminal_or_yes_for_rm(yes)?;
     let target = Target::open(common).await?;
     let policy = target.policy()?;
     let config = &policy.config;
@@ -920,7 +930,8 @@ async fn run_invite(args: PeerInviteArgs) -> CliResult<i32> {
             "peer_mode is \"open\", so any peer can message this agent without an invite".into(),
         );
     }
-    if let Err(e) = verify_peer(&own_did, args.allow_insecure_local_did).await {
+    let egress = load_egress_policy(&target.state_dir);
+    if let Err(e) = verify_peer(&own_did, args.allow_insecure_local_did, &egress).await {
         warnings.add(format!(
             "nobody can answer the invite until this agent's DID is published with `layr0 \
              publish`: {e}"

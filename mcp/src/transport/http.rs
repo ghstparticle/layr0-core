@@ -69,7 +69,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Neither mechanism exists in this revision, so both methods are rejected
 /// with `405 Method Not Allowed` (MCP 2026-07-28 Streamable HTTP §Earlier
 /// Streamable HTTP Revisions).
-async fn handle_mcp_method_not_allowed() -> StatusCode {
+pub(super) async fn handle_mcp_method_not_allowed() -> StatusCode {
     StatusCode::METHOD_NOT_ALLOWED
 }
 
@@ -297,6 +297,16 @@ async fn handle_mcp(
         return (status, Json(unauthorized_body())).into_response();
     }
 
+    serve_authorized_mcp(state, headers, body, MAX_BODY_BYTES).await
+}
+
+/// The part of [`handle_mcp`] after the Origin and token checks. The caller must have done both.
+pub(super) async fn serve_authorized_mcp(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+    max_body_bytes: usize,
+) -> axum::response::Response {
     if !content_type_is_json(&headers) {
         telemetry::record_rejection(RejectionClass::InvalidShape);
         return (
@@ -308,12 +318,12 @@ async fn handle_mcp(
             .into_response();
     }
 
-    if body.len() > MAX_BODY_BYTES {
+    if body.len() > max_body_bytes {
         telemetry::record_rejection(RejectionClass::InvalidShape);
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(invalid_request_error(format!(
-                "invalid request: body exceeds {MAX_BODY_BYTES} bytes"
+                "invalid request: body exceeds {max_body_bytes} bytes"
             ))),
         )
             .into_response();

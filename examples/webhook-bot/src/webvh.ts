@@ -2,16 +2,19 @@
  * Verify a did:webvh v1.0 log and return the DID's current public keys. Any doubt is an error.
  * Follows layr0-sdk `sdk/src/webvh/resolve.rs`.
  *
- * Log entries are signed with Ed25519 update keys, as the did:webvh specification requires. The
- * ML-DSA-65 keys that sign Layr0 messages are inside the log. Logs that use witnesses are
- * refused, because this resolver does not fetch witness proofs.
+ * Log entries are signed with single-use pre-rotated update keys using either post-quantum
+ * `mldsa65-jcs-2026` (ML-DSA-65, empty context) or legacy `eddsa-jcs-2022` (Ed25519), with a
+ * strict fail-closed no-downgrade invariant once ML-DSA-65 update keys activate. Logs that use
+ * witnesses are refused, because this resolver does not fetch witness proofs.
  */
 import {
   base58Decode,
   concat,
   ed25519Verify,
   MLDSA65_PK_LEN,
+  MLDSA65_SIG_LEN,
   MLKEM768_EK_LEN,
+  mldsaVerify,
   multihash,
   sha256,
   utf8,
@@ -174,27 +177,42 @@ function documentKeys(doc: JsonObject, section: string): { type: KeyType; key: B
 
 // --- Log verification --------------------------------------------------------------
 
-/** Check one eddsa-jcs-2022 proof and return the multikey that made it. */
-async function verifyProof(document: Json, proof: Json): Promise<string> {
+type UpdateKeyAlg = "ed25519" | "mldsa65";
+
+/** Check one eddsa-jcs-2022 or mldsa65-jcs-2026 proof and return the multikey and algorithm. */
+async function verifyProof(
+  document: Json,
+  proof: Json,
+): Promise<{ multikey: string; alg: UpdateKeyAlg }> {
   assert(isObject(proof), "proof is not an object");
   const { proofValue, ...options } = proof;
   assert(options["type"] === "DataIntegrityProof", "proof type");
-  assert(options["cryptosuite"] === "eddsa-jcs-2022", "proof cryptosuite");
+  const suite = options["cryptosuite"];
+  assert(suite === "eddsa-jcs-2022" || suite === "mldsa65-jcs-2026", "proof cryptosuite");
+  const expectedAlg: UpdateKeyAlg = suite === "mldsa65-jcs-2026" ? "mldsa65" : "ed25519";
   assert(options["proofPurpose"] === "assertionMethod", "proof purpose");
   const method = options["verificationMethod"];
   assert(typeof method === "string", "proof has no verificationMethod");
   const [multikey = "", fragment = multikey] = method.replace(/^did:key:/, "").split("#");
   assert(fragment === multikey, "proof key fragment");
   const { type, key } = decodeMultikey(multikey);
-  assert(type === "ed25519", "update key is not Ed25519");
+  assert(type === expectedAlg, "proof cryptosuite/key algorithm mismatch");
   assert(typeof proofValue === "string" && proofValue.startsWith("z"), "proofValue");
+  const maxPvLen = expectedAlg === "mldsa65" ? 4800 : 128;
+  assert(proofValue.length <= maxPvLen, "proofValue too long");
   const signed = concat(
     await sha256(utf8(canonicalize(options))),
     await sha256(utf8(canonicalize(document))),
   );
   const signature = base58Decode(proofValue.slice(1));
-  assert(await ed25519Verify(key, signature, signed), "bad proof signature");
-  return multikey;
+  if (expectedAlg === "mldsa65") {
+    assert(signature.length === MLDSA65_SIG_LEN, "bad ML-DSA-65 proof signature length");
+    assert(await mldsaVerify(key, signature, signed), "bad proof signature");
+  } else {
+    assert(signature.length === 64, "bad Ed25519 proof signature length");
+    assert(await ed25519Verify(key, signature, signed), "bad proof signature");
+  }
+  return { multikey, alg: expectedAlg };
 }
 
 /** A peer's current keys. */
@@ -214,6 +232,7 @@ export async function verifyDidLog(did: string, jsonl: string, nowSecs: number):
   let previous: { versionId: string; time: number; id: Json } | null = null;
   let committed: string[] = [];
   let portable = false;
+  let pqActivated = false;
   let latest: JsonObject = {};
   const usedKeys = new Set<string>();
 
@@ -247,22 +266,36 @@ export async function verifyDidLog(did: string, jsonl: string, nowSecs: number):
     assert(typeof id === "string" && parseDid(id).scid === scid, "SCID changed");
     assert(previous === null || id === previous.id || portable, "DID moved but is not portable");
 
-    // Pre-rotation: each entry reveals update keys that the entry before it committed to.
+    // Pre-rotation: each entry reveals homogeneous update keys that the entry before it committed to.
     const updateKeys = parameters["updateKeys"];
     assert(isStrings(updateKeys) && updateKeys.length > 0, "updateKeys missing");
+    let entryAlg: UpdateKeyAlg | null = null;
     for (const key of updateKeys) {
       assert(!usedKeys.has(key), "update key used twice");
+      const { type } = decodeMultikey(key);
+      assert(type === "ed25519" || type === "mldsa65", "unsupported update key type");
+      assert(entryAlg === null || entryAlg === type, "mixed Ed25519 and ML-DSA-65 updateKeys");
+      entryAlg = type;
       usedKeys.add(key);
       assert(i === 0 || committed.includes(await multihash(utf8(key))), "update key not committed");
     }
+    assert(!(pqActivated && entryAlg !== "mldsa65"), "forbidden downgrade from ML-DSA-65 to Ed25519");
+    if (entryAlg === "mldsa65") pqActivated = true;
     const deactivated = parameters["deactivated"] === true;
     const next = parameters["nextKeyHashes"] ?? [];
     assert(isStrings(next) && (deactivated || next.length > 0), "nextKeyHashes missing");
     committed = next;
 
     assert(Array.isArray(proof) && proof.length > 0, "entry has no proof");
-    const signers = await Promise.all(proof.map((p) => verifyProof(entry, p)));
-    assert(signers.some((s) => updateKeys.includes(s)), "not signed by an update key");
+    const verifiedProofs = await Promise.all(proof.map((p) => verifyProof(entry, p)));
+    assert(
+      verifiedProofs.every((p) => p.alg === entryAlg),
+      "proof cryptosuite does not match updateKeys algorithm",
+    );
+    assert(
+      verifiedProofs.some((p) => updateKeys.includes(p.multikey)),
+      "not signed by an update key",
+    );
 
     const witness = parameters["witness"] ?? {};
     assert(isObject(witness) && Object.keys(witness).length === 0, "witnesses are not supported");

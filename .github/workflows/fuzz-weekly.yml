@@ -28,17 +28,37 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Rust nightly
         run: rustup toolchain install nightly --profile minimal --component rust-src
-      - name: Cache cargo + fuzz build
-        uses: actions/cache@v5
+      - name: Resolve Rust cache metadata
+        id: cache-meta
+        run: bash scripts/ci-target-hygiene.sh meta --toolchain nightly
+      - name: Cache Cargo registry and cargo-fuzz binary
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
-            ~/.cargo/registry/
-            ~/.cargo/git/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
             ~/.cargo/bin/cargo-fuzz
-            stress/fuzz/target/
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('stress/fuzz/Cargo.toml', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-registry-fuzz-v1-${{ hashFiles('stress/fuzz/Cargo.lock', 'Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-fuzz-
+            ${{ runner.os }}-cargo-registry-fuzz-v1-
+      - name: Cache compiled fuzz target directory
+        id: target-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: stress/fuzz/target/
+          key: ${{ runner.os }}-fuzz-weekly-target-v2-${{ steps.cache-meta.outputs.workspace_version }}-${{ steps.cache-meta.outputs.rustc_version }}-s${{ matrix.shard }}-${{ hashFiles('stress/fuzz/Cargo.toml', 'stress/fuzz/Cargo.lock', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-weekly-target-v2-${{ steps.cache-meta.outputs.workspace_version }}-${{ steps.cache-meta.outputs.rustc_version }}-s${{ matrix.shard }}-
+      - name: Pre-build fuzz target cache hygiene
+        env:
+          CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
+        run: >-
+          bash scripts/ci-target-hygiene.sh pre-build
+          --target-dir stress/fuzz/target
+          --cache-hit "${CACHE_HIT:-false}"
+          --max-target-mib 3584
+          --min-free-mib 4096
       - name: Install cargo-fuzz (skip if cached)
         run: command -v cargo-fuzz >/dev/null 2>&1 || cargo install cargo-fuzz --locked
       - name: Fuzz every target
@@ -63,3 +83,9 @@ jobs:
           done <<< "$targets"
           [ "$ran" -gt 0 ] || { echo "::error::shard $SHARD has no fuzz targets"; exit 1; }
           [ "$fails" -eq 0 ] || { echo "$fails fuzz target(s) failed"; exit 1; }
+      - name: Prune fuzz target before saving cache
+        if: ${{ steps.target-cache.outputs.cache-hit != 'true' }}
+        run: >-
+          bash scripts/ci-target-hygiene.sh pre-save
+          --target-dir stress/fuzz/target
+          --max-cache-mib 3072

@@ -312,6 +312,11 @@ pub const WIRE_VERSION_BIT_V1: u16 = 1 << 0;
 pub const WIRE_VERSION_BIT_V2: u16 = 1 << 1;
 pub const WIRE_VERSIONS_V1_V2: u16 = WIRE_VERSION_BIT_V1 | WIRE_VERSION_BIT_V2;
 
+/// Set in `offered_versions` by an initiator that understands [`crate::message::contract`], and
+/// answered in `selected_version` by a responder that does too. Both fields are authenticated by
+/// the handshake. Peers that do not know the bit ignore the offer, and are never sent the answer.
+pub const WIRE_FEATURE_MESSAGE_CONTRACT: u16 = 1 << 15;
+
 /// Single-datagram MTU budget for wire v2 handshake packets (R1, R2).
 pub const MAX_HANDSHAKE_DATAGRAM_SIZE: usize = 1400;
 

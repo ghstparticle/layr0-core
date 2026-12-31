@@ -8,10 +8,13 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use layr0_sdk::webvh::SCID_PLACEHOLDER;
+use layr0_sdk::webvh::{UpdateKeyAlgorithm, SCID_PLACEHOLDER};
 
 use crate::agent::policy::PolicyConfig;
-use crate::custody::{CustodyIdentity, InitIdentityOptions, StateDirLock};
+use crate::custody::lifecycle::RecoveryKeyFile;
+use crate::custody::{
+    CustodyIdentity, InitIdentityOptions, StateDirLock, DEFAULT_INIT_UPDATE_KEY_ALG,
+};
 
 /// Default directory host for hosted `did:webvh` logs (U17).
 pub const DEFAULT_DIRECTORY_HOST: &str = "directory.layr0.dev";
@@ -27,6 +30,8 @@ pub struct InitArgs {
     pub multimail: Option<String>,
     pub with_legacy_ed25519: bool,
     pub accept_weak_custody: bool,
+    pub recovery_key_out: Option<PathBuf>,
+    pub pq_update_keys: bool,
     pub force: bool,
     pub json: bool,
 }
@@ -69,8 +74,42 @@ pub fn run_init(args: InitArgs) -> Result<InitResult, String> {
         allowed_client_uids: Vec::new(),
     };
 
-    let identity =
-        CustodyIdentity::create_and_persist(&lock, &init_opts).map_err(|e| e.to_string())?;
+    let update_key_alg = if args.pq_update_keys {
+        UpdateKeyAlgorithm::MlDsa65
+    } else {
+        DEFAULT_INIT_UPDATE_KEY_ALG
+    };
+
+    // Written first: a recovery key that exists only in the log is of no use. The DID is not
+    // known yet.
+    let mut recovery = args
+        .recovery_key_out
+        .as_deref()
+        .map(|path| {
+            let key = RecoveryKeyFile::generate_for(None, update_key_alg)?;
+            key.write_new(path).map(|()| (key, path))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let created = CustodyIdentity::create_with_recovery_and_alg(
+        &lock,
+        &init_opts,
+        recovery.as_ref().map(|(key, _)| key.next_key_hash.as_str()),
+        update_key_alg,
+    );
+    let identity = match (created, &mut recovery) {
+        (Ok(identity), Some((key, path))) => {
+            key.record_did(path, identity.did())
+                .map_err(|e| e.to_string())?;
+            identity
+        }
+        (Ok(identity), None) => identity,
+        (Err(e), Some((_, path))) => {
+            let _ = std::fs::remove_file(path);
+            return Err(e.to_string());
+        }
+        (Err(e), None) => return Err(e.to_string()),
+    };
 
     // Write default policy.toml (binding `bound_from` and `allowed_mailboxes` if `--multimail` was supplied).
     let mut policy = PolicyConfig::default();
@@ -101,6 +140,7 @@ pub fn run_init(args: InitArgs) -> Result<InitResult, String> {
             "did_jsonl": res.did_jsonl_path.display().to_string(),
             "policy_toml": res.policy_path.display().to_string(),
             "multimail_bound": res.multimail_bound,
+            "recovery_key": args.recovery_key_out.as_ref().map(|p| p.display().to_string()),
         });
         println!(
             "{}",
@@ -119,6 +159,12 @@ pub fn run_init(args: InitArgs) -> Result<InitResult, String> {
         eprintln!("  Policy:    {}", res.policy_path.display());
         if let Some(ref mm) = res.multimail_bound {
             eprintln!("  MultiMail: bound pol.from = {mm} in policy.toml");
+        }
+        if let Some(path) = &args.recovery_key_out {
+            eprintln!(
+                "  Recovery:  {} (move it off this machine now)",
+                path.display()
+            );
         }
     }
 
@@ -396,5 +442,79 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn run_init_defaults_to_mldsa65_update_keys_and_accepts_pq_flag_idempotently() {
+        use layr0_sdk::webvh::{verify_did_log, DI_CRYPTOSUITE_MLDSA65_JCS_2026};
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+
+        for (label, pq_flag) in [("default", false), ("explicit_flag", true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let rec_path = dir.path().join("recovery.json");
+            let res = run_init(InitArgs {
+                state_dir: Some(dir.path().to_path_buf()),
+                name: Some(format!("pq-{label}")),
+                host: None,
+                directory: None,
+                scid_path: false,
+                path: None,
+                multimail: None,
+                with_legacy_ed25519: false,
+                accept_weak_custody: true,
+                recovery_key_out: Some(rec_path.clone()),
+                pq_update_keys: pq_flag,
+                force: true,
+                json: true,
+            })
+            .expect("run_init succeeds");
+
+            let did_jsonl = std::fs::read_to_string(&res.did_jsonl_path).unwrap();
+            let genesis: serde_json::Value =
+                serde_json::from_str(did_jsonl.lines().next().expect("genesis line")).unwrap();
+            assert_eq!(
+                genesis["proof"][0]["cryptosuite"], DI_CRYPTOSUITE_MLDSA65_JCS_2026,
+                "{label}: genesis proof must use mldsa65-jcs-2026"
+            );
+
+            let verified = verify_did_log(
+                &res.did,
+                &did_jsonl,
+                None,
+                chrono::Utc::now().timestamp() + 10,
+            )
+            .expect("verified genesis log");
+            assert!(
+                verified.uses_pq_update_keys(),
+                "{label}: verified log must have ML-DSA-65 update keys activated"
+            );
+            assert_eq!(
+                verified.versions()[0].update_key_algorithm(),
+                UpdateKeyAlgorithm::MlDsa65
+            );
+
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            let loaded = CustodyIdentity::load(&lock, true, &[]).unwrap();
+            assert_eq!(
+                loaded.next_update_key_algorithm(),
+                Some(UpdateKeyAlgorithm::MlDsa65),
+                "{label}: pre-rotated next update key must be ML-DSA-65"
+            );
+
+            let rec_file = RecoveryKeyFile::read(&rec_path).unwrap();
+            assert_eq!(
+                rec_file.algorithm().unwrap(),
+                UpdateKeyAlgorithm::MlDsa65,
+                "{label}: default recovery key must be ML-DSA-65"
+            );
+            assert!(
+                verified
+                    .latest()
+                    .next_key_hashes()
+                    .contains(&rec_file.next_key_hash),
+                "{label}: genesis nextKeyHashes must commit to the ML-DSA-65 recovery key"
+            );
+        }
     }
 }

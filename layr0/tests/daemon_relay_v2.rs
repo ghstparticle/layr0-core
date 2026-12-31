@@ -1085,6 +1085,8 @@ async fn simultaneous_open_glare_and_responder_sends_first_converges_cleanly() {
             peer_did: first_target_did.clone(),
             payload: msg1.clone(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1121,6 +1123,8 @@ async fn simultaneous_open_glare_and_responder_sends_first_converges_cleanly() {
             peer_did: first_sender_did.clone(),
             payload: msg2.clone(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -1416,6 +1420,8 @@ async fn p1_105_legitimate_unread_messages_do_not_starve_new_peer_handshake() {
                 peer_did: bob_did.clone(),
                 payload: format!("charlie-legit-{i}").into_bytes(),
                 sealed: None,
+                in_reply_to: None,
+                request_receipt: false,
             })
             .await
             .unwrap();
@@ -1462,6 +1468,8 @@ async fn p1_105_legitimate_unread_messages_do_not_starve_new_peer_handshake() {
             peer_did: bob_did.clone(),
             payload: b"alice-behind-105-legit-unread".to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -3415,6 +3423,8 @@ async fn sealed_pq_v1_cross_restart_replay_rejected_and_audited() {
             peer_did: bob.did.clone(),
             payload: b"ONE_TIME_SEALED_PQ_V1_PAYMENT_AUTH".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -3821,6 +3831,8 @@ async fn sealed_pq_v1_adversarial_forged_swapped_corrupted_unauthorized() {
             peer_did: bob.did.clone(),
             payload: legit_msg.to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -4010,6 +4022,8 @@ async fn p1_3_background_poller_does_not_drain_or_ack_sealed_pq_v1_before_recv_p
                 peer_did: bob.did.clone(),
                 payload: payload.to_vec(),
                 sealed: Some(true),
+                in_reply_to: None,
+                request_receipt: false,
             })
             .await
             .unwrap();
@@ -4256,6 +4270,8 @@ async fn p1_4_peers_cbor_startup_restore_enforces_policy_allowed_peers() {
             peer_did: bob.did.clone(),
             payload: b"REVOKED_ALICE_SEALED_SHOULD_DROP".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -4481,6 +4497,8 @@ async fn p1_2_slow_or_unreachable_did_webvh_sealed_flood_does_not_starve_handsha
             peer_did: bob.did.clone(),
             payload: legit_payload.to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap();
@@ -4661,6 +4679,8 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_did: bob.did.clone(),
             payload: b"STRICT_FS_ONLY".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -4699,6 +4719,8 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_did: bob.did.clone(),
             payload: b"CAROL_POLICY_NO_FALLBACK".to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -4716,6 +4738,8 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_did: bob.did.clone(),
             payload: b"ALICE_OFFLINE_AUTO_SEALED".to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -4764,6 +4788,8 @@ async fn p2_2_sticky_awaiting_confirm_upgrades_back_to_wire_v2_and_strict_fs_blo
             peer_did: bob.did.clone(),
             payload: b"ALICE_ONLINE_UPGRADED_WIRE_V2".to_vec(),
             sealed: None,
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -5172,6 +5198,8 @@ async fn idle_agent_activity_resets_backoff_for_fast_interactive_handshake_and_s
             peer_did: bob_did.clone(),
             payload: b"fast-after-idle".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -5315,7 +5343,9 @@ async fn idle_passive_responder_answers_forward_secret_wire_v2_on_first_send_wit
             peer_did: bob_did.clone(),
             payload: b"forward-secret-first-try".to_vec(),
             sealed: Some(false),
-        })
+in_reply_to: None,
+request_receipt: false,
+})
         .await
         .unwrap()
     {
@@ -6378,6 +6408,8 @@ async fn idle_single_503_and_429_recover_gently_and_preserve_forward_secret_wire
             peer_did: bob_did.clone(),
             payload: b"fs-survives-single-503".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -6644,6 +6676,8 @@ async fn unknown_msg_type_is_not_redownloaded_while_wire_v2_and_sealed_still_del
             peer_did: bob_did.clone(),
             payload: b"wire-v2-alongside-unknown".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -7017,6 +7051,8 @@ async fn recv_wait_loop_does_not_redownload_unknown_msg_type_while_delivering_wi
             peer_did: bob_did.clone(),
             payload: b"sealed-alongside-unknown".to_vec(),
             sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()
@@ -7029,6 +7065,8 @@ async fn recv_wait_loop_does_not_redownload_unknown_msg_type_while_delivering_wi
             peer_did: bob_did.clone(),
             payload: b"wire-v2-after-recv-loop".to_vec(),
             sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
         })
         .await
         .unwrap()

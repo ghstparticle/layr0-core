@@ -32,6 +32,7 @@ pub mod cose;
 pub mod delegation_v1;
 pub mod delegation_v2;
 pub mod directory;
+pub mod egress;
 pub mod env_migration;
 pub mod envelope_ucan;
 pub mod error;
@@ -43,6 +44,7 @@ pub mod jcs;
 pub mod jws;
 pub mod mm_proof;
 pub mod peer_did;
+pub mod receipt;
 pub mod relay;
 pub mod signed_request;
 pub mod signer;
@@ -54,6 +56,7 @@ pub mod ws_relay;
 
 pub use agent_card::{AgentCard, Capability, WakeMode};
 pub use directory::{DirectoryClient, SearchPage, SearchQuery};
+pub use egress::EgressPolicy;
 pub use env_migration::{
     resolve_allow_insecure, resolve_migrated_env, resolve_migrated_env_raw, EnvMigrationError,
     MigratedEnv,

@@ -53,6 +53,8 @@ getrandom = "0.4.2"
 chrono = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }
 uuid = { version = "1", features = ["v4"] }
+# OAuth mode: strict redirect URI checks and form decoding. Already in the tree through reqwest.
+url = "2"
 
 [dev-dependencies]
 tokio-test = "0.4"
@@ -61,6 +63,7 @@ tokio-test = "0.4"
 # for the socket split. Test-only; the shipped binary gains no ws surface.
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
+tempfile = "3.8"
 
 [target.'cfg(unix)'.dependencies]
 # Advisory flock() serializing api-token create/adopt/recover across

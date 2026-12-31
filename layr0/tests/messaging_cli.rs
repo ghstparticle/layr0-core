@@ -66,6 +66,8 @@ impl Agent {
                 peer_did: to.to_string(),
                 payload: message.into(),
                 sealed: Some(true),
+                in_reply_to: None,
+                request_receipt: false,
             };
             match self.call(op).await {
                 AgentResponse::Sent { sealed: true, .. } => {}
@@ -387,6 +389,7 @@ impl FakeDaemon {
             wire_version: 2,
             sealed: false,
             owner_auth_json: None,
+            contract: Default::default(),
         }];
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
@@ -736,6 +739,261 @@ async fn doctor_flags_readable_keys_and_a_missing_identity() {
         .as_str()
         .unwrap()
         .contains("chmod 600"));
+}
+
+/// Asks for the receipt of `id` until it is there.
+async fn receipt(agent: &Agent, id: &str) -> Value {
+    for _ in 0..200 {
+        let status = agent.json(&["receipts", id, "--json"]).await;
+        if !status["receipt"].is_null() {
+            return status["receipt"]["status"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no receipt for {id}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leased_message_is_completed_and_the_sender_learns_of_it() {
+    let net = Net::start().await;
+    let (alice, bob) = (net.agent("alice").await, net.agent("bob").await);
+    let send = [
+        "send",
+        &bob.did,
+        "task",
+        "--request-receipt",
+        "--json",
+        LOCAL_DID,
+    ];
+    let sent = alice.json(&send).await;
+    let id = sent["message_id"].as_str().unwrap();
+    // First contact by sealed mail: Alice cannot know yet what Bob understands, and says so.
+    let warning = sent["contract_warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("not known"), "{sent}");
+
+    // Looking at it changes nothing. The wake script relies on this form of `wait`.
+    let peek = ["wait", "--peek", "--json", "--timeout", "20"];
+    assert_eq!(bob.json(&peek).await["pending"][0]["count"], 1);
+    let peeked = bob.json(&["receive", "--peek", "--json"]).await;
+    assert_eq!(
+        (&peeked["message_id"], &peeked["message"]["data"]["text"]),
+        (&json!(id), &json!("task"))
+    );
+    assert!(peeked.get("lease_token").is_none());
+
+    let first = bob.json(&["receive", "--lease", "1", "--json"]).await;
+    assert_eq!(first["delivery_count"], 1);
+    assert_eq!(first["receipt_requested"], true);
+    // Nobody completed it, so it comes back.
+    let again = ["wait", "--lease", "600", "--json", "--timeout", "20"];
+    let second = bob.json(&again).await;
+    assert_eq!(second["message_id"], first["message_id"]);
+    assert_eq!(second["delivery_count"], 2);
+    let empty = bob.output(&["receive", "--json"]).await;
+    assert_eq!((code(&empty), empty.stdout.len()), (3, 0));
+
+    let answer = [
+        "send",
+        &alice.did,
+        "done",
+        "--in-reply-to",
+        id,
+        "--json",
+        LOCAL_DID,
+    ];
+    let answered = bob.json(&answer).await;
+    assert!(answered.get("contract_warning").is_none(), "{answered}");
+    let stale = first["lease_token"].as_str().unwrap();
+    let out = bob.output(&["complete", id, "--lease-token", stale]).await;
+    assert!(code(&out) != 0 && stderr(&out).contains("lease_lost"));
+    let token = second["lease_token"].as_str().unwrap();
+    let complete = ["complete", id, "--lease-token", token, "--json"];
+    let done = bob.json(&complete).await;
+    assert_eq!(done["already_completed"], false);
+    assert_eq!(done["receipt"], "queued");
+    let done = bob.json(&complete).await;
+    assert_eq!(done["already_completed"], true);
+
+    assert_eq!(receipt(&alice, id).await, "completed");
+    let reply = alice.json(&["wait", "--json", "--timeout", "20"]).await;
+    assert_eq!(reply["message"]["data"]["text"], "done");
+    assert_eq!(reply["in_reply_to"], id);
+    // The receipt is not a message.
+    assert_eq!(code(&alice.output(&["receive"]).await), 3);
+
+    for bad in [
+        &["complete", "../x"][..],
+        &["receive", "--lease", "0"],
+        &["receive", "--lease", "5", "--peek"],
+        &["receive", "--dead-letters"],
+    ] {
+        assert_eq!(code(&bob.output(bad).await), 2, "{bad:?}");
+    }
+}
+
+struct McpClient {
+    process: Running,
+    stdin: tokio::process::ChildStdin,
+    last_id: u64,
+}
+
+impl McpClient {
+    async fn start(agent: &Agent) -> Self {
+        let mut cmd = agent.run(&["mcp"]);
+        cmd.env("LAYR0_AGENT_SOCKET", agent.daemon.socket_path())
+            .stdin(Stdio::piped());
+        let mut process = Running::start(cmd);
+        let stdin = process.child.stdin.take().unwrap();
+        let mut this = Self {
+            process,
+            stdin,
+            last_id: 0,
+        };
+        let params = json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}});
+        this.request("initialize", params).await;
+        this
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        self.last_id += 1;
+        let request = json!({"jsonrpc":"2.0","id":self.last_id,"method":method,"params":params});
+        let line = format!("{request}\n");
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+        loop {
+            let message = self.process.next(20).await.expect("no response");
+            if message["id"] == self.last_id {
+                return message["result"].clone();
+            }
+        }
+    }
+
+    /// Calls a tool. Returns its text, and whether it is an error.
+    async fn call(&mut self, tool: &str, arguments: Value) -> (String, bool) {
+        let params = json!({"name":tool,"arguments":arguments});
+        let result = self.request("tools/call", params).await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (text.to_string(), result["isError"] == true)
+    }
+
+    async fn ok(&mut self, tool: &str, arguments: Value) -> Value {
+        let (text, is_error) = self.call(tool, arguments).await;
+        assert!(!is_error, "{tool}: {text}");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        // Peer data is wrapped to mark it as untrusted.
+        value.get("data").cloned().unwrap_or(value)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_tools_lease_reply_complete_and_show_the_receipt() {
+    let net = Net::start().await;
+    let (alice, bob) = (net.agent("alice").await, net.agent("bob").await);
+    // Registers the keys of the peers.
+    alice.send(&bob.did, "hello").await;
+    bob.send(&alice.did, "hello").await;
+    let mut a = McpClient::start(&alice).await;
+    let mut b = McpClient::start(&bob).await;
+    a.ok("layr0_receive", json!({})).await;
+    b.ok("layr0_receive", json!({})).await;
+
+    let send = json!({"peer_did":bob.did,"message":"question","request_receipt":true});
+    let sent = a.ok("layr0_send", send).await;
+    let id = sent["message_id"].clone();
+    bob.json(&["wait", "--peek", "--json", "--timeout", "20"])
+        .await;
+    let peeked = b.ok("layr0_receive", json!({"peek":true})).await;
+    assert_eq!(peeked["messages"][0]["message_id"], id);
+    let leased = b.ok("layr0_receive", json!({"lease_secs":600})).await;
+    let message = &leased["messages"][0];
+    assert_eq!(message["message_id"], id);
+    assert_eq!(message["delivery_count"], 1);
+    let token = message["lease_token"].clone();
+    assert!(token.is_string());
+    let hidden = b.ok("layr0_receive", json!({"lease_secs":600})).await;
+    assert_eq!(hidden["messages"], json!([]));
+
+    let nack = json!({"message_id":id,"lease_token":token});
+    assert_eq!(b.ok("layr0_nack", nack).await["status"], "queued");
+    let leased = b.ok("layr0_receive", json!({"lease_secs":600})).await;
+    assert_eq!(leased["messages"][0]["delivery_count"], 2);
+    let token = leased["messages"][0]["lease_token"].clone();
+
+    let answer = json!({"peer_did":alice.did,"message":"answer","in_reply_to":id});
+    b.ok("layr0_send", answer).await;
+    let complete = json!({"message_id":id,"lease_token":token});
+    let done = b.ok("layr0_complete", complete.clone()).await;
+    assert_eq!(done["already_completed"], false);
+    let done = b.ok("layr0_complete", complete).await;
+    assert_eq!(done["already_completed"], true);
+
+    assert_eq!(receipt(&alice, id.as_str().unwrap()).await, "completed");
+    let status = json!({"message_id":id});
+    let status = a.ok("layr0_message_status", status).await;
+    assert_eq!(status["messages"][0]["receipt"]["status"], "completed");
+    alice
+        .json(&["wait", "--peek", "--json", "--timeout", "20"])
+        .await;
+    let received = a.ok("layr0_receive", json!({})).await;
+    assert_eq!(received["messages"][0]["in_reply_to"], id);
+    assert_eq!(received["count"], 1);
+
+    for (tool, arguments) in [
+        ("layr0_complete", json!({})),
+        ("layr0_complete", json!({"message_id":"nope"})),
+        ("layr0_nack", json!({"message_id":id})),
+        ("layr0_receive", json!({"lease_secs":0})),
+        ("layr0_receive", json!({"lease_secs":5,"peek":true})),
+        ("layr0_receive", json!({"dead_letters":true})),
+        (
+            "layr0_send",
+            json!({"peer_did":bob.did,"message":"x","in_reply_to":"XYZ"}),
+        ),
+    ] {
+        let (text, is_error) = b.call(tool, arguments.clone()).await;
+        assert!(is_error, "{tool} {arguments}: {text}");
+    }
+}
+
+/// Mail of a blocked peer must not come back with each expired lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn leased_mail_of_a_blocked_peer_is_removed_unseen() {
+    let net = Net::start().await;
+    let (alice, mallory) = (net.agent("alice").await, net.agent("mallory").await);
+    let send = [
+        "send",
+        &alice.did,
+        "attack text",
+        "--request-receipt",
+        "--json",
+        LOCAL_DID,
+    ];
+    let sent = mallory.json(&send).await;
+    alice
+        .json(&["wait", "--peek", "--json", "--timeout", "20"])
+        .await;
+    block(alice.dir.path(), &mallory.did);
+    let out = alice.output(&["receive", "--lease", "1", "--json"]).await;
+    assert_eq!((code(&out), out.stdout.len()), (3, 0));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    match alice
+        .call(AgentOp::PeekInbox {
+            from_did: None,
+            max_messages: None,
+            dead_letters: false,
+        })
+        .await
+    {
+        AgentResponse::Received { messages } => assert!(messages.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    let status = mallory
+        .json(&["receipts", sent["message_id"].as_str().unwrap(), "--json"])
+        .await;
+    assert_eq!(
+        status["receipt"],
+        Value::Null,
+        "a blocked peer gets no receipt"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

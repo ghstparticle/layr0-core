@@ -3,7 +3,8 @@
 //!
 //! Connects to `wss://<relay_host>/v2/inbox?did=<encoded_did>` (or `ws://` strictly on
 //! loopback when `--allow-insecure-local-relay` is set) using:
-//! - DNS-pinned, SSRF-validated direct TCP dial (no proxy, no redirects, no DNS rebinding)
+//! - DNS-pinned, SSRF-validated TCP dial (no redirects, no DNS rebinding), direct unless the
+//!   operator sets `https_proxy` for this relay
 //! - Strict TLS 1.3 with `aws-lc-rs` (`X25519MLKEM768` preferred) and WebPKI roots
 //! - Pure ML-DSA-65 RFC 9421 `sig2` upgrade headers signed inside [`CustodyIdentity`]
 //! - Periodic `layr0-ws-reauth-v2` challenge/response re-authentication signed inside custody
@@ -22,13 +23,13 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 use tokio::sync::{watch, RwLock};
 use tokio_tungstenite::tungstenite::http::Request as WsRequest;
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::Connector;
 
+use layr0_sdk::egress::EgressPolicy;
 use layr0_sdk::httpsig::{HEADER_LAYR0_DID, HTTPSIG_MAX_REQUEST_TTL_SECS};
 
 use crate::agent::relay_http::{validate_and_resolve_relay_target, RelayClientError};
@@ -142,6 +143,8 @@ fn pq_tls13_webpki_client_config() -> Arc<rustls::ClientConfig> {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(test)]
+    crate::agent::relay_http::egress_tests::add_test_ca(&mut roots);
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("aws-lc-rs supports TLS 1.3")
@@ -274,9 +277,11 @@ fn sanitize_ws_log(raw: &str, max_chars: usize) -> String {
 
 /// Run a single SSRF-validated, RFC 9421 `sig2`-authenticated WebSocket session against
 /// `<relay_origin>/v2/inbox?did=<encoded_did>`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ws_session<H: WsSessionHooks>(
     relay_origin: &str,
     allow_insecure_local_relay: bool,
+    egress: &EgressPolicy,
     ping_interval: Duration,
     identity: &RwLock<CustodyIdentity>,
     hooks: &H,
@@ -285,7 +290,9 @@ pub(super) async fn run_ws_session<H: WsSessionHooks>(
 ) -> WsSessionOutcome {
     // 1. SSRF-validate and DNS-pin on every connect attempt.
     let target =
-        match validate_and_resolve_relay_target(relay_origin, allow_insecure_local_relay).await {
+        match validate_and_resolve_relay_target(relay_origin, allow_insecure_local_relay, egress)
+            .await
+        {
             Ok(t) => t,
             Err(e) => {
                 return WsSessionOutcome::Error {
@@ -294,15 +301,6 @@ pub(super) async fn run_ws_session<H: WsSessionHooks>(
                 };
             }
         };
-    let addrs = match target.connect_addrs() {
-        Ok(a) => a,
-        Err(e) => {
-            return WsSessionOutcome::Error {
-                reason: format!("relay WS address resolution failed: {e}"),
-                elapsed: None,
-            };
-        }
-    };
 
     // 2. Build RFC 9421 `sig2` signed upgrade request for GET /v2/inbox?did=<encoded_did>.
     let created = Utc::now().timestamp().max(0) as u64;
@@ -369,11 +367,9 @@ pub(super) async fn run_ws_session<H: WsSessionHooks>(
         }
     };
 
-    // 3. Direct TCP dial to SSRF-validated, DNS-pinned addresses (no proxy, no DNS rebinding).
+    // 3. TCP dial to SSRF-validated, DNS-pinned addresses (no DNS rebinding).
     let connect_fut = async {
-        let tcp = TcpStream::connect(&addrs[..])
-            .await
-            .map_err(|e| RelayClientError::Transport(format!("TCP connect failed: {e}")))?;
+        let tcp = target.connect_tcp().await?;
         let _ = tcp.set_nodelay(true);
 
         let ws_config = WebSocketConfig::default()

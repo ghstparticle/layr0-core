@@ -730,7 +730,7 @@ async fn witnessed_did_http_500_on_witness_prohibits_x25519_fallback_in_mcp() {
     let args = json!({
         "peer_x25519_pub_b64": BASE64_STANDARD.encode(x25519.public_key().as_bytes()),
     });
-    let err = resolve_peer_keys(&peer, &args, true)
+    let err = resolve_peer_keys(&peer, &args, true, &Default::default())
         .await
         .err()
         .expect("HTTP 500 on required did-witness.json must NEVER fall back to caller X25519 pin");
