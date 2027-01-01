@@ -46,7 +46,8 @@ use layr0_sdk::delegation_v2::{
 };
 use layr0_sdk::error::{Result as SdkResult, SdkError};
 use layr0_sdk::httpsig::{
-    sign_http_request_with_extra_headers, sign_http_request_with_signer, HttpSigHeaders,
+    sign_http_request_with_content_digest, sign_http_request_with_extra_headers,
+    sign_http_request_with_signer, HttpSigHeaders,
 };
 use layr0_sdk::identity_v2::{
     build_v2_did_document_from_pubkeys_with_mlkem, encode_x25519_multibase,
@@ -1113,6 +1114,32 @@ impl CustodyIdentity {
             &[(layr0_sdk::httpsig::HEADER_LAYR0_DID, self.did())],
         )
         .map_err(|e| CustodyError::Crypto(format!("sign_relay_http_request: {e}")))
+    }
+
+    /// Typed op: sign an outbound Layr0 Wire v2 HTTP relay request using a precomputed 32-byte
+    /// SHA-256 `Content-Digest` so large `/v2/blobs/<id>` uploads never cross daemon IPC.
+    pub fn sign_relay_http_request_with_digest(
+        &self,
+        method: &str,
+        target_uri: &str,
+        body_sha256: &[u8; 32],
+        created: u64,
+        ttl_secs: u64,
+        nonce: &str,
+    ) -> Result<HttpSigHeaders, CustodyError> {
+        sign_http_request_with_content_digest(
+            method,
+            target_uri,
+            body_sha256,
+            created,
+            ttl_secs,
+            nonce,
+            None,
+            Some(&self.mldsa65),
+            None,
+            &[(layr0_sdk::httpsig::HEADER_LAYR0_DID, self.did())],
+        )
+        .map_err(|e| CustodyError::Crypto(format!("sign_relay_http_request_with_digest: {e}")))
     }
 
     /// Typed op: sign a strictly scoped `GET <directory_origin>/search[?<query>]` request

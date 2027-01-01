@@ -1064,6 +1064,7 @@ mod missing_receiver_index_tests {
             api_token: None,
             protocol_mode: crate::protocol::ProtocolMode::Dual,
             idempotency: crate::idempotency::Ledger::in_memory(),
+            daemon_mode: false,
         });
         let msg = RelayMessage {
             from: "did:key:zPeerWithoutIndex".to_string(),

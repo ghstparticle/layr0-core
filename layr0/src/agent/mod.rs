@@ -7,7 +7,8 @@
 //! - Runs periodic `SessionManager::tick()` + v2 ML-KEM rekey timers.
 //! - Serves TWO strictly separated Unix domain sockets bound safely under `umask`:
 //!   1. `<state_dir>/agent.sock` ([`SocketChannel::Agent`]): serves `Status` (with
-//!      `pending_approvals` stripped!), `Connect`, `EnsurePeer`, `Send`, `Recv`, `RecvFrom`,
+//!      `pending_approvals` stripped!), `PeerSummary` (read-only `peer_mode` + peer list, no
+//!      paths or operator notices), `Connect`, `EnsurePeer`, `Send`, `Recv`, `RecvFrom`,
 //!      `WaitInbox`, `SignHttpRequest`, `IssueDelegation`, and `SignCard`. **Rejects** `Approve`, `WebvhUpdate`,
 //!      the relay webhook ops, and the peer and invite ops with `operator_channel_required`!
 //!   2. `<state_dir>/operator.sock` ([`SocketChannel::Operator`], mode `0600`):
@@ -2878,6 +2879,7 @@ impl AgentDaemon {
             && !matches!(
                 op,
                 AgentOp::Status
+                    | AgentOp::PeerSummary
                     | AgentOp::Recv { .. }
                     | AgentOp::RecvFrom { .. }
                     | AgentOp::WaitInbox { .. }
@@ -2944,6 +2946,8 @@ impl AgentDaemon {
                     .record(creds.pid, creds.uid, op_name, "allowed", None);
                 resp
             }
+
+            AgentOp::PeerSummary => self.op_peer_summary(creds),
 
             AgentOp::ConnectRelay { relay_url } => self.op_connect_relay(creds, relay_url).await,
 
@@ -3141,6 +3145,7 @@ impl AgentDaemon {
                             signature_input: headers.signature_input,
                             signature: headers.signature,
                             signature_agent: headers.signature_agent,
+                            canonical_body_json: None,
                         }
                     }
                     Err(e) => {
@@ -3272,6 +3277,7 @@ impl AgentDaemon {
                             signature_input: headers.signature_input,
                             signature: headers.signature,
                             signature_agent: None,
+                            canonical_body_json: None,
                         }
                     }
                     Err(e) => {
@@ -3376,6 +3382,428 @@ impl AgentDaemon {
                             signature_input: headers.signature_input,
                             signature: headers.signature,
                             signature_agent: None,
+                            canonical_body_json: None,
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "error",
+                            Some(&e.to_string()),
+                        );
+                        AgentResponse::Error {
+                            code: "sign_failed".to_string(),
+                            message: e.to_string(),
+                        }
+                    }
+                }
+            }
+
+            AgentOp::SignBlobRequest {
+                relay_url,
+                kind,
+                body_sha256_hex,
+            } => {
+                use crate::agent::ops::BlobRequestKind;
+                use sha2::Digest as _;
+
+                let origin = match crate::agent::relay_http::normalize_relay_origin(&relay_url) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "denied_invalid",
+                            Some(&e),
+                        );
+                        return AgentResponse::Error {
+                            code: "invalid_relay_url".to_string(),
+                            message: e,
+                        };
+                    }
+                };
+                let parsed = match reqwest::Url::parse(&origin) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return AgentResponse::Error {
+                            code: "invalid_relay_url".to_string(),
+                            message: format!("invalid normalized relay URL: {e}"),
+                        };
+                    }
+                };
+                let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+                let is_loopback_ip = host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+
+                if parsed.scheme() == "http" && !(self.allow_insecure_local_relay && is_loopback_ip)
+                {
+                    let msg = format!(
+                        "host_not_allowed: refusing plaintext http:// blob relay URL '{origin}' \
+                         without daemon --allow-insecure-local-relay on loopback"
+                    );
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        op_name,
+                        "denied_policy",
+                        Some(&msg),
+                    );
+                    return AgentResponse::Error {
+                        code: "host_not_allowed".to_string(),
+                        message: msg,
+                    };
+                }
+
+                if let PolicyDecision::Denied(reason) = self
+                    .policy
+                    .evaluate_relay_url(&origin, self.operator_relay_url.as_deref())
+                {
+                    let _ = self.audit.record(
+                        creds.pid,
+                        creds.uid,
+                        op_name,
+                        "denied_policy",
+                        Some(&reason),
+                    );
+                    return AgentResponse::Error {
+                        code: "relay_not_allowed".to_string(),
+                        message: reason,
+                    };
+                }
+
+                let parse_sha256_hex = |s: &str, field: &str| -> Result<[u8; 32], String> {
+                    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                        return Err(format!(
+                            "{field} must be 64 lowercase hexadecimal characters"
+                        ));
+                    }
+                    let decoded = hex::decode(s).map_err(|_| format!("invalid hex in {field}"))?;
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&decoded);
+                    Ok(out)
+                };
+
+                let parse_digest = |raw: Option<String>| -> Result<[u8; 32], String> {
+                    let s = raw.ok_or_else(|| {
+                        "body_sha256_hex is required for blob upload requests".to_string()
+                    })?;
+                    parse_sha256_hex(&s, "body_sha256_hex")
+                };
+
+                let empty_sha256: [u8; 32] = sha2::Sha256::digest(b"").into();
+                let (method, path, body_sha256, canonical_body_json, audit_detail_suffix) =
+                    match kind {
+                        BlobRequestKind::Init {
+                            recipient_did,
+                            ciphertext_bytes,
+                            ciphertext_sha256,
+                            ttl_secs,
+                        } => {
+                            if body_sha256_hex.is_some() {
+                                let msg =
+                                    "body_sha256_hex must be omitted for typed Init blob requests"
+                                        .to_string();
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            if let Err(e) = layr0_sdk::ValidatedPeerDid::parse(&recipient_did) {
+                                let msg = format!("invalid recipient_did: {e}");
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            if self.is_blocklisted(&recipient_did) {
+                                let msg = format!(
+                                    "recipient '{recipient_did}' is on the local blocklist"
+                                );
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_policy",
+                                    Some(&format!("recipient={recipient_did} blocklisted")),
+                                );
+                                return AgentResponse::Error {
+                                    code: "peer_not_allowed".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            match self.evaluate_peer(&recipient_did) {
+                                PolicyDecision::Allowed => {}
+                                PolicyDecision::Denied(reason)
+                                | PolicyDecision::PendingApproval { reason, .. } => {
+                                    let _ = self.audit.record(
+                                        creds.pid,
+                                        creds.uid,
+                                        op_name,
+                                        "denied_policy",
+                                        Some(&format!("recipient={recipient_did} {reason}")),
+                                    );
+                                    return AgentResponse::Error {
+                                        code: "peer_not_allowed".to_string(),
+                                        message: reason,
+                                    };
+                                }
+                            }
+                            if ciphertext_bytes == 0
+                                || ciphertext_bytes
+                                    > layr0_core::crypto::blob::MAX_BLOB_CIPHERTEXT_BYTES
+                            {
+                                let msg = format!(
+                                    "ciphertext_bytes {ciphertext_bytes} out of allowed range 1..={}",
+                                    layr0_core::crypto::blob::MAX_BLOB_CIPHERTEXT_BYTES
+                                );
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            if !(layr0_sdk::blob::MIN_BLOB_TTL_SECS
+                                ..=layr0_sdk::blob::MAX_BLOB_TTL_SECS)
+                                .contains(&ttl_secs)
+                            {
+                                let msg = format!(
+                                    "ttl_secs {ttl_secs} out of allowed range {}..={}",
+                                    layr0_sdk::blob::MIN_BLOB_TTL_SECS,
+                                    layr0_sdk::blob::MAX_BLOB_TTL_SECS
+                                );
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            if let Err(msg) =
+                                parse_sha256_hex(&ciphertext_sha256, "ciphertext_sha256")
+                            {
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            let body_bytes = match layr0_sdk::blob::build_blob_init_body(
+                                &recipient_did,
+                                ciphertext_bytes,
+                                &ciphertext_sha256,
+                                ttl_secs,
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    return AgentResponse::Error {
+                                        code: "invalid_request".to_string(),
+                                        message: e.to_string(),
+                                    };
+                                }
+                            };
+                            let body_json = match String::from_utf8(body_bytes.clone()) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    return AgentResponse::Error {
+                                        code: "invalid_request".to_string(),
+                                        message: e.to_string(),
+                                    };
+                                }
+                            };
+                            let digest: [u8; 32] = sha2::Sha256::digest(&body_bytes).into();
+                            (
+                                "POST",
+                                "/v2/blobs/init".to_string(),
+                                digest,
+                                Some(body_json),
+                                format!(" recipient={recipient_did}"),
+                            )
+                        }
+                        BlobRequestKind::Upload { blob_id } => {
+                            if let Err(e) = layr0_core::crypto::blob::validate_blob_id(&blob_id) {
+                                let msg = e.to_string();
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_blob_id".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            match parse_digest(body_sha256_hex) {
+                                Ok(d) => (
+                                    "PUT",
+                                    format!("/v2/blobs/{blob_id}"),
+                                    d,
+                                    None,
+                                    String::new(),
+                                ),
+                                Err(msg) => {
+                                    let _ = self.audit.record(
+                                        creds.pid,
+                                        creds.uid,
+                                        op_name,
+                                        "denied_invalid",
+                                        Some(&msg),
+                                    );
+                                    return AgentResponse::Error {
+                                        code: "invalid_request".to_string(),
+                                        message: msg,
+                                    };
+                                }
+                            }
+                        }
+                        BlobRequestKind::Download { blob_id } => {
+                            if let Err(e) = layr0_core::crypto::blob::validate_blob_id(&blob_id) {
+                                let msg = e.to_string();
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_blob_id".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            if body_sha256_hex.is_some() {
+                                let msg = "body_sha256_hex must be omitted for GET blob requests"
+                                    .to_string();
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            (
+                                "GET",
+                                format!("/v2/blobs/{blob_id}"),
+                                empty_sha256,
+                                None,
+                                String::new(),
+                            )
+                        }
+                        BlobRequestKind::Delete { blob_id } => {
+                            if let Err(e) = layr0_core::crypto::blob::validate_blob_id(&blob_id) {
+                                let msg = e.to_string();
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_blob_id".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            if body_sha256_hex.is_some() {
+                                let msg =
+                                    "body_sha256_hex must be omitted for DELETE blob requests"
+                                        .to_string();
+                                let _ = self.audit.record(
+                                    creds.pid,
+                                    creds.uid,
+                                    op_name,
+                                    "denied_invalid",
+                                    Some(&msg),
+                                );
+                                return AgentResponse::Error {
+                                    code: "invalid_request".to_string(),
+                                    message: msg,
+                                };
+                            }
+                            (
+                                "DELETE",
+                                format!("/v2/blobs/{blob_id}"),
+                                empty_sha256,
+                                None,
+                                String::new(),
+                            )
+                        }
+                    };
+
+                let target_uri = format!("{origin}{path}");
+                let created = Utc::now().timestamp().max(0) as u64;
+                let ttl = DEFAULT_HTTP_SIG_TTL_SECS.clamp(1, HTTPSIG_MAX_REQUEST_TTL_SECS);
+                let nonce = uuid::Uuid::new_v4().to_string();
+                let id = self.identity.read().await;
+                let did = id.did().to_string();
+                match id.sign_relay_http_request_with_digest(
+                    method,
+                    &target_uri,
+                    &body_sha256,
+                    created,
+                    ttl,
+                    &nonce,
+                ) {
+                    Ok(headers) => {
+                        let _ = self.audit.record(
+                            creds.pid,
+                            creds.uid,
+                            op_name,
+                            "allowed",
+                            Some(&format!("{method} {target_uri}{audit_detail_suffix}")),
+                        );
+                        AgentResponse::SignedHttpRequest {
+                            did,
+                            session_id: String::new(),
+                            content_digest: headers.content_digest,
+                            date: headers.date,
+                            signature_input: headers.signature_input,
+                            signature: headers.signature,
+                            signature_agent: None,
+                            canonical_body_json,
                         }
                     }
                     Err(e) => {
@@ -9447,10 +9875,11 @@ impl DaemonHandle {
         self.daemon.listen_addr()
     }
 
-    pub async fn shutdown(mut self) {
-        self.stop_tasks().await;
-        let _ = fs::remove_file(self.daemon.socket_path());
-        let _ = fs::remove_file(self.daemon.operator_socket_path());
+    /// Stop all background server tasks and client connection handlers, remove sockets
+    /// bound by this handle, and release `<state_dir>/lock` once the final
+    /// `Arc<AgentDaemon>` is dropped.
+    pub async fn shutdown(self) {
+        self.shutdown_and_release(Duration::from_millis(250)).await;
     }
 
     async fn stop_tasks(&mut self) {
@@ -9467,9 +9896,9 @@ impl DaemonHandle {
         }
     }
 
-    /// Like [`DaemonHandle::shutdown`], for a process that keeps running: also ends the open
-    /// client connections, which would otherwise hold `<state_dir>/lock`, and removes a socket
-    /// only if it is still the one this handle bound. Requests get `grace` to finish.
+    /// Stop background tasks, remove only the sockets this handle bound, and wait up to
+    /// `grace` for open client connections to finish before aborting them so no lingering
+    /// handler task can keep `<state_dir>/lock` held after shutdown returns.
     pub(crate) async fn shutdown_and_release(mut self, grace: Duration) {
         self.stop_tasks().await;
         for (path, inode) in &self.sockets {
@@ -17905,5 +18334,59 @@ mod tests {
         assert!(
             Cli::try_parse_from(["layr0", "agent", "--relay-ws-reconcile-secs", "3601"]).is_err()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn daemon_handle_shutdown_releases_state_dir_lock_with_open_connection() {
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            let options = crate::custody::InitIdentityOptions {
+                host: "127.0.0.1%3A9".to_string(),
+                path_segments: vec!["agents".into(), "shutdown-lock".into()],
+                with_legacy_ed25519: false,
+                accept_weak_custody: true,
+                force: true,
+                allowed_client_uids: Vec::new(),
+            };
+            CustodyIdentity::create_and_persist(&lock, &options).unwrap();
+        }
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let handle = {
+            let daemon = AgentDaemon::start(cfg).await.unwrap();
+            daemon.spawn_serving().await.unwrap()
+        };
+        let sock = handle.socket_path().to_path_buf();
+
+        // Hold an open blocking WaitInbox connection on `agent.sock` so a server-side
+        // connection task owns an `Arc<AgentDaemon>` when `shutdown()` is called.
+        let waiter = tokio::spawn(async move {
+            let _ = crate::agent::socket::AgentClient::new(sock)
+                .call(&AgentOp::WaitInbox {
+                    from_did: None,
+                    after_seq: None,
+                    after_boot_id: None,
+                    timeout_ms: 10_000,
+                })
+                .await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.daemon.wait_inbox_waiters.load(Ordering::Acquire) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "WaitInbox handler never entered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        handle.shutdown().await;
+        // `<state_dir>/lock` MUST be released immediately with zero retry/sleep.
+        let lock = StateDirLock::acquire(dir.path())
+            .expect("DaemonHandle::shutdown must release StateDirLock even with open connections");
+        drop(lock);
+        let _ = waiter.await;
     }
 }

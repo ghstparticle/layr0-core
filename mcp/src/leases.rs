@@ -11,6 +11,8 @@
 //! accept and refuse exactly the same text, so the accepted timestamp format is narrow on purpose.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -243,15 +245,6 @@ struct PolicyFile {
     peer_leases: PeerLeases,
 }
 
-/// Read the leases from `policy.toml` text, refusing every text that `layr0 agent` refuses.
-fn parse_leases(text: &str) -> Result<PeerLeases, String> {
-    let policy: PolicyFile = toml::from_str(text).map_err(|e| e.to_string())?;
-    // Without `peer_mode`, a list with entries is an allowlist.
-    let peer_mode = policy.peer_mode.unwrap_or(PeerMode::Allowlist);
-    check_peer_settings(peer_mode, &policy.allowed_peers, &policy.peer_leases)?;
-    Ok(policy.peer_leases)
-}
-
 /// Read `allow_private_dns_endpoints` and `https_proxy` from `<state_dir>/policy.toml`.
 ///
 /// Without a file that can be read and that is valid, no endpoint is trusted.
@@ -269,16 +262,88 @@ pub fn load_egress_policy(state_dir: &Path) -> EgressPolicy {
         })
 }
 
+/// Maximum readable size of `policy.toml` for read-only MCP introspection (256 KiB).
+const MAX_POLICY_SUMMARY_BYTES: u64 = 256 * 1024;
+
+/// Strictly non-secret peer admission subset of `<state_dir>/policy.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerPolicySummary {
+    pub peer_mode: PeerMode,
+    pub allowed_peers: Vec<String>,
+    pub peer_leases: PeerLeases,
+}
+
+impl PeerPolicySummary {
+    /// Whether an expired lease in this pre-loaded `policy.toml` snapshot withholds trust from `did`.
+    pub fn lease_withholds_trust(&self, did: &str, now: i64) -> bool {
+        self.peer_leases.get(did).is_some_and(|l| l.is_expired(now))
+    }
+}
+
+/// Safe-open `<state_dir>/policy.toml` read-only (`O_NONBLOCK`, regular-file check after open,
+/// bounded to 256 KiB) and extract only `peer_mode`, `allowed_peers`, and `peer_leases`.
+///
+/// Symlinked `policy.toml` files (e.g. Nix or dotfiles) are followed cleanly to match `layr0 agent`,
+/// while FIFOs, directories, and oversized files fail closed. Returns `Ok(None)` when the file
+/// does not exist. Never mutates the file and never returns proxy settings, credentials, or any
+/// other policy fields.
+pub fn load_peer_policy_summary(state_dir: &Path) -> Result<Option<PeerPolicySummary>, String> {
+    let path = state_dir.join("policy.toml");
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read policy.toml: {e}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat policy.toml: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("policy.toml is not a regular file".to_string());
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_POLICY_SUMMARY_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read policy.toml: {e}"))?;
+    if buf.len() as u64 > MAX_POLICY_SUMMARY_BYTES {
+        return Err(format!(
+            "policy.toml exceeds maximum size of {MAX_POLICY_SUMMARY_BYTES} bytes"
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in policy.toml: {e}"))?;
+    let policy: PolicyFile = toml::from_str(&text).map_err(|e| e.to_string())?;
+    let peer_mode = policy
+        .peer_mode
+        .unwrap_or(if policy.allowed_peers.is_empty() {
+            PeerMode::Open
+        } else {
+            PeerMode::Allowlist
+        });
+    check_peer_settings(peer_mode, &policy.allowed_peers, &policy.peer_leases)?;
+    Ok(Some(PeerPolicySummary {
+        peer_mode,
+        allowed_peers: policy.allowed_peers,
+        peer_leases: policy.peer_leases,
+    }))
+}
+
 /// Whether an expired lease in `<state_dir>/policy.toml` withholds trust from `did`.
 ///
-/// Read from disk on every call, so expiry and renewal need no restart. A `policy.toml` that
-/// cannot be read, or that `layr0 agent` would refuse, withholds trust.
+/// Read from disk on every call via a bounded (`<= 256 KiB`, `O_NONBLOCK`, regular-file checked)
+/// read, so expiry and renewal need no restart and symlinked configs (e.g. Nix/dotfiles) work
+/// identically to `layr0 agent`. A `policy.toml` that cannot be read, is a FIFO/non-regular file,
+/// exceeds the size bound, or that `layr0 agent` would refuse withholds trust.
 pub fn lease_withholds_trust(state_dir: &Path, did: &str, now: i64) -> bool {
-    match std::fs::read_to_string(state_dir.join("policy.toml")) {
-        Ok(text) => parse_leases(&text).map_or(true, |leases| {
-            leases.get(did).is_some_and(|l| l.is_expired(now))
-        }),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    match load_peer_policy_summary(state_dir) {
+        Ok(Some(summary)) => summary.lease_withholds_trust(did, now),
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -383,6 +448,65 @@ mod tests {
         std::fs::write(dir.join("policy.toml"), text).unwrap();
         let expected = EgressPolicy::new(&["relay.example.com".to_string()], None).unwrap();
         assert_eq!(load_egress_policy(&dir), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_policy_summary_allows_symlinks_and_rejects_oversized_and_fifos() {
+        let dir = std::env::temp_dir().join(format!("layr0-policy-bound-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> Ok(None), does not withhold trust.
+        assert_eq!(load_peer_policy_summary(&dir), Ok(None));
+        assert!(!lease_withholds_trust(&dir, "did:key:z6MkPeer", 100));
+
+        // Oversized (> 256 KiB) policy.toml -> Err, withholds trust fail-closed.
+        let huge = format!(
+            "peer_mode = \"open\"\n# {}\n",
+            "x".repeat(MAX_POLICY_SUMMARY_BYTES as usize + 64)
+        );
+        std::fs::write(dir.join("policy.toml"), huge).unwrap();
+        let err = load_peer_policy_summary(&dir).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+        assert!(lease_withholds_trust(&dir, "did:key:z6MkPeer", 100));
+
+        #[cfg(unix)]
+        {
+            // Symlinked policy.toml (e.g., Nix/dotfiles) MUST be read cleanly so trusted peers
+            // remain trusted, matching `layr0 agent`.
+            let target = dir.join("real-policy.toml");
+            std::fs::write(
+                &target,
+                "peer_mode = \"allowlist\"\nallowed_peers = [\"did:key:z6MkPeer\"]\n",
+            )
+            .unwrap();
+            std::fs::remove_file(dir.join("policy.toml")).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("policy.toml")).unwrap();
+            let summary = load_peer_policy_summary(&dir)
+                .expect("symlinked policy.toml must load cleanly")
+                .expect("symlinked policy.toml must return Some");
+            assert_eq!(summary.peer_mode, PeerMode::Allowlist);
+            assert_eq!(summary.allowed_peers, vec!["did:key:z6MkPeer".to_string()]);
+            assert!(
+                !lease_withholds_trust(&dir, "did:key:z6MkPeer", 100),
+                "symlinked policy.toml must not withhold trust for non-expired peers"
+            );
+
+            // FIFO at policy.toml MUST fail closed without blocking (O_NONBLOCK + is_file()).
+            std::fs::remove_file(dir.join("policy.toml")).unwrap();
+            let fifo_path = dir.join("policy.toml");
+            let c_path = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            let fifo_err = load_peer_policy_summary(&dir)
+                .expect_err("FIFO policy.toml must fail closed without blocking");
+            assert!(
+                fifo_err.contains("not a regular file"),
+                "unexpected FIFO error: {fifo_err}"
+            );
+            assert!(lease_withholds_trust(&dir, "did:key:z6MkPeer", 100));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

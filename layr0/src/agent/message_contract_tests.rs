@@ -191,10 +191,20 @@ impl Agent {
         loop {
             tokio::select! {
                 () = &mut run => break,
-                () = tokio::time::sleep(Duration::from_millis(20)) => peer.poll().await,
+                // Poll on the same 150ms cadence as `wait_for_relay_handshake` so multi-second
+                // offline-peer timeouts never exhaust the relay's 300 reads/minute limit.
+                () = tokio::time::sleep(Duration::from_millis(150)) => peer.poll().await,
             }
         }
-        peer.poll().await;
+        let final_poll = peer
+            .daemon
+            .poll_relay_inbox(true, None, None)
+            .await
+            .unwrap();
+        assert!(
+            !final_poll.rate_limited,
+            "peer final receipt poll hit relay HTTP 429 rate limit"
+        );
     }
 
     /// Sends a receipt record as it is, valid or not.

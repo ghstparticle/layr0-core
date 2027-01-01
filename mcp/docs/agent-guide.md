@@ -266,6 +266,8 @@ external effect or repeats a non-convergent transition), **consuming**
 | `layr0_load_identity` | naturally idempotent | No — same `signing_key` yields the same DID/state (keyed records are `state-owner`-scoped) | Safe to retry |
 | `layr0_connect_relay` | naturally idempotent | No — reconnecting replaces the connection to the same relay | Safe to retry |
 | `layr0_publish` | naturally idempotent | No — directory registration is an upsert of the same signed card | Safe to retry |
+| `layr0_status` | read-only | No | Safe to retry |
+| `layr0_list_peers` | read-only | No | Safe to retry |
 | `layr0_add_peer` | naturally idempotent | No — an existing ready peer answers `already_added`; a stale one re-drives setup | Safe to retry |
 | `layr0_discover` | read-only (plus idempotent auto-add) | No | Safe to retry |
 | `layr0_search` | read-only | No | Safe to retry |

@@ -22,7 +22,7 @@ Seven members, listed in `Cargo.toml`:
 | `.` (root) | `layr0-core` | Crypto engine: ML-DSA-65, ML-KEM-768, X25519, AEAD, KDF, Wire v1/v2 packets and sessions, `sealed-pq-v1`, replay protection, UCAN, CBOR messaging, fragment assembly. No async runtime, HTTP or SQLite. |
 | `sdk/` | `layr0-sdk` | Protocol and verification SDK: `did:webvh`, COSE, RFC 9421 signatures, JCS, delegation and approval records, `X-MM-Proof` v4, relay and directory clients (see below). |
 | `layr0/` | `layr0` | The product binary: custody daemon (`agent`), CLI, `mcp`, and the RFC 9421 `proxy`. |
-| `mcp/` | `layr0-mcp` | MCP server library and standalone binary, 26 tools. `layr0 mcp` uses it. |
+| `mcp/` | `layr0-mcp` | MCP server library and standalone binary (28 tools total; 23 advertised in custody-daemon mode). `layr0 mcp` uses it. |
 | `relay/` | `layr0-relay` | Self-hostable HTTP v2 relay (axum, SQLite) and its client. |
 | `python/` | `layr0-py` | PyO3 bindings, built with maturin; published to PyPI as `layr0`. |
 | `reference-agent/` | `reference-agent` | End-to-end A2A test agent (binary + lib). Unpublished. |

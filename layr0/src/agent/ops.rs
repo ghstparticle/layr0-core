@@ -37,12 +37,38 @@ pub struct WebvhLogBundle {
     pub witness_json: Option<String>,
 }
 
+/// Strictly scoped `/v2/blobs/*` operation authorized for [`AgentOp::SignBlobRequest`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BlobRequestKind {
+    Init {
+        recipient_did: String,
+        ciphertext_bytes: u64,
+        ciphertext_sha256: String,
+        ttl_secs: u64,
+    },
+    Upload {
+        blob_id: String,
+    },
+    Download {
+        blob_id: String,
+    },
+    Delete {
+        blob_id: String,
+    },
+}
+
 /// Closed set of typed operations accepted by `layr0 agent`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentOp {
     /// Inspect daemon identity, custody level, wire versions, and peer counts.
     Status,
+
+    /// Read-only, non-secret summary of active `peer_mode` and daemon peers (`did`, `pinned`,
+    /// `admitted`, `lease`, `session`). Safe on `agent.sock`: never exposes filesystem paths,
+    /// operator-only notices, private keys, or invite tokens.
+    PeerSummary,
 
     /// Connect the daemon to an authorized Layr0 Wire v2 HTTP relay.
     ConnectRelay { relay_url: String },
@@ -214,6 +240,17 @@ pub enum AgentOp {
     /// `date`, `layr0-did`, and `x-layr0-did`. Never signs non-`/search` paths, non-GET
     /// methods, or non-empty bodies.
     SignDirectorySearch { target_uri: String },
+
+    /// Sign a strictly scoped `/v2/blobs/*` relay request (`POST /v2/blobs/init`,
+    /// `PUT|GET|DELETE /v2/blobs/<32-hex>`) with pure ML-DSA-65 RFC 9421 `sig2` covering
+    /// `@method`, `@target-uri`, `content-digest`, `date`, and `layr0-did`.
+    /// Takes a 64-hex SHA-256 body digest so multi-megabyte blob payloads never cross IPC.
+    SignBlobRequest {
+        relay_url: String,
+        kind: BlobRequestKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_sha256_hex: Option<String>,
+    },
 
     /// Issue a policy-checked v2 COSE delegation (`COSE_Sign1` or overlap `COSE_Sign`).
     IssueDelegation {
@@ -476,6 +513,7 @@ impl AgentOp {
     pub const fn op_name(&self) -> &'static str {
         match self {
             Self::Status => "status",
+            Self::PeerSummary => "peer_summary",
             Self::ConnectRelay { .. } => "connect_relay",
             Self::Connect { .. } => "connect",
             Self::EnsurePeer { .. } => "ensure_peer",
@@ -492,6 +530,7 @@ impl AgentOp {
             Self::SignHttpRequest { .. } => "sign_http_request",
             Self::SignBugStatusRequest { .. } => "sign_bug_status_request",
             Self::SignDirectorySearch { .. } => "sign_directory_search",
+            Self::SignBlobRequest { .. } => "sign_blob_request",
             Self::IssueDelegation { .. } => "issue_delegation",
             Self::IssueEmailDelegation { .. } => "issue_email_delegation",
             Self::SignCard { .. } => "sign_card",
@@ -877,6 +916,12 @@ pub enum AgentResponse {
         owner_notices: Vec<String>,
     },
 
+    /// Answer to [`AgentOp::PeerSummary`]: strictly non-secret peer admission snapshot for `agent.sock`.
+    PeerSummary {
+        peer_mode: PeerMode,
+        peers: Vec<LivePeer>,
+    },
+
     /// Answer to [`AgentOp::AnswerInvite`].
     InviteAnswer {
         peer_did: String,
@@ -966,6 +1011,10 @@ pub enum AgentResponse {
         signature_input: String,
         signature: String,
         signature_agent: Option<String>,
+        /// Canonical JSON body constructed and signed by the daemon for typed requests such as
+        /// `SignBlobRequest(BlobRequestKind::Init)`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        canonical_body_json: Option<String>,
     },
 
     /// Webhook registration of this agent, as reported by `relay_url`.

@@ -1,6 +1,6 @@
 # layr0-mcp
 
-MCP server for agent-to-agent encrypted communication. 26 tools over stdio, with an optional HTTP mode for long-running servers. Works with Claude Code, GPT, or any MCP-compatible agent.
+MCP server for agent-to-agent encrypted communication. 28 tools total (23 advertised in `layr0 mcp` custody-daemon mode, which omits the 5 standalone-only legacy tools) over stdio, with an optional HTTP mode for long-running servers and `initialize.instructions` onboarding guidance. Works with Claude Code, GPT, or any MCP-compatible agent.
 
 ## Quick Start
 
@@ -285,11 +285,13 @@ Every tool in `tools/list` includes an explicit description of both what it does
 | `layr0_connect_relay` | Connect to relay, publish to directory | Identity loaded |
 | `layr0_publish` | Re-publish Agent Card to directory | Connected to relay |
 
-### Peers
+### Status & Peers
 
 | Tool | Purpose | Requires |
 |------|---------|----------|
-| `layr0_add_peer` | Add peer by DID, start crypto session | Connected to relay |
+| `layr0_status` | Read-only non-secret agent status (DID, custody mode, `peer_mode`, relay connection/transport, peer counts, pairing hint) | Nothing (strictly read-only) |
+| `layr0_list_peers` | Read-only non-secret peer list separating daemon `policy.toml` admission and local `allowlist.json`/`blocklist.json` trust tiers | Nothing (strictly read-only) |
+| `layr0_add_peer` | Pin peer keys by DID/alias and start crypto session (rejects pairing links with `layr0 peer add '<link>'` guidance) | Connected to relay (or daemon) |
 | `layr0_discover` | Look up peer's Agent Card (remembers unblocked peer locally) | Nothing |
 | `layr0_search` | Search directory (`/search` signed or `/api/v1/browse` curated), verify cards (`did:webvh` fetches contact each result's DID host), always wrapped in `untrusted_peer_data` | Nothing (strictly read-only) |
 

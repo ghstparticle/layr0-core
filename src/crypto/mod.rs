@@ -1,4 +1,5 @@
 pub mod aead;
+pub mod blob;
 pub mod cookie;
 pub mod kdf;
 pub mod mac;

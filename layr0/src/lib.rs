@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod alias;
+pub mod blob;
 pub mod cli;
 pub mod custody;
 pub mod doctor;

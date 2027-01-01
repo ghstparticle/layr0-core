@@ -175,6 +175,7 @@ mod tests {
             api_token: None,
             protocol_mode: crate::protocol::ProtocolMode::Dual,
             idempotency: crate::idempotency::Ledger::in_memory(),
+            daemon_mode: false,
         })
     }
 
@@ -185,6 +186,7 @@ mod tests {
             api_token: None,
             protocol_mode: crate::protocol::ProtocolMode::Stateless,
             idempotency: crate::idempotency::Ledger::in_memory(),
+            daemon_mode: false,
         })
     }
 

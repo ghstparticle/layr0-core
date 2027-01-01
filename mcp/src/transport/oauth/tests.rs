@@ -41,6 +41,7 @@ fn app_state() -> Arc<AppState> {
         api_token: None,
         protocol_mode: ProtocolMode::Dual,
         idempotency: crate::idempotency::Ledger::in_memory(),
+        daemon_mode: false,
     })
 }
 

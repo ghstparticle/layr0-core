@@ -4,6 +4,17 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk`, `layr0-mcp` and `layr0-re
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-01
+
+### Added
+
+- **Client-side E2E-encrypted blob pointers (`layr0-blob-v1`):** `layr0 send <peer> --file <path>`, `layr0 blob send`, and `layr0 blob fetch --pointer-file <json|-> --out-dir <dir>` transfer files over `/v2/blobs/*` with streaming ChaCha20-Poly1305 chunked AEAD (`layr0-core::crypto::blob`), coarse stepped bucket padding (`64 KiB`..`99,942,400 B`, including a `10 MiB` free-tier bucket), per-chunk AAD binding `plaintext_sha256`, `recipient_did`, `chunk_index`, and `is_final`, SSRF/DNS-pinned HTTPS transfers (`layr0-sdk::blob`), typed peer-policy-enforced `AgentOp::SignBlobRequest` RFC 9421 ML-DSA-65 `sig2` signing inside `layr0 agent`, fail-closed filename validation, atomic `0600` non-clobbering writes with directory `fsync`, best-effort delete-on-ACK, and mandatory `UNTRUSTED_PEER_DATA` notices.
+- **MCP & CLI pairing onboarding, read-only status/peer tools, and daemon-mode UX:** `layr0 init`, `layr0 doctor`, and open-mode `layr0 peer invite` now surface pairing link / QR code (`layr0 peer invite [--qr]` + `layr0 peer add '<link>'`) and allowlist guidance, while `layr0_add_peer` fails closed with operator-CLI guidance (without echoing secrets) if passed a pairing URL. `layr0 mcp` adds mode-aware `initialize.instructions` / `server/discover` guidance, adds strictly read-only, non-secret `layr0_status` and `layr0_list_peers` tools backed by `AgentOp::Status` and read-only `AgentOp::PeerSummary` on `agent.sock` (keeping `AgentOp::ListPeers` `operator.sock`-only, sanitizing unreachable-daemon errors to `"daemon_unreachable"`, and using bounded single-read `policy.toml` summaries), omits the 5 standalone-only legacy Ed25519 tools from `tools/list` in custody-daemon mode (while keeping direct `tools/call` fail-closed), and reformats all 28 MCP tool descriptions into scannable `Does:` / `Does NOT:` / `Instead use:` contracts.
+
+### Fixed
+
+- **`DaemonHandle::shutdown` connection drain and test relay pacing:** `layr0 agent` now drains in-flight IPC connection handlers during `DaemonHandle::shutdown` before dropping the state lock and exiting, preventing shutdown lock-release races and loopback relay rate-limit flakes under concurrent restarts.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

@@ -927,7 +927,11 @@ async fn run_invite(args: PeerInviteArgs) -> CliResult<i32> {
     let mut warnings = Warnings::default();
     if live.peer_mode == PeerMode::Open {
         warnings.add(
-            "peer_mode is \"open\", so any peer can message this agent without an invite".into(),
+            "peer_mode is \"open\", so any peer can message this agent without an invite. \
+             To restrict messaging to paired peers only, set `peer_mode = \"allowlist\"` in \
+             policy.toml and run `layr0 peer reload` (or pin a peer with \
+             `layr0 peer add --pin <did>`)."
+                .into(),
         );
     }
     let egress = load_egress_policy(&target.state_dir);

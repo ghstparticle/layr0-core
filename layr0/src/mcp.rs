@@ -20,9 +20,10 @@ use serde_json::{json, Value};
 
 use layr0_mcp::push::{DaemonInboxStatus, InboundNotice};
 use layr0_mcp::tools::{
-    DaemonBridge, DaemonCompleteRequest, DaemonEmailStatus, DaemonSendAuthorizedRequest,
-    DaemonSignedHttpHeaders, DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request,
-    FetchedWebvhLog, InboxMessage, ReceiveMode,
+    DaemonAgentStatus, DaemonBridge, DaemonCompleteRequest, DaemonEmailStatus, DaemonLivePeer,
+    DaemonPeerSummary, DaemonSendAuthorizedRequest, DaemonSignedHttpHeaders,
+    DaemonVerifyApprovalV1Request, DaemonVerifyDelegationV1Request, FetchedWebvhLog, InboxMessage,
+    ReceiveMode,
 };
 pub use layr0_mcp::transport::oauth::OAuthOptions;
 use layr0_mcp::{run_mcp_server, McpServerOptions};
@@ -560,6 +561,7 @@ impl DaemonBridge for SocketDaemonBridge {
                     signature_input,
                     signature,
                     signature_agent,
+                    ..
                 } => Ok(DaemonSignedHttpHeaders {
                     did,
                     session_id,
@@ -592,6 +594,7 @@ impl DaemonBridge for SocketDaemonBridge {
                     signature_input,
                     signature,
                     signature_agent,
+                    ..
                 } => Ok(DaemonSignedHttpHeaders {
                     did,
                     session_id,
@@ -659,6 +662,71 @@ impl DaemonBridge for SocketDaemonBridge {
                 }),
                 AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
                 other => Err(format!("unexpected daemon response to Status: {other:?}")),
+            }
+        })
+    }
+
+    fn agent_status(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonAgentStatus, String>> + Send + '_>> {
+        Box::pin(async move {
+            match self.client.call(&AgentOp::Status).await? {
+                AgentResponse::Status {
+                    did,
+                    legacy_did,
+                    custody_level,
+                    wire_versions,
+                    require_pq,
+                    peer_count,
+                    pinned_v2_peers,
+                    peer_mode,
+                    allowed_mailboxes,
+                    relay_url,
+                    relay_transport,
+                    has_owner_delegation,
+                    ..
+                } => Ok(DaemonAgentStatus {
+                    did,
+                    legacy_did,
+                    custody_level: custody_level.as_str().to_string(),
+                    wire_versions,
+                    require_pq,
+                    peer_count,
+                    pinned_v2_peers,
+                    peer_mode: peer_mode.map(|m| m.as_str().to_string()),
+                    relay_url,
+                    relay_transport,
+                    allowed_mailboxes_count: allowed_mailboxes.len(),
+                    has_owner_delegation,
+                }),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!("unexpected daemon response to Status: {other:?}")),
+            }
+        })
+    }
+
+    fn daemon_peers(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonPeerSummary, String>> + Send + '_>> {
+        Box::pin(async move {
+            match self.client.call(&AgentOp::PeerSummary).await? {
+                AgentResponse::PeerSummary { peer_mode, peers } => Ok(DaemonPeerSummary {
+                    peer_mode,
+                    peers: peers
+                        .into_iter()
+                        .map(|p| DaemonLivePeer {
+                            did: p.did,
+                            pinned: p.pinned,
+                            admitted: p.admitted,
+                            lease: p.lease,
+                            session: p.session,
+                        })
+                        .collect(),
+                }),
+                AgentResponse::Error { code, message } => Err(format!("{code}: {message}")),
+                other => Err(format!(
+                    "unexpected daemon response to PeerSummary: {other:?}"
+                )),
             }
         })
     }

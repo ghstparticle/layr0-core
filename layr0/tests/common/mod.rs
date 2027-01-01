@@ -227,12 +227,18 @@ pub async fn daemon_with(dir: &Path, relay_url: &str, clock: Clock) -> DaemonHan
 }
 
 /// A relay on loopback. Keep the directory alive as long as the relay.
+///
+/// Raises `max_reads_per_minute` above the 300/min production default because test daemons
+/// run with fast `100ms` background polling alongside test poll loops and can otherwise
+/// trip HTTP 429 under 2-vCPU CI contention (rate-limit tests construct their own
+/// `RelayConfig` with explicit bounds).
 pub async fn relay() -> (RelayServer, TempDir) {
     let dir = TempDir::new().unwrap();
     let relay = RelayServer::start(RelayConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
         db_path: dir.path().join("r.db").to_string_lossy().into_owned(),
         allow_insecure_local_did: true,
+        max_reads_per_minute: 6_000,
         ..RelayConfig::default()
     })
     .await

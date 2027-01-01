@@ -499,6 +499,7 @@ async fn handle_proxy_connection(stream: TcpStream, state: Arc<ProxyState>) -> R
             signature_input,
             signature,
             signature_agent,
+            ..
         }) => (
             did,
             session_id,

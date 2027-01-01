@@ -18,6 +18,12 @@ impl AgentDaemon {
         self.peers_response(Vec::new())
     }
 
+    pub(super) fn op_peer_summary(&self, creds: PeerCredentials) -> AgentResponse {
+        self.audit_peer_op(&creds, "peer_summary", "allowed", None);
+        let (peer_mode, peers) = self.live_peer_snapshot();
+        AgentResponse::PeerSummary { peer_mode, peers }
+    }
+
     pub(super) fn op_reload_peers(
         &self,
         creds: PeerCredentials,
@@ -202,7 +208,7 @@ impl AgentDaemon {
         notices
     }
 
-    fn peers_response(&self, disconnected: Vec<String>) -> AgentResponse {
+    fn live_peer_snapshot(&self) -> (PeerMode, Vec<LivePeer>) {
         let now = self.clock.now();
         let live = self.peer_policy.read().clone();
         let registered: Vec<(String, _)> = self
@@ -229,9 +235,14 @@ impl AgentDaemon {
                 did,
             })
             .collect();
+        (live.peer_mode, peers)
+    }
+
+    fn peers_response(&self, disconnected: Vec<String>) -> AgentResponse {
+        let (peer_mode, peers) = self.live_peer_snapshot();
         AgentResponse::Peers {
             state_dir: self.state_dir().display().to_string(),
-            peer_mode: live.peer_mode,
+            peer_mode,
             peers,
             disconnected,
             owner_notices: self.owner_notices(SocketChannel::Operator),

@@ -1160,3 +1160,391 @@ fn every_policy_key_is_type_checked_by_all_three_readers() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_doctor_and_open_invite_surface_pairing_and_allowlist_guidance() {
+    // 1. `layr0 init` human output guides pairing + allowlist without breaking `--json`.
+    let init_human_dir = TempDir::new().unwrap();
+    let human_out = Command::new(env!("CARGO_BIN_EXE_layr0"))
+        .args([
+            "init",
+            "--state-dir",
+            init_human_dir.path().to_str().unwrap(),
+            "--name",
+            "pairing-test",
+            "--accept-weak-custody",
+        ])
+        .env("LAYR0_SKIP_KEYCHAIN", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        human_out.status.success(),
+        "layr0 init failed: {}",
+        stderr(&human_out)
+    );
+    let human_err = stderr(&human_out);
+    assert!(
+        human_err.contains("layr0 peer invite")
+            && human_err.contains("layr0 peer invite --qr")
+            && human_err.contains("layr0 peer add '<link>'")
+            && human_err.contains("peer_mode = \"allowlist\""),
+        "init stderr missing pairing/allowlist guidance:\n{human_err}"
+    );
+
+    let init_json_dir = TempDir::new().unwrap();
+    let json_out = Command::new(env!("CARGO_BIN_EXE_layr0"))
+        .args([
+            "init",
+            "--state-dir",
+            init_json_dir.path().to_str().unwrap(),
+            "--name",
+            "pairing-json",
+            "--accept-weak-custody",
+            "--json",
+        ])
+        .env("LAYR0_SKIP_KEYCHAIN", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "layr0 init --json failed: {}",
+        stderr(&json_out)
+    );
+    let parsed_init: Value = serde_json::from_slice(&json_out.stdout).expect("valid init JSON");
+    assert!(parsed_init["did"]
+        .as_str()
+        .unwrap()
+        .starts_with("did:webvh:"));
+
+    // 2. `layr0 doctor` human output includes pairing tip without breaking `--json`.
+    let doc_human = Command::new(env!("CARGO_BIN_EXE_layr0"))
+        .args([
+            "doctor",
+            "--state-dir",
+            init_human_dir.path().to_str().unwrap(),
+        ])
+        .env("LAYR0_SKIP_KEYCHAIN", "1")
+        .env("LAYR0_DIRECTORY_URL", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let doc_stdout = String::from_utf8_lossy(&doc_human.stdout);
+    assert!(
+        doc_stdout.contains("layr0 peer invite")
+            && doc_stdout.contains("layr0 peer invite --qr")
+            && doc_stdout.contains("layr0 peer add '<link>'"),
+        "doctor stdout missing pairing tip:\n{doc_stdout}"
+    );
+
+    let doc_json = Command::new(env!("CARGO_BIN_EXE_layr0"))
+        .args([
+            "doctor",
+            "--state-dir",
+            init_human_dir.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("LAYR0_SKIP_KEYCHAIN", "1")
+        .env("LAYR0_DIRECTORY_URL", "http://127.0.0.1:9")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let parsed_doc: Value = serde_json::from_slice(&doc_json.stdout).expect("valid doctor JSON");
+    assert!(parsed_doc.get("healthy").is_some());
+    assert!(parsed_doc["checks"].is_array());
+
+    // 3. `layr0 peer invite` in `open` mode gives actionable allowlist guidance in both human and JSON output.
+    let net = Net::start().await;
+    let alice = net.agent("alice-open", None).await;
+    let open_invite = alice.invite(&[]).await;
+    let warnings = open_invite["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            let s = w.as_str().unwrap_or("");
+            s.contains("peer_mode = \"allowlist\"") && s.contains("layr0 peer reload")
+        }),
+        "open-mode invite warning must explain switching to allowlist: {warnings:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn layr0_mcp_daemon_mode_stdio_and_http_end_to_end_ux() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let net = Net::start().await;
+    let mut alice = net.agent("alice-mcp", Some(EMPTY_ALLOWLIST)).await;
+    let bob = net.agent("bob-mcp", Some(EMPTY_ALLOWLIST)).await;
+
+    // Pin Bob on Alice via operator CLI so Alice has 1 pinned peer in allowlist mode.
+    alice.add(&bob.did, &["--as", "bob", "--pin"]).await;
+
+    // Verify `AgentOp::PeerSummary` works read-only on `agent.sock` while `ListPeers` stays operator-only.
+    let agent_sock = alice.daemon.as_ref().unwrap().socket_path().to_path_buf();
+    let agent_client = AgentClient::new(&agent_sock);
+    match agent_client.call(&AgentOp::ListPeers).await.unwrap() {
+        AgentResponse::Error { code, .. } => assert_eq!(code, "operator_channel_required"),
+        other => panic!("ListPeers must remain operator-only, got {other:?}"),
+    }
+    match agent_client.call(&AgentOp::PeerSummary).await.unwrap() {
+        AgentResponse::PeerSummary { peer_mode, peers } => {
+            assert_eq!(peer_mode, PeerMode::Allowlist);
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].did, bob.did);
+            assert!(peers[0].pinned && peers[0].admitted);
+        }
+        other => panic!("PeerSummary failed on agent.sock: {other:?}"),
+    }
+
+    // 1. Drive real `layr0 mcp` over stdio against Alice's live custody daemon.
+    let mut stdio_child = Command::new(env!("CARGO_BIN_EXE_layr0"))
+        .args([
+            "mcp",
+            "--state-dir",
+            alice.dir.path().to_str().unwrap(),
+            "--socket",
+            agent_sock.to_str().unwrap(),
+        ])
+        .env("HOME", alice.dir.path())
+        .env_remove("LAYR0_CONFIG_DIR")
+        .env_remove("LAYR0_AGENT_SOCKET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn layr0 mcp stdio");
+
+    let mut stdin = stdio_child.stdin.take().unwrap();
+    let mut stdout_lines = BufReader::new(stdio_child.stdout.take().unwrap()).lines();
+
+    async fn send_stdio(stdin: &mut tokio::process::ChildStdin, msg: Value) {
+        stdin
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    // initialize
+    send_stdio(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .await;
+    let init_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    let instructions = init_resp["result"]["instructions"]
+        .as_str()
+        .expect("stdio initialize must include instructions");
+    assert!(
+        instructions.contains("custody-daemon mode"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("layr0 peer invite --qr"),
+        "{instructions}"
+    );
+    assert!(instructions.contains("layr0_status"), "{instructions}");
+    assert!(instructions.contains("layr0_list_peers"), "{instructions}");
+    assert!(instructions.contains("policy.toml"), "{instructions}");
+
+    // tools/list — daemon mode omits the 5 standalone-only tools and includes layr0_status & layr0_list_peers.
+    send_stdio(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let list_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    let tool_names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names.len(), 23, "daemon tools/list: {tool_names:?}");
+    assert!(tool_names.contains(&"layr0_status"));
+    assert!(tool_names.contains(&"layr0_list_peers"));
+    for omitted in layr0_mcp::tools::STANDALONE_ONLY_TOOLS {
+        assert!(
+            !tool_names.contains(omitted),
+            "daemon tools/list must omit {omitted}"
+        );
+    }
+
+    // tools/call layr0_status
+    send_stdio(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "layr0_status", "arguments": {}}}),
+    )
+    .await;
+    let status_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_ne!(status_resp["result"]["isError"], json!(true));
+    let status_body: Value = serde_json::from_str(
+        status_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_body["did"], alice.did);
+    assert_eq!(status_body["custody_mode"], "daemon");
+    assert_eq!(status_body["daemon_connected"], true);
+    assert_eq!(status_body["peer_mode"], "allowlist");
+    assert_eq!(status_body["allowed_peers_count"], 1);
+    assert!(status_body["require_pq"].is_boolean());
+
+    // tools/call layr0_list_peers
+    send_stdio(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "layr0_list_peers", "arguments": {}}}),
+    )
+    .await;
+    let peers_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_ne!(peers_resp["result"]["isError"], json!(true));
+    let peers_body: Value =
+        serde_json::from_str(peers_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(peers_body["custody_mode"], "daemon");
+    assert_eq!(peers_body["policy_admission"]["peer_mode"], "allowlist");
+    assert_eq!(peers_body["policy_admission"]["source"], "daemon");
+    assert_eq!(peers_body["policy_admission"]["allowed_peers_count"], 1);
+    assert_eq!(peers_body["policy_admission"]["peers"][0]["did"], bob.did);
+    assert_eq!(peers_body["policy_admission"]["peers"][0]["alias"], "bob");
+    assert_eq!(
+        peers_body["policy_admission"]["peers"][0]["policy_admitted"],
+        true
+    );
+
+    // Direct tools/call to filtered standalone tool still fails closed cleanly.
+    send_stdio(
+        &mut stdin,
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "layr0_create_identity", "arguments": {}}}),
+    )
+    .await;
+    let create_resp: Value =
+        serde_json::from_str(&stdout_lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(create_resp["result"]["isError"], json!(true));
+    let create_err = create_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(create_err.contains("layr0 init"), "{create_err}");
+
+    drop(stdin);
+    let _ = stdio_child.wait().await;
+
+    // 2. Drive real `layr0 mcp --http` against Alice's live custody daemon (Streamable HTTP).
+    let http_state_dir = TempDir::new().unwrap();
+    let mut http_child = Command::new(env!("CARGO_BIN_EXE_layr0"))
+        .args([
+            "mcp",
+            "--http",
+            "--port",
+            "0",
+            "--state-dir",
+            http_state_dir.path().to_str().unwrap(),
+            "--socket",
+            agent_sock.to_str().unwrap(),
+        ])
+        .env("HOME", http_state_dir.path())
+        .env_remove("LAYR0_CONFIG_DIR")
+        .env_remove("LAYR0_AGENT_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn layr0 mcp --http");
+
+    let mut port = None;
+    let mut token = None;
+    for _ in 0..100 {
+        if let (Ok(p), Ok(t)) = (
+            std::fs::read_to_string(http_state_dir.path().join("port")),
+            std::fs::read_to_string(http_state_dir.path().join("api-token")),
+        ) {
+            if let Ok(parsed) = p.trim().parse::<u16>() {
+                if t.trim().len() == 64 {
+                    port = Some(parsed);
+                    token = Some(t.trim().to_string());
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let port = port.expect("layr0 mcp --http wrote port file");
+    let token = token.expect("layr0 mcp --http wrote api-token");
+
+    let http = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let http_init: Value = http
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let http_instr = http_init["result"]["instructions"]
+        .as_str()
+        .expect("HTTP initialize must include instructions");
+    assert!(http_instr.contains("custody-daemon mode"), "{http_instr}");
+    assert!(
+        http_instr.contains("layr0 peer invite --qr"),
+        "{http_instr}"
+    );
+
+    let http_list: Value = http
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_list["result"]["tools"].as_array().unwrap().len(), 23);
+
+    // P2-1 regression: stop Alice's daemon and verify `layr0_status` returns sanitized
+    // `"daemon_error": "daemon_unreachable"` with ZERO local state-dir or socket path leakage!
+    alice.stop().await;
+    let stopped_status_resp: Value = http
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "layr0_status", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(stopped_status_resp["result"]["isError"], json!(true));
+    let stopped_text = stopped_status_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let stopped_body: Value = serde_json::from_str(stopped_text).unwrap();
+    assert_eq!(stopped_body["custody_mode"], "daemon");
+    assert_eq!(stopped_body["daemon_connected"], false);
+    assert_eq!(stopped_body["daemon_error"], "daemon_unreachable");
+    let alice_dir_str = alice.dir.path().to_str().unwrap();
+    assert!(
+        !stopped_text.contains(alice_dir_str) && !stopped_text.contains("agent.sock"),
+        "stopped-daemon layr0_status MUST NOT leak temp state-dir or socket path: {stopped_text}"
+    );
+
+    let _ = http_child.kill().await;
+}

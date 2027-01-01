@@ -1,8 +1,8 @@
 //! `layr0-mcp` library modules, shared between the `layr0 mcp` subcommand (KTD10)
 //! and the backwards-compatible `layr0-mcp` binary.
 
-// `tools::tool_list` is one `json!` literal; the default limit of 128 is too low for 26 tools.
-#![recursion_limit = "256"]
+// `tools::tool_list` is one `json!` literal; the default limit of 128 is too low for 28 tools.
+#![recursion_limit = "512"]
 
 pub mod aliases;
 pub mod idempotency;
@@ -180,12 +180,14 @@ pub async fn run_mcp_server(opts: McpServerOptions) -> Result<(), Box<dyn std::e
     } else {
         Some(load_or_generate_api_token_in(&state_dir))
     };
+    let daemon_mode = agent_state.daemon_bridge.is_some();
     let app_state = Arc::new(AppState {
         agent_state: tokio::sync::Mutex::new(agent_state),
         invoke_lock: tokio::sync::Mutex::new(()),
         api_token,
         protocol_mode,
         idempotency,
+        daemon_mode,
     });
 
     {

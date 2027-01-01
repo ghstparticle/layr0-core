@@ -28,6 +28,7 @@
 //! ```
 
 pub mod agent_card;
+pub mod blob;
 pub mod cose;
 pub mod delegation_v1;
 pub mod delegation_v2;

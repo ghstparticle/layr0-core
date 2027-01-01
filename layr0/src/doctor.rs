@@ -152,6 +152,9 @@ pub async fn run_doctor(args: DoctorArgs) -> Result<i32, Box<dyn Error>> {
         }
         println!("{}", if healthy { "healthy" } else { "not healthy" });
         println!(
+            "Tip: pair with another agent via `layr0 peer invite` (link) or `layr0 peer invite --qr` (QR code), then `layr0 peer add '<link>'` on the receiving agent."
+        );
+        println!(
             "Tip: file an opt-in, locally scrubbed, sealed-pq-v1 bug report with `layr0 report-bug --dry-run` (or `layr0 report-bug`)."
         );
     }

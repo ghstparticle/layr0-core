@@ -13,13 +13,11 @@ pub(crate) fn server_info() -> Value {
 /// The `server/discover` result body (without the modern envelope fields,
 /// which [`finish_modern_result`] adds). `supportedVersions` follows the
 /// operating mode: strict stateless mode advertises only 2026-07-28.
-pub(crate) fn discover_result(mode: ProtocolMode) -> Value {
+pub(crate) fn discover_result(mode: ProtocolMode, daemon_mode: bool) -> Value {
     json!({
         "supportedVersions": mode.supported_versions(),
         "capabilities": { "tools": {} },
-        "instructions": "layr0 agent-to-agent identity and encrypted messaging. \
-    Create an identity, discover a peer by DID, then send and receive end-to-end \
-    encrypted messages.",
+        "instructions": super::legacy::server_instructions(daemon_mode),
     })
 }
 

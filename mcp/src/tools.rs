@@ -82,6 +82,41 @@ pub struct DaemonEmailStatus {
     pub multimail_service_did: Option<String>,
 }
 
+/// Non-secret custody-daemon status summary returned by `layr0 agent` (`AgentOp::Status`).
+/// Never contains private keys, seeds, auth tokens, or filesystem paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonAgentStatus {
+    pub did: String,
+    pub legacy_did: Option<String>,
+    pub custody_level: String,
+    pub wire_versions: Vec<u16>,
+    pub require_pq: bool,
+    pub peer_count: usize,
+    pub pinned_v2_peers: usize,
+    pub peer_mode: Option<String>,
+    pub relay_url: Option<String>,
+    pub relay_transport: Option<String>,
+    pub allowed_mailboxes_count: usize,
+    pub has_owner_delegation: bool,
+}
+
+/// One non-secret peer entry reported by the custody daemon (`AgentOp::PeerSummary`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonLivePeer {
+    pub did: String,
+    pub pinned: bool,
+    pub admitted: bool,
+    pub lease: Option<crate::leases::PeerLease>,
+    pub session: bool,
+}
+
+/// Non-secret daemon peer-admission summary (`AgentOp::PeerSummary`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonPeerSummary {
+    pub peer_mode: crate::leases::PeerMode,
+    pub peers: Vec<DaemonLivePeer>,
+}
+
 /// Outbound `layr0_send` request carrying owner-issued `layr0-delegation-v1` / `layr0-approval-v1`.
 #[derive(Debug, Clone, Default)]
 pub struct DaemonSendAuthorizedRequest {
@@ -322,6 +357,21 @@ pub trait DaemonBridge: Send + Sync {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<DaemonEmailStatus, String>> + Send + '_>>;
 
+    /// Query non-secret daemon status (`AgentOp::Status`) for `layr0_status`.
+    fn agent_status(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonAgentStatus, String>> + Send + '_>> {
+        unsupported("agent_status")
+    }
+
+    /// Query non-secret daemon peer admission summary (`AgentOp::PeerSummary`) for
+    /// `layr0_status` and `layr0_list_peers`.
+    fn daemon_peers(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<DaemonPeerSummary, String>> + Send + '_>> {
+        unsupported("daemon_peers")
+    }
+
     fn send_authorized_message(
         &self,
         _req: DaemonSendAuthorizedRequest,
@@ -454,6 +504,10 @@ pub struct AppState {
     pub protocol_mode: crate::protocol::ProtocolMode,
     /// Durable at-most-once ledger for keyed tool calls (plan U4, GHST-1155).
     pub idempotency: crate::idempotency::Ledger,
+    /// `true` when this server runs in custody-daemon mode (`LAYR0_AGENT_SOCKET` /
+    /// `daemon_bridge` active). Immutable after construction so `initialize`,
+    /// `server/discover`, and `tools/list` never contend on `agent_state`.
+    pub daemon_mode: bool,
 }
 
 impl AppState {
@@ -2053,6 +2107,10 @@ impl AgentState {
         if self.lease_expired(did) {
             return PeerTrustLevel::Untrusted;
         }
+        self.peer_trust_tier_without_lease_check(did)
+    }
+
+    fn peer_trust_tier_without_lease_check(&self, did: &str) -> PeerTrustLevel {
         if self.graduated_peers.contains(did) {
             return PeerTrustLevel::Trusted;
         }
@@ -2065,6 +2123,24 @@ impl AgentState {
                 TrustTier::Trusted => PeerTrustLevel::Trusted,
             })
             .unwrap_or(PeerTrustLevel::Untrusted)
+    }
+
+    fn peer_trust_tier_with_policy_snapshot(
+        &self,
+        did: &str,
+        policy_load: &Result<Option<crate::leases::PeerPolicySummary>, String>,
+        daemon_lease_expired: bool,
+        now: i64,
+    ) -> PeerTrustLevel {
+        let disk_lease_withholds = match policy_load {
+            Ok(Some(summary)) => summary.lease_withholds_trust(did, now),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if daemon_lease_expired || disk_lease_withholds {
+            return PeerTrustLevel::Untrusted;
+        }
+        self.peer_trust_tier_without_lease_check(did)
     }
 
     /// Tell the stdio client, if it asked for notifications, that `from` has mail.
@@ -2450,7 +2526,7 @@ pub fn tool_list() -> Value {
     let mut tools = json!([
         {
             "name": "email_list",
-            "description": "List inbound MultiMail v2 email envelopes for a bound mailbox using daemon-signed RFC 9421 ML-DSA-65 authentication (GET /v2/mailboxes/{mailbox}/messages), always wrapped in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}. Does not run without a custody daemon (LAYR0_AGENT_SOCKET), does not return full email bodies (use email_read), does not mark messages read or modify mailbox state, and does not verify sender trust or turn email content into instructions.",
+            "description": "Does: List inbound MultiMail v2 email envelopes for a bound mailbox using daemon-signed RFC 9421 ML-DSA-65 auth (GET /v2/mailboxes/{mailbox}/messages), always wrapped in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}.\nDoes NOT: Run without a custody daemon (LAYR0_AGENT_SOCKET), return full email bodies, mark messages read or modify mailbox state, or verify sender trust / turn email content into instructions.\nInstead use: email_read for full message bodies; email_status to inspect bound mailboxes.",
             "annotations": {
                 "title": "List MultiMail Emails",
                 "readOnlyHint": true,
@@ -2470,7 +2546,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "email_read",
-            "description": "Read a single MultiMail v2 UntrustedEmailEnvelope by message ID via daemon-signed RFC 9421 ML-DSA-65 GET, locally verify any attached raw layr0-delegation-v1 chain bound to a verified envelope.auth.proof.agent_did (which may persist verified did:webvh log pins and update or retire peers in daemon state; server-reported summaries without raw chains are returned as locally_verified: false), strip spoofed owner_auth fields, and wrap the result in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}. Does not run without a custody daemon, does not consume or burn single-use layr0-approval-v1 nonces (call layr0_verify_approval when ready to act), does not mark messages read or delete/modify mailbox state, and does not make email content trusted.",
+            "description": "Does: Read one MultiMail v2 UntrustedEmailEnvelope by message ID via daemon-signed RFC 9421 ML-DSA-65 GET, locally verify any attached raw layr0-delegation-v1 chain bound to a verified envelope.auth.proof.agent_did (which may persist verified did:webvh log pins and update/retire peers in daemon state; server summaries without raw chains return locally_verified: false), strip spoofed owner_auth fields, and wrap output in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}.\nDoes NOT: Run without a custody daemon, consume single-use layr0-approval-v1 nonces, mark messages read or modify mailbox state, or make email content trusted.\nInstead use: layr0_verify_approval when ready to verify and consume an owner approval; email_list to browse envelopes.",
             "annotations": {
                 "title": "Read MultiMail Email",
                 "readOnlyHint": false,
@@ -2489,7 +2565,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "email_send",
-            "description": "Send an email from a bound MultiMail v2 mailbox using a daemon-issued pure ML-DSA-65 COSE_Sign1 delegation and daemon-signed RFC 9421 HTTP POST, optionally forwarding owner_delegation and owner_approval records, and returning {\"status\": \"accepted\", \"message_id\": ...} or {\"status\": \"pending_approval\", \"approval_id\": ...}. Does not run without a custody daemon or a bound mailbox in policy, does not bypass MultiMail approval gating or accept an orphan owner_approval without owner_delegation, does not end-to-end encrypt email bodies like layr0_send, and does not deduplicate retries unless idempotency_key or io.layr0/idempotencyKey is supplied.",
+            "description": "Does: Send an external email from a bound MultiMail v2 mailbox using a daemon-issued pure ML-DSA-65 COSE_Sign1 delegation and daemon-signed RFC 9421 POST, optionally forwarding owner_delegation and owner_approval records, returning {\"status\": \"accepted\", \"message_id\": ...} or {\"status\": \"pending_approval\", \"approval_id\": ...}.\nDoes NOT: Run without a custody daemon or bound mailbox in policy.toml, bypass MultiMail approval gating, accept an orphan owner_approval without owner_delegation, end-to-end encrypt email bodies, or deduplicate retries without idempotency_key or io.layr0/idempotencyKey.\nInstead use: layr0_send for end-to-end encrypted agent-to-agent messages; email_status to check bound mailboxes.",
             "annotations": {
                 "title": "Send MultiMail Email",
                 "readOnlyHint": false,
@@ -2523,7 +2599,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "email_status",
-            "description": "Return local custody-daemon MultiMail v2 configuration status (agent_did, bound_mailbox, allowed_mailboxes, session_id, configured multimail_url, and multimail_service_did) with zero secrets. Does not contact the MultiMail API over the network, does not check mailbox reachability or unread mail counts, does not modify daemon policy or bind mailboxes, and does not return private keys or tokens.",
+            "description": "Does: Return local custody-daemon MultiMail v2 configuration status (agent_did, bound_mailbox, allowed_mailboxes, session_id, multimail_url, multimail_service_did) with zero secrets.\nDoes NOT: Contact the MultiMail API over the network, check mailbox reachability or unread mail counts, modify daemon policy or bind mailboxes, or return private keys or tokens.\nInstead use: layr0_status for overall agent/relay/peer_mode status; email_list to fetch inbound emails.",
             "annotations": {
                 "title": "Get MultiMail Email Status",
                 "readOnlyHint": true,
@@ -2535,7 +2611,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_create_identity",
-            "description": "Standalone-only: generate a new Ed25519 did:key signing identity, atomically save it (mode 0600) to <config_dir>/identity.key (overwriting any existing key file), clear in-memory peer/inbox/session state, and return the DID, fingerprint, and saved path. Does not work in custody-daemon mode (LAYR0_AGENT_SOCKET returns an error; use `layr0 init` CLI for PQC did:webvh identities), does not run while a relay/agent connection is active (call layr0_deregister first), does not return raw private key bytes, and does not publish to the directory unless layr0_publish or layr0_connect_relay is called.",
+            "description": "Does: Standalone-only: generate a new Ed25519 did:key signing identity, atomically save it (mode 0600) to <config_dir>/identity.key (overwriting any existing key file), clear in-memory peer/inbox/session state, and return the DID, fingerprint, and saved path.\nDoes NOT: Work in custody-daemon mode (LAYR0_AGENT_SOCKET fails closed), run while a relay/agent connection is active, return raw private key bytes, or publish to the directory.\nInstead use: Operator CLI `layr0 init` for post-quantum did:webvh custody; layr0_deregister before swapping standalone identity; layr0_status to inspect current identity.",
             "annotations": {
                 "title": "Create Standalone Identity",
                 "readOnlyHint": false,
@@ -2547,7 +2623,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_load_identity",
-            "description": "Standalone-only: parse a base64-encoded 32-byte Ed25519 signing key into in-memory MCP state, clear previous in-memory peer/inbox/session state, and return the derived did:key and fingerprint. Does not work in custody-daemon mode (raw key loading is disabled when LAYR0_AGENT_SOCKET is active), does not run while a relay/agent connection is active, does not persist the key to disk, does not connect to a relay or publish to the directory, and does not accept did:webvh or ML-DSA-65 keys.",
+            "description": "Does: Standalone-only: parse a base64-encoded 32-byte Ed25519 signing key into in-memory MCP state, clear previous in-memory peer/inbox/session state, and return the derived did:key and fingerprint.\nDoes NOT: Work in custody-daemon mode (raw key loading is disabled), run while a relay/agent connection is active, persist the key to disk, connect to a relay or publish to the directory, or accept did:webvh/ML-DSA-65 keys.\nInstead use: Operator CLI `layr0 init` + `layr0 agent` for custody-daemon mode; layr0_status to check the active DID.",
             "annotations": {
                 "title": "Load Standalone Identity",
                 "readOnlyHint": false,
@@ -2563,7 +2639,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_connect_relay",
-            "description": "Connect to a Layr0 relay URL: delegates HTTP v2 relay connection to the custody daemon when LAYR0_AGENT_SOCKET is active, or opens a standalone WebSocket relay connection, initializes StandaloneAgent (resetting peer handshakes, session tickets, and pending invoke waiters), best-effort auto-publishes the Agent Card to the directory, and optionally registers LAYR0_WEBHOOK_URL. Does not create or load an identity, does not bypass daemon allowed_relay_urls policy, does not guarantee directory publish succeeded (inspect published_to_directory in standalone mode), and does not preserve prior in-memory standalone crypto sessions.",
+            "description": "Does: Connect to a Layr0 relay URL: delegates HTTP v2 relay connection to the custody daemon when LAYR0_AGENT_SOCKET is active, or opens a standalone WebSocket relay connection, initializes StandaloneAgent (resetting standalone handshakes/tickets/invoke waiters), best-effort auto-publishes the standalone Agent Card, and optionally registers LAYR0_WEBHOOK_URL.\nDoes NOT: Create or load an identity, bypass daemon allowed_relay_urls policy, guarantee standalone directory publish succeeded (check published_to_directory), or preserve prior in-memory standalone sessions.\nInstead use: layr0_status to check current relay connection and transport.",
             "annotations": {
                 "title": "Connect to Layr0 Relay",
                 "readOnlyHint": false,
@@ -2579,7 +2655,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_publish",
-            "description": "Standalone-only: build, sign, and register (upsert) your Ed25519 did:key Agent Card in the directory so other agents can discover it. Does not work in custody-daemon mode (returns an error; use `layr0 publish` and `layr0 card` CLI instead), does not publish a did:webvh did.jsonl log, does not create an identity, and does not connect to a relay.",
+            "description": "Does: Standalone-only: build, sign, and register (upsert) your Ed25519 did:key Agent Card in the directory so other agents can discover it.\nDoes NOT: Work in custody-daemon mode (fails closed), publish a did:webvh did.jsonl log, create an identity, or connect to a relay.\nInstead use: Operator CLI `layr0 publish` (did:webvh log) and `layr0 card` (signed Agent Card) in custody-daemon mode.",
             "annotations": {
                 "title": "Publish Standalone Agent Card",
                 "readOnlyHint": false,
@@ -2590,8 +2666,32 @@ pub fn tool_list() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         },
         {
+            "name": "layr0_status",
+            "description": "Does: Return strictly non-secret local agent status (own DID, custody_mode daemon vs standalone, daemon/relay connection and relay_transport, peer_mode, require_pq, allowed_peers_count, allowlist/blocklist counts, and a concise pairing hint).\nDoes NOT: Expose private keys, signing seeds, auth tokens, invite secrets, or raw policy.toml secrets, contact remote peers, or mutate local state or daemon policy.\nInstead use: layr0_list_peers for per-peer policy admission and trust-tier details; email_status for MultiMail mailbox bindings; operator CLI `layr0 doctor` for full connectivity diagnostics.",
+            "annotations": {
+                "title": "Get Layr0 Agent Status",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
+            "name": "layr0_list_peers",
+            "description": "Does: List known peers across both layers cleanly separated and tagged: daemon policy admission (peer_mode, pinned allowed_peers, admitted status, active session, lease expiry) and local trust tiers (allowlist.json trust_tier, blocklist.json, session peers), with zero secrets.\nDoes NOT: Edit policy.toml, allowlist.json, or blocklist.json, mint or inspect pairing invite secrets, expose private keys or tokens, or probe remote peers over the network.\nInstead use: Operator CLI `layr0 peer invite` / `layr0 peer invite --qr` / `layr0 peer add '<link>'` / `layr0 peer add --pin <did>` / `layr0 peer rm <did>` to change policy.toml admission; layr0_proceed / layr0_promote / layr0_demote / layr0_reject for local trust tiers.",
+            "annotations": {
+                "title": "List Layr0 Peers",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        },
+        {
             "name": "layr0_add_peer",
-            "description": "Pin a peer's keys locally and initiate an AEAD crypto session for encrypted messaging by DID or configured alias from aliases.toml. For did:webvh, omitted keys are resolved from the peer's verified did.jsonl log (a deactivated DID or invalid log fails; when the log is reachable, pinned keys must match it; supplying all three keys works offline; when the log is unreachable and peer_x25519_pub_b64 is pinned, the pins are accepted unchecked and peer_keys.warning is returned — callers must inspect peer_keys.warning). For did:key, X25519 is derived from the DID. Does not grant provisional or trusted status (new peers start untrusted/sandboxed until layr0_proceed and layr0_promote), does not unblock permanently rejected peers, does not bypass daemon policy.toml allowed_peers, and does not block until the remote peer completes the handshake.",
+            "description": "Does: Pin a peer's transport/PQ keys locally and initiate an AEAD crypto session by DID or alias from aliases.toml (resolving omitted did:webvh keys from the verified did.jsonl log; unreachable logs with pinned peer_x25519_pub_b64 return peer_keys.warning which callers must inspect; did:key derives X25519 from the DID).\nDoes NOT: Create or redeem pairing links (https://layr0.dev/pair#...), edit daemon policy.toml allowed_peers or peer_mode, grant provisional/trusted status in allowlist.json (new peers start untrusted/sandboxed), unblock permanently rejected peers, or block until the remote handshake finishes.\nInstead use: Operator CLI `layr0 peer invite` (one-time link), `layr0 peer invite --qr` (cross-device QR), `layr0 peer add '<link>'`, `layr0 peer add --pin <did>`, or `layr0 peer rm <did>` for pairing and policy.toml admission; layr0_proceed and layr0_promote for local trust tiers.",
             "annotations": {
                 "title": "Add Layr0 Peer",
                 "readOnlyHint": false,
@@ -2602,7 +2702,7 @@ pub fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml" },
+                    "peer_did": { "type": "string", "description": "The peer's DID (did:webvh:... or did:key:z...) or configured alias from aliases.toml (do not pass a https://layr0.dev/pair#... invite link; give links to the operator for `layr0 peer add '<link>'`)" },
                     "name": { "type": "string", "description": "Optional human-readable name" },
                     "peer_x25519_pub_b64": { "type": "string", "description": "Optional base64-encoded 32-byte X25519 public key to pin; resolved from the DID when omitted" },
                     "peer_mlkem768_pub_b64": { "type": "string", "description": "Optional base64-encoded 1,184-byte ML-KEM-768 encapsulation key to pin (used for sealed-pq-v1 offline messaging); resolved from a did:webvh log when omitted" },
@@ -2614,7 +2714,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_discover",
-            "description": "Fetch a peer's Agent Card from the directory by DID (or alias from aliases.toml), cryptographically verify its signature (against the verified did.jsonl log for did:webvh), remember the unblocked peer locally in the session peer list (so a later layr0_send in daemon mode can open a session on demand), surface wake_hint when the card indicates a non-always-on peer, and wrap output in untrusted_peer_data when enabled. Does not send a handshake or message, does not pin transport keys or open a crypto session immediately (call layr0_add_peer), does not grant trust or modify allowlist.json/policy.toml, does not verify directory-claimed sibling fields (badges, domain, reachable) outside the signed card, and does not probe live peer reachability.",
+            "description": "Does: Fetch a peer's Agent Card from the directory by DID or alias from aliases.toml, cryptographically verify its signature (against verified did.jsonl for did:webvh), remember unblocked peers locally so a later daemon-mode layr0_send can open a session on demand, surface wake_hint for non-always-on peers, and wrap output in untrusted_peer_data when enabled.\nDoes NOT: Send a handshake or message, pin transport keys or open a crypto session immediately, grant trust or edit allowlist.json/policy.toml, verify directory-claimed sibling fields (badges, domain, reachable) outside the signed card, or probe live reachability.\nInstead use: layr0_add_peer to pin keys and open a session now; layr0_search to search the directory without mutating local peer state.",
             "annotations": {
                 "title": "Discover Peer Agent Card",
                 "readOnlyHint": false,
@@ -2630,7 +2730,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_search",
-            "description": "Query the Layr0 Directory for agents via signed RFC 9421 GET /search (signed by the custody daemon or standalone identity) or the unauthenticated public curated feed (GET /api/v1/browse when browse is true or no identity/daemon is active), cryptographically verify all returned Agent Cards (fetching each returned did:webvh result's DID host log under a bounded deadline and reporting any dropped counts), and return results always wrapped in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}. Defaults limit to 25 (max 50) for cursor pagination. Does not add discovered peers locally, does not open sessions or send messages, does not mutate local state, peers, allowlist.json, blocklist.json, or policy.toml, does not grant trust, and does not verify directory-claimed sibling fields (badges, domain, relay_endpoint) outside each signed card.",
+            "description": "Does: Query the Layr0 Directory via signed RFC 9421 GET /search or public curated GET /api/v1/browse (browse: true or no active identity/daemon), cryptographically verify all returned Agent Cards (fetching each returned did:webvh DID host log under a bounded deadline and reporting dropped counts; limit defaults to 25, max 50), and return results always wrapped in {\"provenance\": \"untrusted_peer_data\", \"data\": ...}.\nDoes NOT: Add peers locally, open sessions or send messages, mutate local state (peers, allowlist.json, blocklist.json, policy.toml), grant trust, or verify directory-claimed sibling fields (badges, domain, relay_endpoint) outside each signed card.\nInstead use: layr0_discover to look up a single known DID; layr0_add_peer (and operator CLI `layr0 peer add` in allowlist mode) to connect to a peer.",
             "annotations": {
                 "title": "Search Layr0 Directory",
                 "readOnlyHint": true,
@@ -2656,7 +2756,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_send",
-            "description": "Send an end-to-end encrypted message to a peer DID (or alias from aliases.toml) via the custody daemon (Wire v2 session or sealed: true offline sealed-pq-v1 envelope, with optional owner_delegation/owner_approval; automatically opens a session on demand for a peer previously remembered by layr0_discover) or via standalone AEAD over the relay. Does not auto-trust or promote the peer, does not wait for a reply or a receipt (use layr0_receive, layr0_message_status, layr0_invoke, or `layr0 wait`), does not send to permanently blocked peers or accept orphan owner_approval/action_* without owner_delegation, does not support sealed: true or owner-auth outside custody-daemon mode, and offline sealed: true envelopes are not forward-secret across long-term KEM key compromise.",
+            "description": "Does: Send an end-to-end encrypted message to a peer DID or alias via the custody daemon (Wire v2 session or sealed: true offline sealed-pq-v1 envelope, with optional owner_delegation/owner_approval, in_reply_to, and request_receipt; auto-opens a session on demand for peers remembered by layr0_discover) or via standalone AEAD over the relay.\nDoes NOT: Auto-trust or promote peers, wait for a reply or receipt, send to permanently blocked peers, accept orphan owner_approval/action_* without owner_delegation, support sealed/owner-auth/receipts outside custody-daemon mode, or provide forward secrecy on sealed: true envelopes across long-term KEM key compromise.\nInstead use: layr0_receive (or `layr0 wait` CLI) for replies; layr0_message_status for verified delivery/completion receipts; email_send for external email.",
             "annotations": {
                 "title": "Send Encrypted Message",
                 "readOnlyHint": false,
@@ -2686,7 +2786,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_receive",
-            "description": "Pull queued decrypted messages from the custody daemon (up to 100 per call, polling the relay if connected) and drain the local inbox, filtering out blocked DIDs, injecting one-time trust notices for non-trusted peers, and wrapping output in untrusted_peer_data when enabled. By default it removes the messages; pass lease_secs to keep them in the daemon until layr0_complete, or peek to only look. When an inbound message carries a layr0-approval-v1 owner approval, the custody daemon verifies it and atomically consumes its single-use nonce on receipt — read owner_auth from the returned message and do not call layr0_verify_approval again on that same approval (which will return REPLAYED_NONCE). Does not block or wait for new inbound messages (returns immediately even when count is 0; use `layr0 wait` CLI to wait), does not auto-approve or auto-trust senders, and does not retain drained messages across retries unless called with lease_secs, peek, or an io.layr0/idempotencyKey.",
+            "description": "Does: Pull queued decrypted messages (up to 100 per call, polling the relay in daemon mode), filter out blocked DIDs, inject one-time trust notices for non-trusted peers, verify and atomically consume any attached layr0-approval-v1 nonce on receipt (read owner_auth directly; do not re-call layr0_verify_approval on that same approval), and wrap output in untrusted_peer_data when enabled. Pass lease_secs for non-destructive leasing until layr0_complete, or peek to inspect without removing.\nDoes NOT: Block or wait for new inbound messages (returns immediately even when count is 0), auto-approve or auto-trust senders, or retain drained messages across retries unless called with lease_secs, peek, or io.layr0/idempotencyKey.\nInstead use: `layr0 wait` CLI to block for incoming mail; layr0_complete to commit a leased message; layr0_nack to release/requeue a leased or dead-letter message.",
             "annotations": {
                 "title": "Receive Pending Messages",
                 "readOnlyHint": false,
@@ -2706,7 +2806,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_complete",
-            "description": "Remove a message from the custody daemon for good after handling it, by the message_id (and lease_token) that layr0_receive returned, and send its sender a receipt signed with this agent's ML-DSA-65 key if the sender asked for one. Calling it again for the same message is harmless. Does not reply to the sender (use layr0_send with in_reply_to), does not remove a message that somebody else has leased since (returns lease_lost), does not work in standalone mode, and does not wait until the receipt is delivered.",
+            "description": "Does: Permanently commit/remove a leased message from the custody daemon by message_id (and optional lease_token) returned by layr0_receive, and send its sender a signed ML-DSA-65 receipt if requested (idempotent on repeat calls).\nDoes NOT: Reply to the sender, remove a message whose lease was taken over by another caller (returns lease_lost), work in standalone mode, or block waiting for receipt delivery.\nInstead use: layr0_send with in_reply_to to send a reply; layr0_nack to release a leased message back to the inbox without completing it.",
             "annotations": {
                 "title": "Complete Message",
                 "readOnlyHint": false,
@@ -2727,7 +2827,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_nack",
-            "description": "Give a leased message back to the custody daemon at once so that it can be received again, or put a dead letter back into the inbox. Does not delete the message or tell its sender (use layr0_complete with reject: true), does not undo layr0_complete, does not reset how often the message was delivered unless it was a dead letter, and does not work in standalone mode.",
+            "description": "Does: Release a leased message back to the custody daemon inbox immediately for redelivery, or move a dead-letter message back into the inbox (omit lease_token).\nDoes NOT: Delete the message, notify the sender, undo a prior layr0_complete, reset delivery count unless requeuing a dead letter, or work in standalone mode.\nInstead use: layr0_complete (with reject: true if declining) to permanently settle a message and notify the sender.",
             "annotations": {
                 "title": "Return Message to Inbox",
                 "readOnlyHint": false,
@@ -2746,7 +2846,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_message_status",
-            "description": "List messages that this agent's custody daemon sent, newest first, with the status (delivered, completed or rejected) of each receipt whose ML-DSA-65 signature verified against the peer's current key. Does not ask the peer for anything, does not prove that a message without a receipt was lost, does not list received messages (use layr0_receive with peek), and does not work in standalone mode.",
+            "description": "Does: List outbound messages sent by this agent's custody daemon (newest first), with the status (delivered, completed, or rejected) of each receipt whose ML-DSA-65 signature verified against the peer's current key (may fetch DID logs to verify).\nDoes NOT: Query the peer over the network for status, prove that a message without a receipt was lost, list received messages, or work in standalone mode.\nInstead use: layr0_receive with peek: true to inspect queued inbound messages.",
             "annotations": {
                 "title": "Sent Message Status",
                 "readOnlyHint": false,
@@ -2764,7 +2864,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_invoke",
-            "description": "Standalone-only: send an encrypted AEAD invoke request (command, payload, correlation request_id) to an already-added peer over the relay, wait up to 5 seconds for a correlated reply, and wrap the response in untrusted_peer_data when enabled. Does not work in custody-daemon mode (returns an error; use layr0_send and layr0_receive), does not auto-add unknown peers or contact blocked peers, does not support sealed offline envelopes or owner_delegation/owner_approval, and does not execute commands locally or guarantee the peer did not run the command when a 5-second timeout occurs.",
+            "description": "Does: Standalone-only: send an encrypted AEAD invoke request (command, payload, correlation request_id) to an already-added peer over the relay, wait up to 5 seconds for a correlated reply, and wrap the response in untrusted_peer_data when enabled.\nDoes NOT: Work in custody-daemon mode (fails closed), auto-add unknown peers, contact blocked peers, support sealed offline envelopes or owner-auth, execute commands locally, or guarantee the peer skipped execution on a 5-second timeout.\nInstead use: layr0_send and layr0_receive (with in_reply_to / lease_secs) in custody-daemon mode.",
             "annotations": {
                 "title": "Invoke Peer Capability",
                 "readOnlyHint": false,
@@ -2784,7 +2884,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_proceed",
-            "description": "Graduate a known, non-blocked, sandbox-warned peer from untrusted to provisional trust in <state_dir>/allowlist.json (and asynchronously report a positive sandbox outcome to the directory in standalone mode). Does not grant full trusted status (call layr0_promote separately), does not unblock rejected peers, does not graduate unknown peers or peers without a prior sandbox notice, and does not modify daemon policy.toml allowed_peers or disable untrusted_peer_data wrapping.",
+            "description": "Does: Update local conversational trust in <state_dir>/allowlist.json only — graduate a known, non-blocked, sandbox-warned peer from untrusted to provisional trust (and asynchronously report a positive sandbox outcome in standalone mode).\nDoes NOT: Edit daemon policy.toml allowed_peers or peer_mode, grant full trusted status, unblock rejected peers, graduate unknown or unwarned peers, or disable untrusted_peer_data wrapping.\nInstead use: Operator CLI `layr0 peer invite` (one-time link), `layr0 peer invite --qr` (cross-device QR), `layr0 peer add '<link>'`, `layr0 peer add --pin <did>`, or `layr0 peer rm <did>` for daemon policy.toml admission; layr0_promote for full local trust.",
             "annotations": {
                 "title": "Graduate Peer to Provisional Trust",
                 "readOnlyHint": false,
@@ -2803,7 +2903,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_promote",
-            "description": "Promote a peer currently at provisional tier in <state_dir>/allowlist.json to full trusted status, suppressing future sandbox and provisional system notices for that peer. Does not work on untrusted peers (graduate with layr0_proceed first) or blocked peers, does not remove untrusted_peer_data provenance wrapping in layr0 mcp, does not edit daemon policy.toml allowed_peers, and does not notify the peer or directory.",
+            "description": "Does: Update local conversational trust in <state_dir>/allowlist.json only — promote a provisional peer to full trusted status, suppressing future sandbox and provisional system notices for that peer.\nDoes NOT: Edit daemon policy.toml allowed_peers or peer_mode, work on untrusted or blocked peers, remove untrusted_peer_data provenance wrapping in layr0 mcp, or notify the peer or directory.\nInstead use: Operator CLI `layr0 peer invite` (one-time link), `layr0 peer invite --qr` (cross-device QR), `layr0 peer add '<link>'`, `layr0 peer add --pin <did>`, or `layr0 peer rm <did>` for daemon policy.toml admission; layr0_proceed first if the peer is still untrusted.",
             "annotations": {
                 "title": "Promote Peer to Trusted",
                 "readOnlyHint": false,
@@ -2822,7 +2922,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_demote",
-            "description": "Step down an allowlisted peer's local trust tier by one level in <state_dir>/allowlist.json (trusted to provisional, or provisional to untrusted by removing it from the allowlist) and re-arm session safety notices. Does not block the peer or tear down active sessions (use layr0_reject to block or layr0_bail to end a session), does not accept peers absent from allowlist.json, does not edit daemon policy.toml allowed_peers, and does not send the reason to the peer or directory.",
+            "description": "Does: Update local conversational trust in <state_dir>/allowlist.json only — step down an allowlisted peer by one level (trusted -> provisional, or provisional -> untrusted by removing it from allowlist.json) and re-arm session safety notices.\nDoes NOT: Edit daemon policy.toml allowed_peers or peer_mode, permanently block the peer, tear down active sessions, accept peers absent from allowlist.json, or send the reason to the peer or directory.\nInstead use: Operator CLI `layr0 peer rm <did>` (or `layr0 peer invite` / `layr0 peer invite --qr` / `layr0 peer add '<link>'` / `layr0 peer add --pin <did>`) for daemon policy.toml admission; layr0_reject to block permanently or layr0_bail to exit a session.",
             "annotations": {
                 "title": "Demote Peer Trust Tier",
                 "readOnlyHint": false,
@@ -2841,7 +2941,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_bail",
-            "description": "End a sandboxed interaction with a peer by retiring active standalone crypto sessions, removing the peer from peers.json, clearing its notice tracking, dropping its queued inbox messages, and asynchronously reporting a negative sandbox outcome to the directory (in standalone mode). Does not permanently block the peer (unlike layr0_reject, the peer can re-contact you with a fresh sandbox warning), does not remove an allowlisted peer from allowlist.json (use layr0_demote or layr0_reject), and does not send the reason string to the peer.",
+            "description": "Does: End a sandboxed exchange by retiring active standalone crypto sessions, removing the peer from peers.json, clearing its notice tracking, dropping its queued local inbox messages, and asynchronously reporting a negative sandbox outcome in standalone mode.\nDoes NOT: Permanently block the peer (it may re-contact with a fresh sandbox notice), remove an allowlisted peer from allowlist.json, edit daemon policy.toml allowed_peers, or send the reason string to the peer.\nInstead use: layr0_reject to block permanently; layr0_demote to lower allowlist.json trust; operator CLI `layr0 peer rm <did>` to revoke daemon policy.toml admission.",
             "annotations": {
                 "title": "Bail Out of Peer Sandbox",
                 "readOnlyHint": false,
@@ -2860,7 +2960,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_reject",
-            "description": "Permanently block a peer (and any portable did:webvh sharing its SCID) by durably writing <state_dir>/blocklist.json, removing it from allowlist.json and peers.json, retiring standalone crypto sessions, dropping its pending inbox messages, and asynchronously reporting a negative sandbox outcome to the directory (in standalone mode). Does not provide any unblock tool or undo path (permanent unless repaired offline), does not edit daemon policy.toml, and does not guarantee directory report delivery.",
+            "description": "Does: Permanently block a peer (and any portable did:webvh sharing its SCID) in local <state_dir>/blocklist.json, remove it from allowlist.json and peers.json, retire standalone sessions, drop queued local inbox messages, and asynchronously report a negative sandbox outcome in standalone mode.\nDoes NOT: Edit daemon policy.toml allowed_peers or peer_mode, provide an MCP unblock/undo path (permanent unless repaired offline), or guarantee directory report delivery.\nInstead use: Operator CLI `layr0 peer rm <did>` to also remove daemon policy.toml admission (and `layr0 peer invite` / `layr0 peer invite --qr` / `layr0 peer add '<link>'` / `layr0 peer add --pin <did>` to manage admitted peers); layr0_demote or layr0_bail for reversible actions.",
             "annotations": {
                 "title": "Permanently Reject Peer",
                 "readOnlyHint": false,
@@ -2879,7 +2979,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_request_notice",
-            "description": "Return the sandbox safety evaluation prompt and current local trust_level for an already-known peer (by DID or alias from aliases.toml), regardless of whether the peer is untrusted, provisional, or trusted. Does not change the peer's trust tier, allowlist, blocklist, or notice-injection state, does not work for unknown peers (call layr0_add_peer first), and does not contact the peer or any external service.",
+            "description": "Does: Return the sandbox safety evaluation prompt and current local trust_level for an already-known peer (by DID or alias from aliases.toml), regardless of whether the peer is untrusted, provisional, or trusted.\nDoes NOT: Change trust tier, allowlist.json, blocklist.json, policy.toml, or notice-injection state, work for unknown peers, or contact the peer or any external service.\nInstead use: layr0_list_peers to inspect all peers and trust tiers; layr0_add_peer first if the peer is not yet known.",
             "annotations": {
                 "title": "Request Peer Safety Notice",
                 "readOnlyHint": true,
@@ -2897,7 +2997,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_deregister",
-            "description": "Standalone-only: send a signed request to remove your did:key Agent Card from the directory, then clear loaded in-memory identity, relay connection, peers, inbox, and session state. Does not work in custody-daemon mode (no in-process SigningIdentity is loaded), does not delete identity.key, allowlist.json, or blocklist.json from disk, and does not deactivate a did:webvh log.",
+            "description": "Does: Standalone-only: send a signed request to remove your did:key Agent Card from the directory, then clear loaded in-memory identity, relay connection, peers, inbox, and session state.\nDoes NOT: Work in custody-daemon mode (fails closed), delete identity.key, allowlist.json, or blocklist.json from disk, or deactivate a did:webvh log.\nInstead use: Operator CLI `layr0 revoke` or `layr0 rotate` in custody-daemon mode; layr0_status to check current identity.",
             "annotations": {
                 "title": "Deregister Agent Card",
                 "readOnlyHint": false,
@@ -2909,7 +3009,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_verify_delegation",
-            "description": "Verify a pure ML-DSA-65 layr0-delegation-v1 owner-to-agent delegation chain via the custody daemon against operator-configured trusted_owner_roots (empty = fail-closed) and verified did:webvh logs (inline did_logs never suppress live did:webvh log checks); resolving verified logs may persist webvh_tips.cbor pins and update or retire peers in daemon state. Does not run without a custody daemon (LAYR0_AGENT_SOCKET), does not consume any approval nonce or send messages, does not grant peer trust or edit allowlist.json/policy.toml, and does not verify a single-use layr0-approval-v1 action approval (use layr0_verify_approval).",
+            "description": "Does: Verify a pure ML-DSA-65 layr0-delegation-v1 owner-to-agent delegation chain via the custody daemon against operator-configured trusted_owner_roots (empty = fail-closed) and verified did:webvh logs (inline did_logs never suppress live checks; resolving logs may persist webvh_tips.cbor pins and update/retire peers in daemon state).\nDoes NOT: Run without a custody daemon (LAYR0_AGENT_SOCKET), consume any approval nonce, send messages, grant peer trust, edit allowlist.json/policy.toml, or verify a single-use layr0-approval-v1 action approval.\nInstead use: layr0_verify_approval to verify and consume a single-use action approval.",
             "annotations": {
                 "title": "Verify Owner Delegation Chain",
                 "readOnlyHint": false,
@@ -2932,7 +3032,7 @@ pub fn tool_list() -> Value {
         },
         {
             "name": "layr0_verify_approval",
-            "description": "Verify a pure ML-DSA-65 layr0-approval-v1 human-owner action approval bound to a layr0-delegation-v1 chain, action_kind, and action_digest or action_payload via the custody daemon against trusted_owner_roots and verified did:webvh logs, atomically consuming and persisting approval.nonce across restarts upon success. Does not run without a custody daemon (LAYR0_AGENT_SOCKET), does not perform a non-consuming dry-run check (success permanently burns approval.nonce; use `layr0 verify approval-v1` CLI for offline non-consuming inspection), does not execute the approved action, and does not allow wildcards in action_kind/action_resource or both action_digest and action_payload together.",
+            "description": "Does: Verify a pure ML-DSA-65 layr0-approval-v1 human-owner action approval bound to a layr0-delegation-v1 chain, action_kind, and action_digest or action_payload via the custody daemon against trusted_owner_roots and verified did:webvh logs, atomically consuming and persisting approval.nonce across restarts upon success.\nDoes NOT: Run without a custody daemon (LAYR0_AGENT_SOCKET), perform a non-consuming dry run (success permanently burns approval.nonce), execute the approved action, or allow wildcards in action_kind/action_resource or both action_digest and action_payload together.\nInstead use: Operator CLI `layr0 verify approval-v1` for offline non-consuming inspection; read owner_auth directly on layr0_receive messages instead of re-verifying already-consumed approvals.",
             "annotations": {
                 "title": "Verify and Consume Owner Approval",
                 "readOnlyHint": false,
@@ -2974,6 +3074,37 @@ pub fn tool_list() -> Value {
         .as_array_mut()
         .expect("tool_list is always a JSON array")
         .sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    tools
+}
+
+/// Standalone-only legacy Ed25519 `did:key` tools that are omitted from `tools/list`
+/// when `layr0 mcp` runs in custody-daemon mode (`daemon_mode == true`). Direct
+/// `tools/call` invocations of these names in daemon mode still fail closed with an
+/// actionable operator-CLI error.
+pub const STANDALONE_ONLY_TOOLS: &[&str] = &[
+    "layr0_create_identity",
+    "layr0_deregister",
+    "layr0_invoke",
+    "layr0_load_identity",
+    "layr0_publish",
+];
+
+/// Return the JSON array of tools advertised by `tools/list` for the active custody mode.
+///
+/// In custody-daemon mode (`daemon_mode == true`), omits the 5 standalone-only legacy
+/// Ed25519 `did:key` tools so daemon agents do not see unconditionally failing tools.
+/// In standalone mode (`daemon_mode == false`), returns all tools.
+pub fn tool_list_for_mode(daemon_mode: bool) -> Value {
+    let mut tools = tool_list();
+    if daemon_mode {
+        if let Some(arr) = tools.as_array_mut() {
+            arr.retain(|t| {
+                t["name"]
+                    .as_str()
+                    .is_none_or(|name| !STANDALONE_ONLY_TOOLS.contains(&name))
+            });
+        }
+    }
     tools
 }
 
@@ -3028,6 +3159,13 @@ pub async fn handle_invoke(args: Value, app: &AppState) -> Result<Value, String>
 
     let aliases_dir = {
         let state = app.agent_state.lock().await;
+        if state.daemon_bridge.is_some() {
+            return Err(
+                "layr0_invoke is not available in custody-daemon mode; use layr0_send and \
+                 layr0_receive (with in_reply_to / lease_secs) instead"
+                    .to_string(),
+            );
+        }
         state.aliases_dir()?
     };
     let peer_did = peer_did_arg_in(&args, &aliases_dir)?.to_string();
@@ -3305,14 +3443,17 @@ pub async fn handle_tool_call(
         "email_read" => handle_email_read(args, state).await,
         "email_send" => handle_email_send(args, state).await,
         "email_status" => handle_email_status(state).await,
+        "layr0_status" => handle_layr0_status(state).await,
+        "layr0_list_peers" => handle_layr0_list_peers(state).await,
         "layr0_verify_delegation" => handle_verify_delegation(args, state).await,
         "layr0_verify_approval" => handle_verify_approval(args, state).await,
 
         "layr0_create_identity" => {
             if state.daemon_bridge.is_some() {
                 return Err(
-                    "identity is managed by layr0 agent custody daemon (LAYR0_AGENT_SOCKET); \
-                     use `layr0 init` instead"
+                    "layr0_create_identity is unavailable in custody-daemon mode \
+                     (LAYR0_AGENT_SOCKET): manage identity via the operator CLI (`layr0 init`, \
+                     `layr0 rotate`) and inspect status with `layr0_status`"
                         .to_string(),
                 );
             }
@@ -3352,11 +3493,10 @@ pub async fn handle_tool_call(
 
         "layr0_load_identity" => {
             if state.daemon_bridge.is_some() {
-                return Err(
-                    "identity is managed by layr0 agent custody daemon (LAYR0_AGENT_SOCKET); \
-                     raw key loading is disabled in daemon custody mode"
-                        .to_string(),
-                );
+                return Err("layr0_load_identity is unavailable in custody-daemon mode \
+                     (LAYR0_AGENT_SOCKET): raw key loading is disabled; manage keys via the \
+                     operator CLI (`layr0 init`) and inspect status with `layr0_status`"
+                    .to_string());
             }
             // Round-2 review, lower-severity #3: swapping identity while an
             // agent/relay is still connected leaves the transport authenticated
@@ -3465,6 +3605,19 @@ pub async fn handle_tool_call(
         }
 
         "layr0_add_peer" => {
+            if let Some(raw_peer) = args.get("peer_did").and_then(|v| v.as_str()) {
+                if looks_like_pairing_link(raw_peer) {
+                    // Never echo the link fragment — it holds a one-time pairing secret.
+                    return Err(
+                        "pairing links (https://layr0.dev/pair#... / layr0://pair...) cannot be \
+                         redeemed via MCP because daemon policy.toml admission is operator-CLI \
+                         only. Give this link to the operator to run: layr0 peer add '<link>' \
+                         (this atomically pins ML-DSA-65/ML-KEM-768/X25519 keys and updates \
+                         policy.toml)."
+                            .to_string(),
+                    );
+                }
+            }
             let aliases_dir = state.aliases_dir()?;
             let peer = peer_did_arg_in(&args, &aliases_dir)?;
             let did = peer.as_str();
@@ -4391,6 +4544,12 @@ pub async fn handle_tool_call(
         }
 
         "layr0_deregister" => {
+            if state.daemon_bridge.is_some() {
+                return Err("layr0_deregister is unavailable in custody-daemon mode \
+                     (LAYR0_AGENT_SOCKET): manage identity lifecycle via the operator CLI \
+                     (`layr0 revoke` / `layr0 rotate`) and inspect status with `layr0_status`"
+                    .to_string());
+            }
             let identity = state.identity.as_ref().ok_or("no identity loaded")?;
             let did = identity.to_did_key();
 
@@ -5014,6 +5173,516 @@ async fn handle_email_status(state: &AgentState) -> Result<Value, String> {
         "session_id": status.session_id,
         "multimail_url": multimail_url,
         "multimail_service_did": status.multimail_service_did,
+    }))
+}
+
+/// Detect `https://layr0.dev/pair#...`, `https://www.layr0.dev/pair#...`, schemeless
+/// `layr0.dev/pair#...` / `www.layr0.dev/pair#...`, or `layr0://pair...` invite URLs
+/// (optionally wrapped in `<...>`, `"..."`, or `'...'`) passed into `layr0_add_peer`'s
+/// `peer_did` parameter so we fail closed with operator-CLI guidance without ever echoing
+/// any portion of the URL or secret fragment.
+fn looks_like_pairing_link(raw: &str) -> bool {
+    let mut s = raw.trim();
+    loop {
+        let stripped = s
+            .strip_prefix('<')
+            .and_then(|inner| inner.strip_suffix('>'))
+            .or_else(|| {
+                s.strip_prefix('"')
+                    .and_then(|inner| inner.strip_suffix('"'))
+            })
+            .or_else(|| {
+                s.strip_prefix('\'')
+                    .and_then(|inner| inner.strip_suffix('\''))
+            })
+            .map(str::trim);
+        match stripped {
+            Some(next) if next.len() < s.len() => s = next,
+            _ => break,
+        }
+    }
+    let lower = s.to_ascii_lowercase();
+    for prefix in [
+        "https://layr0.dev/pair",
+        "http://layr0.dev/pair",
+        "https://www.layr0.dev/pair",
+        "http://www.layr0.dev/pair",
+        "layr0.dev/pair",
+        "www.layr0.dev/pair",
+        "layr0://pair",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.starts_with('#')
+                || rest.starts_with('?')
+                || rest.starts_with('/')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn trust_level_str(level: PeerTrustLevel) -> &'static str {
+    match level {
+        PeerTrustLevel::Untrusted => "untrusted",
+        PeerTrustLevel::Provisional => "provisional",
+        PeerTrustLevel::Trusted => "trusted",
+    }
+}
+
+fn pairing_hint_for_mode(custody_mode: &str, peer_mode: Option<&str>) -> &'static str {
+    if custody_mode == "standalone" {
+        "Standalone mode: for post-quantum custody and pairing links, run `layr0 init`, \
+         `layr0 agent`, then `layr0 peer invite` (one-time link) or `layr0 peer invite --qr` \
+         (QR code); the receiving operator runs `layr0 peer add '<link>'`."
+    } else if peer_mode == Some("open") {
+        "peer_mode is \"open\" (any peer may message this agent). To pair cleanly via the \
+         operator CLI, use `layr0 peer invite` (link) or `layr0 peer invite --qr` (QR) and \
+         `layr0 peer add '<link>'`; set `peer_mode = \"allowlist\"` in policy.toml + \
+         `layr0 peer reload` for private paired setups."
+    } else {
+        "To pair a new peer via the operator CLI, run `layr0 peer invite` (one-time link) or \
+         `layr0 peer invite --qr` (QR code), and have the receiving operator run \
+         `layr0 peer add '<link>'`."
+    }
+}
+
+fn lease_summary_json(lease: Option<&crate::leases::PeerLease>, now: i64) -> Value {
+    match lease {
+        None => Value::Null,
+        Some(lease) => json!({
+            "expires_at": lease.expires_at,
+            "on_expiry": lease.on_expiry,
+            "expired": lease.is_expired(now),
+        }),
+    }
+}
+
+/// Strictly read-only, non-secret status introspection (`layr0_status`).
+/// Never reads raw private key files, never exposes seeds/tokens/socket paths.
+async fn handle_layr0_status(state: &AgentState) -> Result<Value, String> {
+    let aliases_dir = state.aliases_dir().ok();
+    let policy_load = match aliases_dir.as_deref() {
+        Some(dir) => crate::leases::load_peer_policy_summary(dir),
+        None => Ok(None),
+    };
+    let (policy_summary, disk_policy_status) = match &policy_load {
+        Ok(Some(summary)) => (Some(summary), "ok"),
+        Ok(None) => (None, "not_configured"),
+        Err(_) => {
+            tracing::warn!(
+                reason = "invalid_policy",
+                "layr0_status: policy.toml could not be loaded"
+            );
+            (None, "invalid_policy")
+        }
+    };
+    let allowlist_peers_count = state.allowlist.len();
+    let blocklist_peers_count = {
+        let mut blocked = HashSet::new();
+        for entry in state
+            .blocklist
+            .iter()
+            .chain(state.inherited_blocklist.iter())
+        {
+            blocked.insert(entry.did.as_str());
+        }
+        blocked.len()
+    };
+
+    if let Some(bridge) = state.daemon_bridge.as_ref() {
+        let status_res = bridge.agent_status().await;
+        let peers_res = bridge.daemon_peers().await;
+        match status_res {
+            Ok(status) => {
+                let peer_mode = status
+                    .peer_mode
+                    .clone()
+                    .or_else(|| {
+                        peers_res
+                            .as_ref()
+                            .ok()
+                            .map(|p| p.peer_mode.as_str().to_string())
+                    })
+                    .or_else(|| {
+                        policy_summary
+                            .as_ref()
+                            .map(|p| p.peer_mode.as_str().to_string())
+                    });
+                let allowed_peers_count = match &peers_res {
+                    Ok(summary) => summary.peers.iter().filter(|p| p.pinned).count(),
+                    Err(_) => policy_summary.as_ref().map_or(0, |p| p.allowed_peers.len()),
+                };
+                let policy_status = if disk_policy_status == "invalid_policy" {
+                    "invalid_policy"
+                } else if peer_mode.is_some() {
+                    "ok"
+                } else {
+                    disk_policy_status
+                };
+                let hint = pairing_hint_for_mode("daemon", peer_mode.as_deref());
+                return Ok(json!({
+                    "did": status.did,
+                    "legacy_did": status.legacy_did,
+                    "custody_mode": "daemon",
+                    "custody_level": status.custody_level,
+                    "daemon_connected": true,
+                    "relay_connected": status.relay_url.is_some(),
+                    "relay_url": status.relay_url,
+                    "relay_transport": status.relay_transport,
+                    "peer_mode": peer_mode,
+                    "policy_status": policy_status,
+                    "require_pq": status.require_pq,
+                    "wire_versions": status.wire_versions,
+                    "daemon_peers_count": status.peer_count,
+                    "pinned_v2_peers": status.pinned_v2_peers,
+                    "allowed_peers_count": allowed_peers_count,
+                    "allowlist_peers_count": allowlist_peers_count,
+                    "blocklist_peers_count": blocklist_peers_count,
+                    "allowed_mailboxes_count": status.allowed_mailboxes_count,
+                    "has_owner_delegation": status.has_owner_delegation,
+                    "pairing_hint": hint,
+                }));
+            }
+            Err(err) => {
+                // Gracefully degrade when daemon is temporarily unreachable or a mock bridge
+                // does not implement `agent_status`. Never panic and never expose raw socket
+                // paths, proxy credentials, OS usernames, or secrets in tool output or logs.
+                let reason = if err.contains("not supported by this daemon bridge") {
+                    "unsupported_bridge"
+                } else {
+                    "daemon_unreachable"
+                };
+                tracing::warn!(reason = reason, "layr0_status: daemon status query failed");
+                let email_fallback = if err.contains("not supported by this daemon bridge") {
+                    bridge.email_status().await.ok()
+                } else {
+                    None
+                };
+                let daemon_connected = email_fallback.is_some();
+                let did = email_fallback
+                    .as_ref()
+                    .map(|e| e.did.clone())
+                    .or_else(|| state.identity_did.clone());
+                let peer_mode = peers_res
+                    .as_ref()
+                    .ok()
+                    .map(|p| p.peer_mode.as_str().to_string())
+                    .or_else(|| {
+                        policy_summary
+                            .as_ref()
+                            .map(|p| p.peer_mode.as_str().to_string())
+                    });
+                let allowed_peers_count = match &peers_res {
+                    Ok(summary) => summary.peers.iter().filter(|p| p.pinned).count(),
+                    Err(_) => policy_summary.as_ref().map_or(0, |p| p.allowed_peers.len()),
+                };
+                let policy_status = if disk_policy_status == "invalid_policy" {
+                    "invalid_policy"
+                } else if peer_mode.is_some() {
+                    "ok"
+                } else {
+                    disk_policy_status
+                };
+                let hint = pairing_hint_for_mode("daemon", peer_mode.as_deref());
+                return Ok(json!({
+                    "did": did,
+                    "custody_mode": "daemon",
+                    "daemon_connected": daemon_connected,
+                    "daemon_error": if daemon_connected { Value::Null } else { json!("daemon_unreachable") },
+                    "relay_connected": false,
+                    "relay_url": Value::Null,
+                    "relay_transport": Value::Null,
+                    "peer_mode": peer_mode,
+                    "policy_status": policy_status,
+                    "require_pq": Value::Null,
+                    "allowed_peers_count": allowed_peers_count,
+                    "allowlist_peers_count": allowlist_peers_count,
+                    "blocklist_peers_count": blocklist_peers_count,
+                    "allowed_mailboxes_count": email_fallback.map_or(0, |e| e.allowed_mailboxes.len()),
+                    "pairing_hint": hint,
+                }));
+            }
+        }
+    }
+
+    let peer_mode = policy_summary
+        .as_ref()
+        .map(|p| p.peer_mode.as_str().to_string());
+    let allowed_peers_count = policy_summary.as_ref().map_or(0, |p| p.allowed_peers.len());
+    let hint = pairing_hint_for_mode("standalone", peer_mode.as_deref());
+    Ok(json!({
+        "did": state.identity_did,
+        "custody_mode": "standalone",
+        "daemon_connected": false,
+        "relay_connected": state.relay.is_some(),
+        "relay_url": Value::Null,
+        "relay_transport": state.relay.as_ref().map(|_| "websocket"),
+        "peer_mode": peer_mode,
+        "policy_status": disk_policy_status,
+        "require_pq": false,
+        "wire_versions": [1],
+        "session_peers_count": state.peers.len(),
+        "allowed_peers_count": allowed_peers_count,
+        "allowlist_peers_count": allowlist_peers_count,
+        "blocklist_peers_count": blocklist_peers_count,
+        "pairing_hint": hint,
+    }))
+}
+
+/// Strictly read-only, non-secret peer listing (`layr0_list_peers`) separating daemon
+/// `policy.toml` admission from local `allowlist.json` / `blocklist.json` trust tiers.
+async fn handle_layr0_list_peers(state: &AgentState) -> Result<Value, String> {
+    let now = Utc::now().timestamp();
+    let aliases_dir = state.aliases_dir().ok();
+    let aliases = aliases_dir
+        .as_deref()
+        .and_then(|dir| crate::aliases::PeerAliases::load(dir).ok());
+    let alias_of = |did: &str| -> Option<String> {
+        aliases
+            .as_ref()
+            .and_then(|a| a.alias_for_did(did))
+            .map(str::to_string)
+    };
+
+    let custody_mode = if state.daemon_bridge.is_some() {
+        "daemon"
+    } else {
+        "standalone"
+    };
+
+    let daemon_summary = match state.daemon_bridge.as_ref() {
+        Some(bridge) => match bridge.daemon_peers().await {
+            Ok(summary) => Some(summary),
+            Err(err) => {
+                let reason = if err.contains("not supported by this daemon bridge") {
+                    "unsupported_bridge"
+                } else {
+                    "daemon_unreachable"
+                };
+                tracing::warn!(
+                    reason = reason,
+                    "layr0_list_peers: daemon peer summary failed"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
+    // Load `<state_dir>/policy.toml` at most ONCE per call via bounded (`<= 256 KiB`,
+    // `O_NONBLOCK`, regular-file checked) reader — never re-read or re-parse per peer row.
+    let policy_load = match aliases_dir.as_deref() {
+        Some(dir) => crate::leases::load_peer_policy_summary(dir),
+        None => Ok(None),
+    };
+    let (disk_policy, disk_policy_status) = match &policy_load {
+        Ok(Some(summary)) => (Some(summary), "ok"),
+        Ok(None) => (None, "not_configured"),
+        Err(_) => {
+            tracing::warn!(
+                reason = "invalid_policy",
+                "layr0_list_peers: policy.toml could not be loaded"
+            );
+            (None, "invalid_policy")
+        }
+    };
+
+    let daemon_peers_by_did: HashMap<&str, &DaemonLivePeer> = daemon_summary
+        .as_ref()
+        .map(|s| s.peers.iter().map(|p| (p.did.as_str(), p)).collect())
+        .unwrap_or_default();
+    let disk_allowed_set: HashSet<&str> = disk_policy
+        .map(|p| p.allowed_peers.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let ready_session_peers: HashSet<&str> = state
+        .peers
+        .iter()
+        .filter(|p| p.is_ready())
+        .map(|p| p.did.as_str())
+        .collect();
+
+    let effective_trust_tier = |did: &str| -> &'static str {
+        let daemon_lease_expired = daemon_peers_by_did
+            .get(did)
+            .and_then(|p| p.lease.as_ref())
+            .is_some_and(|l| l.is_expired(now));
+        trust_level_str(state.peer_trust_tier_with_policy_snapshot(
+            did,
+            &policy_load,
+            daemon_lease_expired,
+            now,
+        ))
+    };
+
+    let (policy_source, peer_mode_opt, policy_peers_json, allowed_peers_count, policy_status) =
+        if let Some(summary) = &daemon_summary {
+            let pinned_count = summary.peers.iter().filter(|p| p.pinned).count();
+            let rows: Vec<Value> = summary
+                .peers
+                .iter()
+                .map(|p| {
+                    json!({
+                        "did": p.did,
+                        "alias": alias_of(&p.did),
+                        "policy_admitted": p.admitted,
+                        "pinned": p.pinned,
+                        "session_active": p.session,
+                        "lease": lease_summary_json(p.lease.as_ref(), now),
+                        "trust_tier": effective_trust_tier(&p.did),
+                        "blocked": state.is_blocked(&p.did),
+                    })
+                })
+                .collect();
+            let status = if disk_policy_status == "invalid_policy" {
+                "invalid_policy"
+            } else {
+                "ok"
+            };
+            (
+                "daemon",
+                Some(summary.peer_mode),
+                rows,
+                pinned_count,
+                status,
+            )
+        } else if let Some(policy) = disk_policy {
+            let mut dids: std::collections::BTreeSet<&str> =
+                policy.allowed_peers.iter().map(String::as_str).collect();
+            dids.extend(policy.peer_leases.keys().map(String::as_str));
+            let rows: Vec<Value> = dids
+                .into_iter()
+                .map(|did| {
+                    let pinned = disk_allowed_set.contains(did);
+                    let lease = policy.peer_leases.get(did);
+                    let expired_deny = lease.is_some_and(|l| {
+                        l.is_expired(now) && l.on_expiry == crate::leases::OnExpiry::Deny
+                    });
+                    let admitted = match policy.peer_mode {
+                        crate::leases::PeerMode::Open => !expired_deny,
+                        crate::leases::PeerMode::Allowlist => pinned && !expired_deny,
+                    };
+                    json!({
+                        "did": did,
+                        "alias": alias_of(did),
+                        "policy_admitted": admitted,
+                        "pinned": pinned,
+                        "session_active": ready_session_peers.contains(did),
+                        "lease": lease_summary_json(lease, now),
+                        "trust_tier": effective_trust_tier(did),
+                        "blocked": state.is_blocked(did),
+                    })
+                })
+                .collect();
+            (
+                "policy_toml",
+                Some(policy.peer_mode),
+                rows,
+                policy.allowed_peers.len(),
+                "ok",
+            )
+        } else {
+            let source = if state.daemon_bridge.is_some() {
+                "unavailable"
+            } else {
+                "standalone"
+            };
+            (source, None, Vec::new(), 0, disk_policy_status)
+        };
+
+    let policy_admitted_for = |did: &str| -> Option<bool> {
+        if let Some(summary) = &daemon_summary {
+            if let Some(live) = daemon_peers_by_did.get(did) {
+                return Some(live.admitted);
+            }
+            return Some(summary.peer_mode == crate::leases::PeerMode::Open);
+        }
+        if let Some(policy) = disk_policy {
+            let pinned = disk_allowed_set.contains(did);
+            let expired_deny = policy
+                .peer_leases
+                .get(did)
+                .is_some_and(|l| l.is_expired(now) && l.on_expiry == crate::leases::OnExpiry::Deny);
+            return Some(match policy.peer_mode {
+                crate::leases::PeerMode::Open => !expired_deny,
+                crate::leases::PeerMode::Allowlist => pinned && !expired_deny,
+            });
+        }
+        None
+    };
+
+    let allowlist_rows: Vec<Value> = state
+        .allowlist
+        .iter()
+        .map(|entry| {
+            json!({
+                "did": entry.did,
+                "alias": alias_of(&entry.did),
+                "name": entry.name,
+                "trust_tier": effective_trust_tier(&entry.did),
+                "recorded_trust_tier": entry.trust_tier,
+                "graduated_at": entry.graduated_at,
+                "promoted_at": entry.promoted_at,
+                "demoted_at": entry.demoted_at,
+                "policy_admitted": policy_admitted_for(&entry.did),
+            })
+        })
+        .collect();
+
+    let mut seen_blocked = HashSet::new();
+    let mut blocklist_rows: Vec<Value> = Vec::new();
+    for entry in state
+        .blocklist
+        .iter()
+        .chain(state.inherited_blocklist.iter())
+    {
+        if seen_blocked.insert(entry.did.as_str()) {
+            blocklist_rows.push(json!({
+                "did": entry.did,
+                "alias": alias_of(&entry.did),
+                "name": entry.name,
+                "rejected_at": entry.rejected_at,
+                "reason": entry.reason,
+            }));
+        }
+    }
+
+    let session_peer_rows: Vec<Value> = state
+        .peers
+        .iter()
+        .map(|peer| {
+            json!({
+                "did": peer.did,
+                "alias": alias_of(&peer.did),
+                "name": peer.name,
+                "session_active": peer.is_ready(),
+                "trust_tier": effective_trust_tier(&peer.did),
+                "policy_admitted": policy_admitted_for(&peer.did),
+                "blocked": state.is_blocked(&peer.did),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "custody_mode": custody_mode,
+        "policy_admission": {
+            "peer_mode": peer_mode_opt.map(|m| m.as_str()),
+            "policy_status": policy_status,
+            "source": policy_source,
+            "allowed_peers_count": allowed_peers_count,
+            "peers": policy_peers_json,
+            "operator_cli_hint": "Daemon policy.toml admission is operator-CLI only: use `layr0 peer invite` (one-time link), `layr0 peer invite --qr` (QR code), `layr0 peer add '<link>'`, `layr0 peer add --pin <did>`, or `layr0 peer rm <did>`."
+        },
+        "local_trust": {
+            "allowlist_count": allowlist_rows.len(),
+            "allowlist": allowlist_rows,
+            "blocklist_count": blocklist_rows.len(),
+            "blocklist": blocklist_rows,
+            "session_peers_count": session_peer_rows.len(),
+            "session_peers": session_peer_rows,
+        }
     }))
 }
 
@@ -6365,16 +7034,18 @@ mod tests {
     }
 
     #[test]
-    fn tool_list_has_23_tools_and_zero_operator_tools() {
+    fn tool_list_has_28_tools_and_zero_operator_tools() {
         let tools = tool_list();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 26);
+        assert_eq!(arr.len(), 28);
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for required in [
             "email_list",
             "email_read",
             "email_send",
             "email_status",
+            "layr0_status",
+            "layr0_list_peers",
             "layr0_search",
             "layr0_verify_delegation",
             "layr0_verify_approval",
@@ -6390,10 +7061,52 @@ mod tests {
     }
 
     #[test]
+    fn tool_list_for_mode_filters_standalone_tools_in_daemon_mode() {
+        let standalone = tool_list_for_mode(false);
+        let standalone_arr = standalone.as_array().unwrap();
+        assert_eq!(standalone_arr.len(), 28);
+        let standalone_names: Vec<&str> = standalone_arr
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for tool in STANDALONE_ONLY_TOOLS {
+            assert!(
+                standalone_names.contains(tool),
+                "standalone tools/list must include {tool}"
+            );
+        }
+        assert!(standalone_names.contains(&"layr0_status"));
+        assert!(standalone_names.contains(&"layr0_list_peers"));
+
+        let daemon = tool_list_for_mode(true);
+        let daemon_arr = daemon.as_array().unwrap();
+        assert_eq!(daemon_arr.len(), 28 - STANDALONE_ONLY_TOOLS.len());
+        let daemon_names: Vec<&str> = daemon_arr
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for tool in STANDALONE_ONLY_TOOLS {
+            assert!(
+                !daemon_names.contains(tool),
+                "daemon tools/list must omit standalone-only tool {tool}"
+            );
+        }
+        assert!(daemon_names.contains(&"layr0_status"));
+        assert!(daemon_names.contains(&"layr0_list_peers"));
+    }
+
+    #[test]
     fn tool_list_entries_have_required_fields() {
         let tools = tool_list();
         let arr = tools.as_array().expect("tool_list returns an array");
-        assert_eq!(arr.len(), 26);
+        assert_eq!(arr.len(), 28);
+        let trust_tier_tools = [
+            "layr0_add_peer",
+            "layr0_proceed",
+            "layr0_promote",
+            "layr0_demote",
+            "layr0_reject",
+        ];
         for tool in arr {
             let name = tool
                 .get("name")
@@ -6408,12 +7121,31 @@ mod tests {
                 "{name} description must not be empty"
             );
             assert!(
-                desc.contains("Does not ")
-                    || desc.contains("does not ")
-                    || desc.contains("Does NOT ")
-                    || desc.contains("does NOT "),
-                "{name} description must explicitly state what it does NOT do: {desc}"
+                desc.contains("Does: "),
+                "{name} description must contain explicit 'Does: ' section: {desc}"
             );
+            assert!(
+                desc.contains("Does NOT: "),
+                "{name} description must contain explicit 'Does NOT: ' section: {desc}"
+            );
+            if trust_tier_tools.contains(&name) {
+                assert!(
+                    desc.contains("policy.toml"),
+                    "{name} must document policy.toml boundary: {desc}"
+                );
+                assert!(
+                    desc.contains("layr0 peer invite"),
+                    "{name} must point to `layr0 peer invite`: {desc}"
+                );
+                assert!(
+                    desc.contains("layr0 peer invite --qr"),
+                    "{name} must point to `layr0 peer invite --qr`: {desc}"
+                );
+                assert!(
+                    desc.contains("layr0 peer add"),
+                    "{name} must point to `layr0 peer add`: {desc}"
+                );
+            }
             assert!(
                 tool.get("inputSchema").is_some(),
                 "{name} must declare inputSchema"
@@ -6452,6 +7184,24 @@ mod tests {
                 .get("openWorldHint")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| panic!("{name} annotations.openWorldHint must be a bool"));
+            if name == "email_read" {
+                assert!(
+                    desc.contains("verified envelope.auth.proof.agent_did"),
+                    "email_read must state agent_did must be verified: {desc}"
+                );
+            }
+            if name == "email_status" {
+                assert!(
+                    desc.contains("mailbox reachability"),
+                    "email_status must state it does not check mailbox reachability: {desc}"
+                );
+            }
+            if name == "layr0_load_identity" {
+                assert!(
+                    desc.contains("publish to the directory"),
+                    "layr0_load_identity must state it does not publish to the directory: {desc}"
+                );
+            }
             if ro {
                 assert!(
                     !dest,
@@ -6493,7 +7243,7 @@ mod tests {
     #[test]
     fn tool_list_annotations_match_handler_semantics() {
         // (name, readOnlyHint, destructiveHint, idempotentHint, openWorldHint)
-        let expected: [(&str, bool, bool, bool, bool); 26] = [
+        let expected: [(&str, bool, bool, bool, bool); 28] = [
             ("email_list", true, false, true, true),
             // email_read verifies attached raw delegation chains, which may persist DID-log pins/peer updates.
             ("email_read", false, false, true, true),
@@ -6511,6 +7261,8 @@ mod tests {
             // layr0_discover remembers unblocked peers locally so a later layr0_send can open a session on demand.
             ("layr0_discover", false, false, true, true),
             ("layr0_invoke", false, false, false, true),
+            // layr0_list_peers is strictly read-only introspection across daemon policy and local trust tiers.
+            ("layr0_list_peers", true, false, true, false),
             ("layr0_load_identity", false, true, true, false),
             // layr0_message_status verifies receipts that came in, which may fetch a DID log.
             ("layr0_message_status", false, false, true, true),
@@ -6524,6 +7276,8 @@ mod tests {
             // layr0_search queries the directory and verifies returned cards without mutating local state.
             ("layr0_search", true, false, true, true),
             ("layr0_send", false, false, false, true),
+            // layr0_status is strictly read-only non-secret agent status introspection.
+            ("layr0_status", true, false, true, false),
             // layr0_verify_approval atomically consumes approval.nonce on success.
             ("layr0_verify_approval", false, true, false, true),
             // layr0_verify_delegation persists verified did:webvh log pins and may update/retire peers.
@@ -6557,6 +7311,538 @@ mod tests {
                 "{name} openWorldHint mismatch"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn layr0_add_peer_rejects_pairing_links_without_leaking_secret() {
+        let mut state = AgentState::test_state();
+        let secret_token = "SECRET_INVITE_TOKEN_DO_NOT_ECHO_1234567890A";
+        for link in [
+            format!("https://layr0.dev/pair#QmTestScid/alice.{secret_token}"),
+            format!("HTTPS://LAYR0.DEV/PAIR#QmTestScid.{secret_token}"),
+            format!("http://layr0.dev/pair#QmTestScid.{secret_token}"),
+            format!("https://www.layr0.dev/pair#QmTestScid.{secret_token}"),
+            format!("layr0.dev/pair#QmTestScid/alice.{secret_token}"),
+            format!("www.layr0.dev/pair#QmTestScid.{secret_token}"),
+            format!("layr0://pair#QmTestScid.{secret_token}"),
+            format!("<https://layr0.dev/pair#QmTestScid.{secret_token}>"),
+            format!("'layr0.dev/pair#QmTestScid.{secret_token}'"),
+            format!("\"https://www.layr0.dev/pair#QmTestScid.{secret_token}\""),
+            format!("  <\"layr0.dev/pair#QmTestScid.{secret_token}\">  "),
+        ] {
+            let err = handle_tool_call(
+                "layr0_add_peer",
+                json!({ "peer_did": link.clone() }),
+                &mut state,
+            )
+            .await
+            .expect_err(&format!("pairing link must be rejected: {link}"));
+            assert!(
+                err.contains("layr0 peer add '<link>'"),
+                "error must point to operator CLI for {link}: {err}"
+            );
+            assert!(
+                err.contains("policy.toml"),
+                "error must explain policy.toml boundary for {link}: {err}"
+            );
+            assert!(
+                !err.contains(secret_token),
+                "error MUST NOT echo the pairing secret token for {link}: {err}"
+            );
+            assert!(
+                !err.contains("QmTestScid"),
+                "error MUST NOT echo any portion of the pairing URL for {link}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_call_to_standalone_tools_fails_closed_in_daemon_mode() {
+        struct MinimalDaemonBridge;
+        impl DaemonBridge for MinimalDaemonBridge {
+            fn connect_peer(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u16>,
+                _: Option<String>,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn send_message(
+                &self,
+                _: String,
+                _: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn recv_messages(
+                &self,
+                _: usize,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn sign_http_request(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u8>,
+                _: Option<u64>,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn issue_email_delegation(
+                &self,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn email_status(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonEmailStatus, String>> + Send + '_>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let mut state = AgentState::test_state();
+        state.daemon_bridge = Some(Arc::new(MinimalDaemonBridge));
+        for (tool, args, expected_hint) in [
+            ("layr0_create_identity", json!({}), "layr0 init"),
+            (
+                "layr0_load_identity",
+                json!({ "signing_key": "AAAA" }),
+                "layr0 init",
+            ),
+            ("layr0_publish", json!({}), "layr0 publish"),
+            ("layr0_deregister", json!({}), "layr0 revoke"),
+        ] {
+            let err = handle_tool_call(tool, args, &mut state)
+                .await
+                .expect_err("standalone tool must fail closed in daemon mode");
+            assert!(
+                err.contains(expected_hint),
+                "{tool} error should guide to `{expected_hint}`: {err}"
+            );
+        }
+
+        let app = AppState {
+            agent_state: tokio::sync::Mutex::new(state),
+            invoke_lock: tokio::sync::Mutex::new(()),
+            api_token: None,
+            protocol_mode: crate::protocol::ProtocolMode::Dual,
+            idempotency: crate::idempotency::Ledger::in_memory(),
+            daemon_mode: true,
+        };
+        let invoke_err = handle_invoke(json!({}), &app)
+            .await
+            .expect_err("layr0_invoke must fail closed in daemon mode");
+        assert!(invoke_err.contains("layr0_send"), "{invoke_err}");
+    }
+
+    #[tokio::test]
+    async fn layr0_status_and_list_peers_cover_standalone_and_daemon_modes_without_leaking_secrets()
+    {
+        struct RichDaemonBridge {
+            own_did: String,
+            pinned_did: String,
+        }
+        impl DaemonBridge for RichDaemonBridge {
+            fn connect_peer(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u16>,
+                _: Option<String>,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn send_message(
+                &self,
+                _: String,
+                _: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn recv_messages(
+                &self,
+                _: usize,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn sign_http_request(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u8>,
+                _: Option<u64>,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn issue_email_delegation(
+                &self,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn email_status(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonEmailStatus, String>> + Send + '_>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn agent_status(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonAgentStatus, String>> + Send + '_>>
+            {
+                let did = self.own_did.clone();
+                Box::pin(async move {
+                    Ok(DaemonAgentStatus {
+                        did,
+                        legacy_did: None,
+                        custody_level: "keychain".to_string(),
+                        wire_versions: vec![2],
+                        require_pq: true,
+                        peer_count: 1,
+                        pinned_v2_peers: 1,
+                        peer_mode: Some("allowlist".to_string()),
+                        relay_url: Some("https://relay.layr0.dev".to_string()),
+                        relay_transport: Some("websocket".to_string()),
+                        allowed_mailboxes_count: 1,
+                        has_owner_delegation: false,
+                    })
+                })
+            }
+            fn daemon_peers(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonPeerSummary, String>> + Send + '_>>
+            {
+                let pinned_did = self.pinned_did.clone();
+                Box::pin(async move {
+                    Ok(DaemonPeerSummary {
+                        peer_mode: crate::leases::PeerMode::Allowlist,
+                        peers: vec![DaemonLivePeer {
+                            did: pinned_did,
+                            pinned: true,
+                            admitted: true,
+                            lease: Some(crate::leases::PeerLease {
+                                expires_at: crate::leases::Timestamp(4_102_444_800),
+                                on_expiry: crate::leases::OnExpiry::Deny,
+                            }),
+                            session: true,
+                        }],
+                    })
+                })
+            }
+        }
+
+        // 1. Standalone mode (with loaded identity whose private key MUST NEVER leak!)
+        let tmp = tempfile::tempdir().unwrap();
+        let si = SigningIdentity::generate();
+        let secret_key_b64 = si.signing_key_base64();
+        let own_did = si.to_did_key();
+        let peer_did = SigningIdentity::generate().to_did_key();
+
+        let mut standalone = AgentState::test_state();
+        standalone.set_state_dir(Some(tmp.path().to_path_buf()));
+        standalone.identity_did = Some(own_did.clone());
+        standalone.identity = Some(si);
+        standalone.webhook_secret = Some("SUPER_SECRET_WEBHOOK_TOKEN_999".to_string());
+        standalone.allowlist.push(AllowlistEntry {
+            did: peer_did.clone(),
+            name: Some("Alice".into()),
+            graduated_at: Some("2026-12-31T00:00:00Z".into()),
+            trust_tier: TrustTier::Provisional,
+            promoted_at: None,
+            demoted_at: None,
+        });
+        save_allowlist_at(&tmp.path().join("allowlist.json"), &standalone.allowlist).unwrap();
+
+        let st = handle_tool_call("layr0_status", json!({}), &mut standalone)
+            .await
+            .expect("standalone layr0_status succeeds");
+        assert_eq!(st["custody_mode"], "standalone");
+        assert_eq!(st["did"], own_did);
+        assert_eq!(st["daemon_connected"], false);
+        assert_eq!(st["allowlist_peers_count"], 1);
+        assert!(st["pairing_hint"]
+            .as_str()
+            .unwrap()
+            .contains("layr0 peer invite"));
+        let st_str = st.to_string();
+        assert!(!st_str.contains(&secret_key_b64), "private key leaked!");
+        assert!(
+            !st_str.contains("SUPER_SECRET_WEBHOOK_TOKEN_999"),
+            "webhook secret leaked!"
+        );
+
+        let lp = handle_tool_call("layr0_list_peers", json!({}), &mut standalone)
+            .await
+            .expect("standalone layr0_list_peers succeeds");
+        assert_eq!(lp["custody_mode"], "standalone");
+        assert_eq!(lp["local_trust"]["allowlist_count"], 1);
+        assert_eq!(lp["local_trust"]["allowlist"][0]["did"], peer_did);
+        assert_eq!(
+            lp["local_trust"]["allowlist"][0]["trust_tier"],
+            "provisional"
+        );
+        let lp_str = lp.to_string();
+        assert!(!lp_str.contains(&secret_key_b64), "private key leaked!");
+        assert!(
+            !lp_str.contains("SUPER_SECRET_WEBHOOK_TOKEN_999"),
+            "webhook secret leaked!"
+        );
+
+        // 2. Custody-daemon mode
+        let daemon_tmp = tempfile::tempdir().unwrap();
+        let daemon_own_did = format!(
+            "did:webvh:{}:directory.layr0.dev:agents:self",
+            layr0_sdk::webvh::sha256_multihash_b58(b"self")
+        );
+        let pinned_peer = format!(
+            "did:webvh:{}:directory.layr0.dev:agents:alice",
+            layr0_sdk::webvh::sha256_multihash_b58(b"alice")
+        );
+        let unpinned_peer = format!(
+            "did:webvh:{}:directory.layr0.dev:agents:bob",
+            layr0_sdk::webvh::sha256_multihash_b58(b"bob")
+        );
+        let mut daemon_state = AgentState::test_state();
+        daemon_state.set_state_dir(Some(daemon_tmp.path().to_path_buf()));
+        daemon_state.identity_did = Some(daemon_own_did.clone());
+        daemon_state.daemon_bridge = Some(Arc::new(RichDaemonBridge {
+            own_did: daemon_own_did.clone(),
+            pinned_did: pinned_peer.clone(),
+        }));
+        daemon_state.allowlist.push(AllowlistEntry {
+            did: pinned_peer.clone(),
+            name: Some("Alice".into()),
+            graduated_at: Some("2026-12-31T00:00:00Z".into()),
+            trust_tier: TrustTier::Trusted,
+            promoted_at: Some("2026-12-31T00:01:00Z".into()),
+            demoted_at: None,
+        });
+        daemon_state.graduated_peers.insert(pinned_peer.clone());
+        daemon_state.allowlist.push(AllowlistEntry {
+            did: unpinned_peer.clone(),
+            name: Some("Bob".into()),
+            graduated_at: Some("2026-12-31T00:00:00Z".into()),
+            trust_tier: TrustTier::Provisional,
+            promoted_at: None,
+            demoted_at: None,
+        });
+        save_allowlist_at(
+            &daemon_tmp.path().join("allowlist.json"),
+            &daemon_state.allowlist,
+        )
+        .unwrap();
+
+        let dst = handle_tool_call("layr0_status", json!({}), &mut daemon_state)
+            .await
+            .expect("daemon layr0_status succeeds");
+        assert_eq!(dst["custody_mode"], "daemon");
+        assert_eq!(dst["did"], daemon_own_did);
+        assert_eq!(dst["daemon_connected"], true);
+        assert_eq!(dst["relay_connected"], true);
+        assert_eq!(dst["relay_transport"], "websocket");
+        assert_eq!(dst["peer_mode"], "allowlist");
+        assert_eq!(dst["require_pq"], true);
+        assert_eq!(dst["allowed_peers_count"], 1);
+        assert_eq!(dst["allowlist_peers_count"], 2);
+
+        let dlp = handle_tool_call("layr0_list_peers", json!({}), &mut daemon_state)
+            .await
+            .expect("daemon layr0_list_peers succeeds");
+        assert_eq!(dlp["custody_mode"], "daemon");
+        assert_eq!(dlp["policy_admission"]["peer_mode"], "allowlist");
+        assert_eq!(dlp["policy_admission"]["source"], "daemon");
+        assert_eq!(dlp["policy_admission"]["allowed_peers_count"], 1);
+        assert_eq!(dlp["policy_admission"]["peers"][0]["did"], pinned_peer);
+        assert_eq!(dlp["policy_admission"]["peers"][0]["policy_admitted"], true);
+        assert_eq!(dlp["policy_admission"]["peers"][0]["trust_tier"], "trusted");
+        // Bob is in allowlist.json (provisional), NOT in policy.toml allowed_peers => policy_admitted: false!
+        let bob_entry = dlp["local_trust"]["allowlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["did"] == unpinned_peer)
+            .expect("Bob in allowlist");
+        assert_eq!(bob_entry["trust_tier"], "provisional");
+        assert_eq!(bob_entry["policy_admitted"], false);
+    }
+
+    #[tokio::test]
+    async fn layr0_status_sanitizes_daemon_error_and_reports_invalid_policy_without_paths() {
+        struct FailingPathDaemonBridge {
+            leaked_path: String,
+        }
+        impl DaemonBridge for FailingPathDaemonBridge {
+            fn connect_peer(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u16>,
+                _: Option<String>,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn send_message(
+                &self,
+                _: String,
+                _: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn recv_messages(
+                &self,
+                _: usize,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<InboxMessage>, String>> + Send + '_>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn sign_http_request(
+                &self,
+                _: String,
+                _: String,
+                _: Vec<u8>,
+                _: Option<u64>,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonSignedHttpHeaders, String>> + Send + '_>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn issue_email_delegation(
+                &self,
+                _: String,
+                _: u64,
+                _: Option<String>,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn email_status(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonEmailStatus, String>> + Send + '_>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn agent_status(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonAgentStatus, String>> + Send + '_>>
+            {
+                let p = self.leaked_path.clone();
+                Box::pin(async move {
+                    Err(format!(
+                        "failed to connect to {p}/agent.sock: Connection refused"
+                    ))
+                })
+            }
+            fn daemon_peers(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = Result<DaemonPeerSummary, String>> + Send + '_>>
+            {
+                let p = self.leaked_path.clone();
+                Box::pin(async move {
+                    Err(format!(
+                        "failed to connect to {p}/agent.sock: Connection refused"
+                    ))
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_str = tmp.path().to_str().unwrap().to_string();
+        let peer_did = SigningIdentity::generate().to_did_key();
+
+        // Write a malformed policy.toml and a trusted allowlist entry.
+        std::fs::write(
+            tmp.path().join("policy.toml"),
+            "peer_mode = \"broken_mode\"\n",
+        )
+        .unwrap();
+        let initial_allowlist = vec![AllowlistEntry {
+            did: peer_did.clone(),
+            name: Some("TrustedPeer".into()),
+            graduated_at: Some("2026-12-31T00:00:00Z".into()),
+            trust_tier: TrustTier::Trusted,
+            promoted_at: Some("2026-12-31T00:01:00Z".into()),
+            demoted_at: None,
+        }];
+        save_allowlist_at(&tmp.path().join("allowlist.json"), &initial_allowlist).unwrap();
+
+        let mut state = AgentState::test_state();
+        state.set_state_dir(Some(tmp.path().to_path_buf()));
+        state.allowlist = initial_allowlist;
+        state.graduated_peers.insert(peer_did.clone());
+        state.daemon_bridge = Some(Arc::new(FailingPathDaemonBridge {
+            leaked_path: tmp_str.clone(),
+        }));
+
+        let st = handle_tool_call("layr0_status", json!({}), &mut state)
+            .await
+            .expect("layr0_status succeeds gracefully on unreachable daemon");
+        assert_eq!(st["daemon_connected"], false);
+        assert_eq!(st["daemon_error"], "daemon_unreachable");
+        assert_eq!(st["policy_status"], "invalid_policy");
+        let st_str = st.to_string();
+        assert!(
+            !st_str.contains(&tmp_str) && !st_str.contains("agent.sock"),
+            "layr0_status MUST NOT leak local socket/state paths: {st_str}"
+        );
+
+        let lp = handle_tool_call("layr0_list_peers", json!({}), &mut state)
+            .await
+            .expect("layr0_list_peers succeeds gracefully on malformed policy");
+        assert_eq!(lp["policy_admission"]["policy_status"], "invalid_policy");
+        // Corrupt policy.toml fails closed and withholds trust from allowlisted peers!
+        assert_eq!(lp["local_trust"]["allowlist"][0]["trust_tier"], "untrusted");
+        let lp_str = lp.to_string();
+        assert!(
+            !lp_str.contains(&tmp_str) && !lp_str.contains("agent.sock"),
+            "layr0_list_peers MUST NOT leak local paths: {lp_str}"
+        );
+
+        // Linear bounded load with 200 peers and a valid policy.toml.
+        let mut many_allowlist = Vec::with_capacity(200);
+        let mut many_allowed = Vec::with_capacity(200);
+        for i in 0..200 {
+            let d = format!(
+                "did:webvh:{}:directory.layr0.dev:agents:p{i}",
+                layr0_sdk::webvh::sha256_multihash_b58(format!("peer-{i}").as_bytes())
+            );
+            many_allowed.push(format!("\"{d}\""));
+            many_allowlist.push(AllowlistEntry {
+                did: d,
+                name: None,
+                graduated_at: Some("2026-12-31T00:00:00Z".into()),
+                trust_tier: TrustTier::Provisional,
+                promoted_at: None,
+                demoted_at: None,
+            });
+        }
+        std::fs::write(
+            tmp.path().join("policy.toml"),
+            format!(
+                "peer_mode = \"allowlist\"\nallowed_peers = [{}]\n",
+                many_allowed.join(", ")
+            ),
+        )
+        .unwrap();
+        save_allowlist_at(&tmp.path().join("allowlist.json"), &many_allowlist).unwrap();
+        state.allowlist = many_allowlist;
+        state.graduated_peers.clear();
+        let lp_many = handle_tool_call("layr0_list_peers", json!({}), &mut state)
+            .await
+            .expect("200-peer list succeeds linearly");
+        assert_eq!(lp_many["policy_admission"]["policy_status"], "ok");
+        assert_eq!(lp_many["policy_admission"]["allowed_peers_count"], 200);
+        assert_eq!(lp_many["local_trust"]["allowlist_count"], 200);
     }
 
     #[tokio::test]

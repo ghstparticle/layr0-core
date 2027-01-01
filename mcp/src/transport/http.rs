@@ -416,6 +416,7 @@ mod tests {
             api_token,
             protocol_mode: ProtocolMode::Dual,
             idempotency: crate::idempotency::Ledger::in_memory(),
+            daemon_mode: false,
         })
     }
 
@@ -840,7 +841,8 @@ mod tests {
                 "result": {
                     "protocolVersion": "2025-03-26",
                     "serverInfo": { "name": "layr0-mcp", "version": env!("CARGO_PKG_VERSION") },
-                    "capabilities": { "tools": {} }
+                    "capabilities": { "tools": {} },
+                    "instructions": crate::protocol::legacy::INSTRUCTIONS_STANDALONE
                 }
             })
         );

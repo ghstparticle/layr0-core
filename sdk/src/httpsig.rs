@@ -285,10 +285,16 @@ impl HttpRequestComponents {
     }
 }
 
+/// Format an RFC 9530 `Content-Digest` header value from a precomputed SHA-256 digest:
+/// `sha-256=:<base64(digest)>:`.
+pub fn format_content_digest_sha256(digest: &[u8; 32]) -> String {
+    format!("sha-256=:{}:", BASE64_STANDARD.encode(digest))
+}
+
 /// Compute RFC 9530 `Content-Digest` header value: `sha-256=:<base64(SHA-256(body))>:`.
 pub fn compute_content_digest(body: &[u8]) -> String {
-    let digest = Sha256::digest(body);
-    format!("sha-256=:{}:", BASE64_STANDARD.encode(digest))
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    format_content_digest_sha256(&digest)
 }
 
 /// Compute the RFC 7638 JWK thumbprint (`base64url(SHA-256(canonical_jwk))`) for an Ed25519 key.
@@ -463,6 +469,37 @@ pub fn sign_http_request_with_extra_headers(
     signature_agent_url: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> Result<HttpSigHeaders> {
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    sign_http_request_with_content_digest(
+        method,
+        target_uri,
+        &digest,
+        created,
+        ttl_secs,
+        nonce,
+        ed25519,
+        mldsa65,
+        signature_agent_url,
+        extra_headers,
+    )
+}
+
+/// Sign an HTTP request with RFC 9421 `sig1` (`ed25519`) and/or `sig2` (`ml-dsa-65`) using a
+/// precomputed 32-byte SHA-256 body digest so large uploads (such as `/v2/blobs/<id>`) can be
+/// signed without transferring multi-megabyte bodies across IPC boundaries.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_http_request_with_content_digest(
+    method: &str,
+    target_uri: &str,
+    body_sha256: &[u8; 32],
+    created: u64,
+    ttl_secs: u64,
+    nonce: &str,
+    ed25519: Option<&SigningIdentity>,
+    mldsa65: Option<&dyn MlDsa65Signer>,
+    signature_agent_url: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> Result<HttpSigHeaders> {
     if ed25519.is_none() && mldsa65.is_none() {
         return Err(SdkError::Serialization(
             "sign_http_request requires at least one signing key".into(),
@@ -475,7 +512,7 @@ pub fn sign_http_request_with_extra_headers(
         reject_crlf(u, "signature_agent_url")?;
     }
 
-    let content_digest = compute_content_digest(body);
+    let content_digest = format_content_digest_sha256(body_sha256);
     let date = format_http_date(created);
     let expires = created.saturating_add(ttl_secs);
 

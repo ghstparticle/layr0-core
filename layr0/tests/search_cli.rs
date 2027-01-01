@@ -285,6 +285,7 @@ async fn daemon_sign_directory_search_is_strictly_scoped_and_fail_closed() {
         signature_input,
         signature,
         signature_agent,
+        ..
     } = resp
     else {
         panic!("expected SignedHttpRequest, got {resp:?}");

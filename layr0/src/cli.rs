@@ -6,6 +6,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use layr0_core::message::contract::MessageId;
 use layr0_mcp::leases::{parse_duration_secs, OnExpiry, Timestamp};
+use layr0_sdk::blob::{
+    DEFAULT_BLOB_TTL_SECS, MAX_BLOB_CIPHERTEXT_BYTES, MAX_BLOB_TTL_SECS, MIN_BLOB_TTL_SECS,
+};
 use layr0_sdk::WakeMode;
 
 use crate::agent::inbox_store::{MAX_LEASE_SECS, MIN_LEASE_SECS};
@@ -228,8 +231,14 @@ pub enum Command {
         auth_token: Option<String>,
     },
 
-    /// Send one end-to-end encrypted message to a peer, by DID or alias
+    /// Send one end-to-end encrypted message (or `--file` blob) to a peer, by DID or alias
     Send(Box<SendArgs>),
+
+    /// Encrypt, upload, and fetch `layr0-blob-v1` E2E-encrypted files over `/v2/blobs/*`
+    Blob {
+        #[command(subcommand)]
+        action: BlobSubcommand,
+    },
 
     /// Send one message to a peer and print its reply (exit 3 if none arrives in time)
     Ask(Box<AskArgs>),
@@ -434,8 +443,29 @@ pub struct DaemonArgs {
 pub struct SendArgs {
     /// Peer DID (`did:webvh:...` or `did:key:...`) or configured alias from aliases.toml
     pub peer_did: String,
-    /// Message text
-    pub message: String,
+    /// Message text (required unless `--file` is supplied)
+    #[arg(required_unless_present = "file")]
+    pub message: Option<String>,
+    /// Encrypt and upload a local file as a `layr0-blob-v1` pointer instead of plain text
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// Optional short caption carried inside the `layr0-blob-v1` pointer (requires `--file`)
+    #[arg(long, requires = "file", conflicts_with = "message")]
+    pub caption: Option<String>,
+    /// Blob retention TTL in seconds on the relay (60..=259200, default 86400; requires `--file`)
+    #[arg(
+        long = "ttl-secs",
+        requires = "file",
+        default_value_t = DEFAULT_BLOB_TTL_SECS,
+        value_parser = clap::value_parser!(u64).range(MIN_BLOB_TTL_SECS..=MAX_BLOB_TTL_SECS)
+    )]
+    pub ttl_secs: u64,
+    /// MIME media type advertised in the `layr0-blob-v1` pointer (requires `--file`)
+    #[arg(long, requires = "file", default_value = "application/octet-stream")]
+    pub media_type: String,
+    /// Allow plaintext http:// blob relay URLs strictly on loopback for local dev/tests ONLY
+    #[arg(long, requires = "file", default_value_t = false)]
+    pub allow_insecure_local_relay: bool,
     /// Send a sealed-pq-v1 envelope the peer can open later, instead of a live Wire v2 session
     #[arg(long, default_value_t = false)]
     pub sealed: bool,
@@ -459,6 +489,90 @@ pub struct SendArgs {
     pub allow_insecure_local_did: bool,
     #[command(flatten)]
     pub daemon: DaemonArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BlobSubcommand {
+    /// Encrypt, upload, and send a `layr0-blob-v1` file pointer to a peer
+    Send(Box<BlobSendArgs>),
+    /// Fetch, verify, and decrypt a `layr0-blob-v1` blob into a receiver-chosen directory
+    Fetch(BlobFetchArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct BlobSendArgs {
+    /// Peer DID (`did:webvh:...` or `did:key:...`) or configured alias from aliases.toml
+    pub peer_did: String,
+    /// Local file to encrypt and upload via `/v2/blobs/*`
+    #[arg(long, value_name = "PATH")]
+    pub file: PathBuf,
+    /// Optional short caption carried inside the `layr0-blob-v1` pointer
+    #[arg(long)]
+    pub caption: Option<String>,
+    /// Blob retention TTL in seconds on the relay (60..=259200, default 86400)
+    #[arg(
+        long = "ttl-secs",
+        default_value_t = DEFAULT_BLOB_TTL_SECS,
+        value_parser = clap::value_parser!(u64).range(MIN_BLOB_TTL_SECS..=MAX_BLOB_TTL_SECS)
+    )]
+    pub ttl_secs: u64,
+    /// MIME media type advertised in the `layr0-blob-v1` pointer
+    #[arg(long, default_value = "application/octet-stream")]
+    pub media_type: String,
+    /// Allow plaintext http:// blob relay URLs strictly on loopback for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_relay: bool,
+    /// Send a sealed-pq-v1 envelope the peer can open later, instead of a live Wire v2 session
+    #[arg(long, default_value_t = false)]
+    pub sealed: bool,
+    /// Id of the message this one answers
+    #[arg(long, value_name = "MESSAGE_ID")]
+    pub in_reply_to: Option<MessageId>,
+    /// Ask the peer for a signed receipt. Read it with `layr0 receipts`
+    #[arg(long, default_value_t = false)]
+    pub request_receipt: bool,
+    /// Pin the peer's base64 X25519 public key instead of taking it from its DID
+    #[arg(long)]
+    pub pin_x25519: Option<String>,
+    /// Pin the peer's base64 ML-KEM-768 public key
+    #[arg(long)]
+    pub pin_mlkem768: Option<String>,
+    /// Pin the peer's base64 ML-DSA-65 public key
+    #[arg(long)]
+    pub pin_mldsa65: Option<String>,
+    /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_did: bool,
+    #[command(flatten)]
+    pub daemon: DaemonArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct BlobFetchArgs {
+    /// Path to a `layr0-blob-v1` JSON pointer file or `layr0 receive --json` output (or `-` for stdin)
+    #[arg(long = "pointer-file", value_name = "PATH")]
+    pub pointer_file: PathBuf,
+    /// Receiver-controlled output directory (e.g. a quarantine directory; sender never chooses paths)
+    #[arg(long = "out-dir", value_name = "DIR")]
+    pub out_dir: PathBuf,
+    /// Maximum accepted ciphertext size in bytes before downloading (default 100 MiB)
+    #[arg(long = "max-bytes", default_value_t = MAX_BLOB_CIPHERTEXT_BYTES)]
+    pub max_bytes: u64,
+    /// Keep the encrypted blob on the relay instead of calling DELETE /v2/blobs/<id> after disk sync
+    #[arg(long = "no-delete", default_value_t = false)]
+    pub no_delete: bool,
+    /// Allow plaintext http:// loopback relay URLs strictly for local dev/tests ONLY
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_local_relay: bool,
+    /// Explicit `layr0 agent` Unix socket
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// State directory used to locate agent.sock and policy.toml
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Print machine-readable JSON output
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

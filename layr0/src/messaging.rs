@@ -328,9 +328,9 @@ pub(crate) fn unexpected(resp: &AgentResponse) -> Box<dyn Error> {
 
 /// A peer that passed validation and the blocklist, registered with the daemon.
 pub(crate) struct OpenPeer {
-    did: String,
-    relay_url: Option<String>,
-    key_sources: Value,
+    pub(crate) did: String,
+    pub(crate) relay_url: Option<String>,
+    pub(crate) key_sources: Value,
 }
 
 pub(crate) async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<OpenPeer> {
@@ -398,11 +398,18 @@ pub(crate) async fn open_peer(daemon: &Daemon, args: &SendArgs) -> CliResult<Ope
     })
 }
 
-/// Send the message and return the JSON receipt.
+/// Send the message (or `--file` encrypted blob pointer) and return the JSON receipt.
 pub(crate) async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -> CliResult<Value> {
+    if let Some(ref file_path) = args.file {
+        return crate::blob::deliver_blob_file(daemon, peer, file_path, args).await;
+    }
+    let text = args
+        .message
+        .as_deref()
+        .ok_or("message text is required unless --file is provided")?;
     let op = AgentOp::Send {
         peer_did: peer.did.clone(),
-        payload: args.message.clone().into_bytes(),
+        payload: text.as_bytes().to_vec(),
         // Without --sealed the daemon uses Wire v2, and falls back to a sealed envelope for an
         // offline peer when its policy allows that.
         sealed: args.sealed.then_some(true),
@@ -446,7 +453,17 @@ pub(crate) async fn deliver(daemon: &Daemon, peer: &OpenPeer, args: &SendArgs) -
 
 fn describe_receipt(receipt: &Value) -> String {
     let field = |name: &str| receipt[name].as_str().unwrap_or_default();
-    let mut out = format!("sent to {} ({})", field("to"), field("mode"));
+    let mut out = if receipt["kind"].as_str() == Some("layr0-blob-v1") {
+        format!(
+            "sent blob {} ({} bytes plaintext) to {} ({})",
+            field("blob_id"),
+            receipt["plaintext_bytes"].as_u64().unwrap_or_default(),
+            field("to"),
+            field("mode")
+        )
+    } else {
+        format!("sent to {} ({})", field("to"), field("mode"))
+    };
     if let Some(id) = receipt["message_id"].as_str() {
         out.push_str(&format!(", message id {id}"));
     }

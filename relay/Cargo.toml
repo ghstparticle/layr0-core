@@ -1,6 +1,6 @@
 [package]
 name = "layr0-relay"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
@@ -30,8 +30,8 @@ name = "layr0-relay"
 path = "src/main.rs"
 
 [dependencies]
-layr0-core = { version = "0.6.0", path = ".." }
-layr0-sdk = { version = "0.6.0", path = "../sdk" }
+layr0-core = { version = "0.6.1", path = ".." }
+layr0-sdk = { version = "0.6.1", path = "../sdk" }
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"

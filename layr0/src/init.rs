@@ -166,6 +166,21 @@ pub fn run_init(args: InitArgs) -> Result<InitResult, String> {
                 path.display()
             );
         }
+        eprintln!();
+        eprintln!("Next steps:");
+        eprintln!("  1. Publish DID:  layr0 publish");
+        eprintln!("  2. Start daemon: layr0 agent");
+        eprintln!("  3. Pair a peer:");
+        eprintln!(
+            "       layr0 peer invite        # one-time pasteable https://layr0.dev/pair#... link"
+        );
+        eprintln!("       layr0 peer invite --qr   # QR code for phone / another screen");
+        eprintln!("       layr0 peer add '<link>'  # run on the receiving agent");
+        eprintln!(
+            "  Note: policy.toml starts in peer_mode = \"open\". For private paired setups, use \
+             `layr0 peer add --pin <did>` or set `peer_mode = \"allowlist\"` in policy.toml and \
+             run `layr0 peer reload`."
+        );
     }
 
     Ok(res)

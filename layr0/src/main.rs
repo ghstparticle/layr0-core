@@ -19,6 +19,7 @@ use layr0::agent::profiles::{query_status, ProfileHost, ProfilesConfig};
 use layr0::agent::socket::AgentClient;
 use layr0::agent::{AgentDaemon, AgentDaemonConfig};
 use layr0::alias::run_alias;
+use layr0::blob::run_blob;
 use layr0::cli::{
     AgentSubcommand, Cli, Command, HostStatusArgs, McpAction, SignSubcommand, VerifySubcommand,
 };
@@ -637,6 +638,7 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
         },
 
         Command::Send(args) => run_send(*args).await,
+        Command::Blob { action } => run_blob(action).await,
         Command::Ask(args) => run_ask(*args).await,
         Command::Wait(args) => run_wait(args).await,
         Command::Receive(args) => run_receive(args).await,

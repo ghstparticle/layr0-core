@@ -375,10 +375,10 @@ async fn dispatch_jsonrpc(state: Arc<AppState>, request: Value, era: RequestEra)
     let result = match method {
         "server/discover" => Ok(modern::add_cacheable_result_fields(
             &era,
-            modern::discover_result(state.protocol_mode),
+            modern::discover_result(state.protocol_mode, state.daemon_mode),
         )),
 
-        "initialize" => Ok(legacy::initialize_result()),
+        "initialize" => Ok(legacy::initialize_result(state.daemon_mode)),
 
         // A notification MUST NOT carry an "id" (JSON-RPC 2.0 / MCP spec), so
         // one that does is a malformed request rather than a notification.
@@ -394,7 +394,7 @@ async fn dispatch_jsonrpc(state: Arc<AppState>, request: Value, era: RequestEra)
 
         "tools/list" => Ok(modern::add_cacheable_result_fields(
             &era,
-            json!({ "tools": tools::tool_list() }),
+            json!({ "tools": tools::tool_list_for_mode(state.daemon_mode) }),
         )),
 
         "tools/call" => {
@@ -470,6 +470,7 @@ mod idempotency_dispatch_tests {
             });
         }
         Arc::new(AppState {
+            daemon_mode: agent_state.daemon_bridge.is_some(),
             agent_state: tokio::sync::Mutex::new(agent_state),
             invoke_lock: tokio::sync::Mutex::new(()),
             api_token: None,

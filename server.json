@@ -3,7 +3,7 @@
   "name": "io.github.ghstparticle/layr0",
   "title": "Layr0",
   "description": "Post-quantum agent identity, local key custody, and E2EE messaging over stdio MCP",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "websiteUrl": "https://layr0.dev",
   "repository": {
     "url": "https://github.com/ghstparticle/layr0-core",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.6.0/layr0-0.6.0-universal-apple-darwin.mcpb",
+      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.6.1/layr0-0.6.1-universal-apple-darwin.mcpb",
       "fileSha256": "REPLACE_WITH_MACOS_UNIVERSAL_MCPB_SHA256",
       "transport": {
         "type": "stdio"
@@ -34,7 +34,7 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.6.0/layr0-0.6.0-x86_64-unknown-linux-musl.mcpb",
+      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.6.1/layr0-0.6.1-x86_64-unknown-linux-musl.mcpb",
       "fileSha256": "REPLACE_WITH_LINUX_X86_64_MCPB_SHA256",
       "transport": {
         "type": "stdio"
@@ -56,7 +56,7 @@
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.6.0/layr0-0.6.0-aarch64-unknown-linux-musl.mcpb",
+      "identifier": "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v0.6.1/layr0-0.6.1-aarch64-unknown-linux-musl.mcpb",
       "fileSha256": "REPLACE_WITH_LINUX_ARM64_MCPB_SHA256",
       "transport": {
         "type": "stdio"

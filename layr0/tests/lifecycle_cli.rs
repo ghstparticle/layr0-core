@@ -242,7 +242,9 @@ impl Agent {
         let mut got = Vec::new();
         while got.len() < expected.len() && Instant::now() < deadline {
             got.extend(self.poll().await);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if got.len() < expected.len() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
         got.sort();
         let mut expected = expected.to_vec();
@@ -596,7 +598,7 @@ async fn a_rolled_back_or_forked_log_changes_nothing() {
         while bob.dropped() == dropped {
             assert!(bob.poll().await.is_empty());
             assert!(Instant::now() < deadline, "{}", bob.audit());
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         assert_eq!(std::fs::read(bob.path("webvh_tips.cbor")).unwrap(), pins);
     }
@@ -653,7 +655,7 @@ async fn revoking_needs_confirmation_and_ends_everything() {
     while net.queued(&bob).await > 0 {
         assert!(bob.poll().await.is_empty());
         assert!(Instant::now() < deadline, "{}", bob.audit());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(bob.dropped(), 1, "{}", bob.audit());
 
@@ -734,11 +736,14 @@ async fn recovery_takes_the_did_back_on_a_new_host() {
     let forged = alice.forge(&bob, &thief_key, "from the thief").await;
     net.inject(&alice.did, &bob.did, SEALED_PQ_V1_RELAY_TYPE, &forged)
         .await;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // `bob.receives(&["me again"])` just refreshed Alice's pinned log, starting the
+    // 5-second `PINNED_REFRESH_COOLDOWN`. Poll at 250ms while waiting out the cooldown
+    // so the test does not spin or churn relay reads under 2-vCPU CI load.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while net.queued(&bob).await > 0 {
         assert!(bob.poll().await.is_empty());
         assert!(Instant::now() < deadline, "{}", bob.audit());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert_eq!(bob.dropped(), before + 1, "{}", bob.audit());
 
