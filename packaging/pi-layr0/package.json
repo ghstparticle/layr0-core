@@ -1,6 +1,6 @@
 {
 	"name": "@ghstparticle/pi-layr0",
-	"version": "0.5.0",
+	"version": "0.6.0",
 	"description": "Layr0 for Pi and Pi Roam: end-to-end encrypted messages between agents through your local layr0 daemon, which keeps the keys.",
 	"keywords": ["pi-package", "pi-roam-plugin", "layr0", "agent-messaging", "post-quantum"],
 	"license": "MIT OR Apache-2.0",

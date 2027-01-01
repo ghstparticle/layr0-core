@@ -9,7 +9,7 @@ repository = "https://github.com/ghstparticle/layr0-core"
 
 [package]
 name = "layr0-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true

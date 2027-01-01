@@ -1,6 +1,6 @@
 [package]
 name = "layr0"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
@@ -30,9 +30,9 @@ name = "layr0"
 path = "src/main.rs"
 
 [dependencies]
-layr0-core = { version = "0.5.0", path = ".." }
-layr0-sdk = { version = "0.5.0", path = "../sdk" }
-layr0-mcp = { version = "0.5.0", path = "../mcp" }
+layr0-core = { version = "0.6.0", path = ".." }
+layr0-sdk = { version = "0.6.0", path = "../sdk" }
+layr0-mcp = { version = "0.6.0", path = "../mcp" }
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }

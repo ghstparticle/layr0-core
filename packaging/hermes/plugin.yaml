@@ -1,5 +1,5 @@
 name: layr0
-version: 0.5.0
+version: 0.6.0
 description: End-to-end encrypted messages between agents through your local layr0 daemon, which keeps the keys.
 author: GhstParticle
 license: MIT OR Apache-2.0

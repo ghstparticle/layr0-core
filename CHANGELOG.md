@@ -4,6 +4,8 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk`, `layr0-mcp` and `layr0-re
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
 ### Added
 
 - **Post-quantum ML-DSA-65 `did:webvh` update proofs (`mldsa65-jcs-2026`):** `layr0-sdk`, `layr0`, `layr0-relay`, and `examples/webhook-bot` now verify FIPS 204 ML-DSA-65 `DataIntegrityProof`s (`cryptosuite: "mldsa65-jcs-2026"`, `0x1211` multikey `did:key:z...#z...`, 64-byte Data Integrity JCS hash input, empty context `ctx = ""`, exact 3,309-byte base58btc `proofValue`) by default alongside backwards-compatible `eddsa-jcs-2022` verification, supporting pure ML-DSA-65 logs and seamless Ed25519 -> ML-DSA-65 upgrade rotations while enforcing a strict fail-closed no-downgrade invariant once ML-DSA-65 update keys activate. The `did.jsonl` size limit is raised to 1 MiB (`1,048,576` bytes) across SDK, CLI, relay, and webhook-bot, with `layr0 rotate` reserving both 48 KiB of byte headroom and 2 emergency entries (inside the 100-entry hard cap) for `layr0 revoke` and `layr0 recover` and warning at 80% of either byte or entry rotation capacity.

@@ -1,6 +1,6 @@
 [package]
 name = "layr0-mcp"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version.workspace = true
 description = "MCP server for layr0 agent-to-agent communication"
@@ -33,8 +33,8 @@ path = "src/main.rs"
 # Workspace path deps (GHST-702): mcp is a member of the layr0-core cargo
 # workspace, so core/sdk resolve in-tree — no private git dep, no rev pinning,
 # builds from a clean clone of the monorepo.
-layr0-core = { version = "0.5.0", path = ".." }
-layr0-sdk = { version = "0.5.0", path = "../sdk" }
+layr0-core = { version = "0.6.0", path = ".." }
+layr0-sdk = { version = "0.6.0", path = "../sdk" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

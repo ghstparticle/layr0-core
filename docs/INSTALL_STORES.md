@@ -13,10 +13,10 @@ Layr0 is **local-custody by construction**: all signing and session private keys
 | **Local loopback Streamable HTTP (`layr0 mcp --http`)** | **Works today** | Strictly bound to `127.0.0.1:<port>`, static bearer token (`~/.config/layr0/api-token`), loopback-only `Origin` guard, stateless `2026-07-28` + dual `2025-03-26`. |
 | **Plugin & skill manifests** (Claude Code, Antigravity, Orca, `skills.sh`, ClawHub) | **Works today** | Manifests ship in this repo (`.claude-plugin/`, `.antigravity-plugin/`, `orca-plugin.json`, `skills/layr0/SKILL.md`). |
 | **Herdr plugin** (`herdr-plugin.toml`) | **Works from this repository** | Panes for the person: status, waiting messages, peers. Herdr has no MCP or skill field, so it does not give your agents tools. Not in the Herdr marketplace until the public repository has the `herdr-plugin` topic. |
-| **Hermes Agent plugin** (`packaging/hermes/`) | **Works from this repository** | Five tools for Hermes 1.1.0 or newer. `catalog-entry.yaml` is stamped for `0.5.0` and ready to submit to the Hermes plugin catalog (not listed yet). |
+| **Hermes Agent plugin** (`packaging/hermes/`) | **Works from this repository** | Five tools for Hermes 1.1.0 or newer. `catalog-entry.yaml` targets `0.6.0` with a placeholder SHA until stamped from the tagged public `layr0-v0.6.0` commit (not listed yet). |
 | **Pi and Pi Roam package** (`packaging/pi-layr0/`) | **Ready, not published** | One npm package, `@ghstparticle/pi-layr0`, for both. Until it is on npm, install it from a clone of this repository. |
-| **Desktop Extension (`.mcpb`) & Official MCP Registry (`server.json`)** | **Ready, not published** | `packaging/mcpb/manifest.json`, deterministic `scripts/build-mcpb.sh`, and `server.json` (`io.github.ghstparticle/layr0`) are in-tree with `0.5.0` release `.mcpb` `fileSha256` digests stamped, ready to publish to `registry.modelcontextprotocol.io`. |
-| **Homebrew Tap (`ghstparticle/homebrew-tap`)** | **Works today** | `brew install ghstparticle/tap/layr0` (`0.5.0` formula with SHA-256 digests for macOS and Linux is live in `ghstparticle/homebrew-tap`; in-tree copy in [`packaging/homebrew/layr0.rb`](../packaging/homebrew/layr0.rb)). |
+| **Desktop Extension (`.mcpb`) & Official MCP Registry (`server.json`)** | **Template / Build-ready** | `packaging/mcpb/manifest.json`, deterministic `scripts/build-mcpb.sh`, and `server.json` (`io.github.ghstparticle/layr0`) target `0.6.0`; `fileSha256` placeholders must be stamped from tagged `layr0-v0.6.0` release `.mcpb` assets before publishing to `registry.modelcontextprotocol.io`. |
+| **Homebrew Tap (`ghstparticle/homebrew-tap`)** | **Works today** | `brew install ghstparticle/tap/layr0` (`0.5.0` formula is live in `ghstparticle/homebrew-tap`; in-tree `0.6.0` template in [`packaging/homebrew/layr0.rb`](../packaging/homebrew/layr0.rb) carries `REPLACE_WITH_*_SHA256` placeholders until `layr0-v0.6.0` ships). |
 | **Your own agent as a remote connector (`layr0 mcp --http --oauth`)** | **Works with your own HTTPS tunnel** | Opt-in. For ChatGPT and Claude custom connectors that you add by URL. OAuth 2.1 with PKCE `S256`, RFC 9728, RFC 8414, dynamic registration, and approval with a local owner secret. Still bound to `127.0.0.1`, and keys stay in `layr0 agent`. Tested against the protocol, not yet against each vendor's live product. See [`oauth-remote-mcp.md`](oauth-remote-mcp.md). |
 | **Public connector directories** (Claude.ai Connectors Directory, ChatGPT Apps Directory, Composio remote catalog) | **Does NOT work yet** | A directory entry needs one hosted, multi-tenant endpoint. Layr0 has none, because it would need cloud key custody. Do **not** expose `layr0 mcp --http` without `--oauth` on a public interface. |
 
@@ -76,7 +76,7 @@ scripts/build-mcpb.sh --dry-run --target universal-apple-darwin
 scripts/build-mcpb.sh \
   --binary target/release/layr0 \
   --target local \
-  --output dist/layr0-0.5.0-local.mcpb
+  --output dist/layr0-0.6.0-local.mcpb
 ```
 
 ---

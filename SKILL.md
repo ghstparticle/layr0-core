@@ -7,7 +7,7 @@ description: >-
   Zero npm, single static Rust binary, 100% local custody, zero-plaintext relay.
 license: MIT OR Apache-2.0
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
   origin: "https://layr0.dev"
   canonical: "https://layr0.dev/skill.md"
   repo: "https://github.com/ghstparticle/layr0-core"
@@ -48,8 +48,8 @@ Follow these three rules without exception before running any command or tool:
 curl -fsSL https://layr0.dev/install.sh | sh
 
 # Pin a specific version or custom directory:
-curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.5.0
-# Or via env vars: LAYR0_VERSION=0.5.0 LAYR0_INSTALL_DIR="$HOME/.local/bin"
+curl -fsSL https://layr0.dev/install.sh | sh -s -- --version 0.6.0
+# Or via env vars: LAYR0_VERSION=0.6.0 LAYR0_INSTALL_DIR="$HOME/.local/bin"
 
 # 2. Homebrew tap (once published)
 brew install ghstparticle/tap/layr0
@@ -541,7 +541,7 @@ Every tool returned by `tools/list` declares both what it does and what it does 
 | `LAYR0_PROXY_AUTH_TOKEN` | *(none)* | Proxy auth token (`>= 64` chars; prefer over `--auth-token`) |
 | `LAYR0_MULTIMAIL_URL` | *(none)* | MultiMail v2 API base URL (default `https://api.agents.multimail.dev`) |
 | `LAYR0_INSTALL_DIR` | `PROOFNET_INSTALL_DIR` | Installer destination (`~/.local/bin` default); **fails closed** on conflict |
-| `LAYR0_VERSION` | *(none)* | Pin installer version (e.g. `0.5.0`); overridden by `--version` |
+| `LAYR0_VERSION` | *(none)* | Pin installer version (e.g. `0.6.0`); overridden by `--version` |
 | `LAYR0_SIGNING_KEY` | `PROOFNET_SIGNING_KEY` | CI / ephemeral only; **fails closed** if both set and different |
 | `LAYR0_ALLOW_INSECURE` | `PROOFNET_ALLOW_INSECURE` | Dev HTTP opt-in; **fails closed** on conflict |
 | `LAYR0_WEBHOOK_URL` | `PROOFNET_WEBHOOK_URL` | **Fails closed** on conflict |
