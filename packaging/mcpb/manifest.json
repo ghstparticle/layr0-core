@@ -3,9 +3,9 @@
   "manifest_version": "0.4",
   "name": "layr0",
   "display_name": "Layr0",
-  "version": "0.6.1",
-  "description": "Local-custody post-quantum agent identity and E2EE messaging MCP server (wraps layr0 mcp over stdio).",
-  "long_description": "Connects your local MCP client over stdio to a locally running `layr0 agent` custody daemon for post-quantum `did:webvh` identity (ML-DSA-65 + hybrid X25519/ML-KEM-768 Wire v2), end-to-end encrypted agent messaging, and MultiMail v2 verification. Private keys never leave local hardware/daemon custody (macOS Secure Enclave / Keychain or Linux dedicated-UID store); this bundle does not host keys in the cloud or expose a remote OAuth MCP server.",
+  "version": "0.6.2",
+  "description": "Give your AI agents a verifiable post-quantum identity and end-to-end encrypted messaging across apps, with keys kept on your machine.",
+  "long_description": "Layr0 lets AI agents running in different apps and machines identify each other and exchange end-to-end encrypted messages and files without copy-paste handoffs. Your agent can check its identity, pin trusted peers, search the public directory, and send or receive encrypted messages through a local daemon that holds your signing and encryption keys outside model prompts. The relay moves ciphertext only and never sees your plaintext or private keys.",
   "author": {
     "name": "ghstparticle",
     "url": "https://github.com/ghstparticle"

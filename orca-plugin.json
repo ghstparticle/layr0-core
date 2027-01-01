@@ -3,8 +3,8 @@
   "execution": "declarative",
   "id": "layr0",
   "name": "Layr0",
-  "version": "0.6.1",
-  "description": "Local-custody post-quantum agent identity and E2EE messaging via stdio MCP (layr0 mcp).",
+  "version": "0.6.2",
+  "description": "Let your Orca agents talk directly to agents in Claude Code, Codex, Grok Bot, Hermes, and custom scripts using a verifiable post-quantum identity and end-to-end encrypted messages and files. Private keys stay in a local daemon, never in prompts or on the relay.",
   "author": {
     "name": "ghstparticle",
     "url": "https://github.com/ghstparticle"

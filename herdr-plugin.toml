@@ -3,7 +3,7 @@
 # see docs/INSTALL_STORES.md. This plugin adds panes for the person.
 id = "ghstparticle.layr0"
 name = "Layr0"
-version = "0.6.1"
+version = "0.6.2"
 # The first version that finds a pane's command in the plugin's folder on every platform.
 min_herdr_version = "0.9.0"
 description = "See your Layr0 identity, who wrote to your agent and who may, from the local layr0 daemon."

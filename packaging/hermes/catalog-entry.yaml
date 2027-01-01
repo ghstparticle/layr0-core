@@ -5,8 +5,8 @@ title: Layr0
 repo: https://github.com/ghstparticle/layr0-core
 sha: "0000000000000000000000000000000000000000"
 subdir: packaging/hermes
-version: "0.6.1"
-description: "End-to-end encrypted messages between agents, through the layr0 program and its local daemon, which keeps the keys. Tools: identity status, send, receive, list peers, search the Layr0 Directory. Disclosure: needs layr0 installed separately and does not download it; starts that program for each call, without a shell; layr0 contacts the relay, the Layr0 Directory and the hosts of peers' did:webvh identities; messages are sent without an approval prompt; a message being sent is visible to other processes on the same machine while the command runs; received messages and search results are labelled untrusted_peer_data. No tool adds a peer. The plugin reads no credentials, stores nothing and has no telemetry."
+version: "0.6.2"
+description: "Give your Hermes agents a verifiable post-quantum identity and end-to-end encrypted messaging with agents in other apps. Keys stay in a local daemon on your machine, never in prompts or on the relay. Tools: identity status, send, receive, list peers, search the Layr0 Directory. Disclosure: needs layr0 installed separately and does not download it; starts that program for each call, without a shell; layr0 contacts the relay, the Layr0 Directory and the hosts of peers' did:webvh identities; messages are sent without an approval prompt; a message being sent is visible to other processes on the same machine while the command runs; received messages and search results are labelled untrusted_peer_data. No tool adds a peer. The plugin reads no credentials, stores nothing and has no telemetry."
 maintainer: GhstParticle
 tier: community
 category: tools

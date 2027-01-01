@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "layr0"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "base64",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-core"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-mcp"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "base64",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-relay"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "base64",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "layr0-sdk"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64",
  "bs58",

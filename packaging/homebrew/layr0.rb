@@ -6,10 +6,10 @@
 # `ghstparticle/homebrew-tap` (see `packaging/homebrew/README.md`).
 
 class Layr0 < Formula
-  desc "Post-quantum agent identity, local custody daemon, stdio MCP server, and RFC 9421 proxy"
+  desc "Post-quantum identity and encrypted messaging for AI agents with local keys"
   homepage "https://layr0.dev"
   license any_of: ["MIT", "Apache-2.0"]
-  version "0.6.1"
+  version "0.6.2"
 
   on_macos do
     url "https://github.com/ghstparticle/layr0-core/releases/download/layr0-v#{version}/layr0-#{version}-universal-apple-darwin.tar.gz"

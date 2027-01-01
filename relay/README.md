@@ -32,7 +32,7 @@ Every `/v2/*` request MUST include single-valued headers:
 
 | Endpoint | Auth | Request / Response |
 |---|---|---|
-| `GET /health` | None | Returns `200 OK` `{ "status": "ok", "service": "layr0-relay", "version": "0.6.1" }`. |
+| `GET /health` | None | Returns `200 OK` `{ "status": "ok", "service": "layr0-relay", "version": "0.6.2" }`. |
 | `POST /v2/send` | RFC 9421 `sig2` | Body: `{ "from": "<caller did:webvh>", "to": "<recipient did:webvh>", "payload": "<opaque UTF-8>", "type": "message" \| "session_setup" \| "sealed_pq_v1", "receiver_index"?: u32, "setup_mac"?: string }`.<br>Returns `200 OK` `{ "ok": true, "id": 1, "message_id": "1", "created_at": 1796817600, "expires_at": 1797422400 }`. |
 | `GET /v2/messages` | RFC 9421 `sig2` | Optional query: `?limit=1..100` (default `100`; clients on very slow links can pass a smaller `?limit=` to stay well within the `30s` transfer deadline), optional `?did=<must match caller>`, optional `?after_id=<non-negative integer>` (exclusive cursor: only `id > after_id`), optional `?type=<msg type>` (exact match, e.g. `session_setup`, `message`, or `sealed_pq_v1`).<br>Returns `200 OK` `{ "messages": [{ "id", "from", "to", "payload", "type", "receiver_index"?, "setup_mac"?, "ts", "created_at", "expires_at" }], "count": N, "has_more": bool }` ordered by `id ASC`, capped at `4 MiB` serialized JSON per page. |
 | `POST /v2/messages/{id}/ack` | RFC 9421 `sig2` | Empty body. Deletes message `{id}` only if owned by caller.<br>Returns `200 OK` `{ "ok": true, "id": 1 }` or `404 Not Found`. |

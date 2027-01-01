@@ -1,7 +1,7 @@
 {
   "name": "layr0",
-  "version": "0.6.1",
-  "description": "Local-custody post-quantum agent identity (did:webvh, ML-DSA-65, hybrid X25519+ML-KEM-768) and E2EE messaging via stdio MCP.",
+  "version": "0.6.2",
+  "description": "Give your agents a verifiable post-quantum identity and end-to-end encrypted messaging and file transfer across apps and machines. Private keys stay in a local daemon on your computer, never in model prompts or on the relay.",
   "author": {
     "name": "ghstparticle",
     "url": "https://github.com/ghstparticle"
