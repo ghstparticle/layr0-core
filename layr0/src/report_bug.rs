@@ -761,24 +761,46 @@ fn is_likely_opening_quote(s: &str, u: usize) -> bool {
         )
 }
 
-/// Find the byte offset of the closing `quote` in `s`.
+/// How [`find_closing_quote`] handles an escaped quote at end of line when no unescaped closing
+/// quote exists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnclosedEscapedFallback {
+    /// Return the last escaped quote unconditionally (used by KV assignment scanning, whose `None`
+    /// branch falls back to single-word `kv_value_end`).
+    Any,
+    /// Only treat the last escaped quote as closing when the escaped-quote count is odd and it is
+    /// immediately followed by a closing delimiter (used by CLI flag scanning, whose `None` branch
+    /// fails closed through end of line).
+    OddDelimited,
+}
+
+/// Find the byte offset of the closing `quote` in `s`, stopping at `\n` so scanning stays strictly
+/// linear `O(n)` and never crosses unrelated lines (bare `\r` inside a closed quoted value is
+/// allowed, while CRLF `\r\n` stops at `\n`).
 ///
 /// Backslash escapes apply to `"` and `'` so values like `"my \"secret\" pass"` do not split at
-/// an escaped quote; backticks are matched literally. When no unescaped quote exists on the line
-/// (e.g. a secret ending in a literal backslash, `password="my secret pass phrase\"`), or when the
-/// first unescaped quote after an escaped quote opens a following token (e.g.
+/// an escaped quote; backticks are matched literally. When the first unescaped quote after an
+/// escaped quote opens a following token (e.g.
 /// `password="my secret pass phrase\" api_key="Zx81 kfQpLm"`), fall back to the last escaped
-/// quote seen before it so neither secret leaks.
-fn find_closing_quote(s: &str, quote: u8) -> Option<usize> {
+/// quote seen before it so neither secret leaks. When no unescaped quote exists before `\n`/EOF,
+/// `eol_fallback` chooses between returning `last_escaped` unconditionally (KV caller) or requiring
+/// an odd escaped-quote count followed by a closing delimiter (CLI caller, which fails closed to
+/// end of line on `None`).
+fn find_closing_quote(s: &str, quote: u8, eol_fallback: UnclosedEscapedFallback) -> Option<usize> {
     let bytes = s.as_bytes();
     let allow_escape = matches!(quote, b'"' | b'\'');
     let mut escaped = false;
     let mut last_escaped = None;
+    let mut escaped_count = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            break;
+        }
         if escaped {
             escaped = false;
             if b == quote {
                 last_escaped = Some(i);
+                escaped_count += 1;
             }
             continue;
         }
@@ -795,7 +817,16 @@ fn find_closing_quote(s: &str, quote: u8) -> Option<usize> {
             return Some(i);
         }
     }
-    last_escaped
+    match eol_fallback {
+        UnclosedEscapedFallback::Any => last_escaped,
+        UnclosedEscapedFallback::OddDelimited => last_escaped.filter(|&esc| {
+            escaped_count % 2 == 1 && {
+                let after = &s[esc + 1..];
+                quote_ends_value(after)
+                    || matches!(after.as_bytes().first(), Some(b'>' | b'/' | b'|' | b'&'))
+            }
+        }),
+    }
 }
 
 /// End of a trailing unquoted run starting immediately after a closing quote, stopping before
@@ -1249,7 +1280,7 @@ const CLI_SECRET_FLAGS: &[&str] = &[
     "--mnemonic",
 ];
 
-fn match_cli_secret_flag(s: &str, i: usize) -> Option<(usize, &'static str)> {
+fn match_cli_secret_flag(s: &str, i: usize, sentinel: char) -> Option<(usize, &'static str)> {
     let bytes = s.as_bytes();
     if bytes[i] != b'-' {
         return None;
@@ -1276,15 +1307,21 @@ fn match_cli_secret_flag(s: &str, i: usize) -> Option<(usize, &'static str)> {
     // Neither scan may look for the end of the line first. With many flags on one long line that
     // would take quadratic time.
     if matches!(first, b'"' | b'\'' | b'`') {
-        let close_idx = s[pos + 1..]
-            .find([first as char, '\n'])
-            .map(|rel| pos + 1 + rel)
-            .filter(|&at| bytes[at] == first);
-        if let Some(close_idx) = close_idx {
+        if let Some(rel_close) =
+            find_closing_quote(&s[pos + 1..], first, UnclosedEscapedFallback::OddDelimited)
+        {
+            let close_idx = pos + 1 + rel_close;
             let inner = s[pos + 1..close_idx].trim();
-            if inner.len() >= 6 {
+            if inner.len() >= 6 && !is_sentinel_only(inner, sentinel) {
                 return Some((close_idx + 1, "[REDACTED:cli_secret_flag]"));
             }
+            return None;
+        }
+        // No closing quote on the line: fail closed through end of line without crossing lines.
+        let eol = find_line_end(s, pos + 1);
+        let inner = s[pos + 1..eol].trim();
+        if inner.len() >= 6 && !is_sentinel_only(inner, sentinel) {
+            return Some((eol, "[REDACTED:cli_secret_flag]"));
         }
         return None;
     }
@@ -1766,7 +1803,13 @@ fn scrub_kv_secret_assignments(
         if val_start < eol {
             let first = bytes[val_start];
             let close = matches!(first, b'"' | b'\'' | b'`')
-                .then(|| find_closing_quote(&input[val_start + 1..eol], first))
+                .then(|| {
+                    find_closing_quote(
+                        &input[val_start + 1..eol],
+                        first,
+                        UnclosedEscapedFallback::Any,
+                    )
+                })
                 .flatten()
                 .map(|rel_close| val_start + 1 + rel_close);
             if let Some(close) = close {
@@ -2158,8 +2201,9 @@ pub fn scrub_text(input: &str) -> Result<ScrubResult, String> {
     record("kv_secret_assignment", ScrubSeverity::Block, kv_count);
 
     // CLI secret flag rule (`--password <secret>`, `--token <secret>`, etc.) (Block)
-    let (next, cli_flag_count) =
-        apply_scan_rule(&slotted, sentinel, &mut slots, match_cli_secret_flag);
+    let (next, cli_flag_count) = apply_scan_rule(&slotted, sentinel, &mut slots, |s, i| {
+        match_cli_secret_flag(s, i, sentinel)
+    });
     slotted = next;
     record("cli_secret_flag", ScrubSeverity::Block, cli_flag_count);
 
@@ -3900,7 +3944,7 @@ mod tests {
             let input = unit.repeat(8 * 1024 * 1024 / unit.len());
             let start = std::time::Instant::now();
             for i in 0..input.len() {
-                assert_eq!(match_cli_secret_flag(&input, i), None);
+                assert_eq!(match_cli_secret_flag(&input, i, '\u{e000}'), None);
             }
             let (_, count) = scrub_kv_secret_assignments(&input, '\u{e000}', &mut Vec::new());
             assert_eq!(count, 0);
@@ -3921,6 +3965,231 @@ mod tests {
                 format!("x {flag}{end}y {flag}{end}z")
             );
         }
+    }
+
+    #[test]
+    fn scrubber_redacts_cli_flag_escaped_quotes_early() {
+        let input = r#"--password "my \"secret horse battery\" staple""#;
+        let res = scrub_text(input).unwrap();
+        assert!(res.blocked, "expected blocked=true for {input}");
+        assert_eq!(res.text, "[REDACTED:cli_secret_flag]");
+        let stripped = res.text.replace("[REDACTED:cli_secret_flag]", "");
+        for word in ["my", "secret", "horse", "battery", "staple"] {
+            assert!(
+                !stripped.contains(word),
+                "leaked {word:?} in {:?}",
+                res.text
+            );
+        }
+    }
+
+    #[test]
+    fn scrubber_redacts_cli_flag_escaped_quotes_mid_value() {
+        let input = r#"--password "correct horse \"battery\" staple""#;
+        let res = scrub_text(input).unwrap();
+        assert!(res.blocked, "expected blocked=true for {input}");
+        assert_eq!(res.text, "[REDACTED:cli_secret_flag]");
+        let stripped = res.text.replace("[REDACTED:cli_secret_flag]", "");
+        for word in ["correct", "horse", "battery", "staple"] {
+            assert!(
+                !stripped.contains(word),
+                "leaked {word:?} in {:?}",
+                res.text
+            );
+        }
+    }
+
+    #[test]
+    fn scrubber_redacts_cli_flag_unclosed_quote() {
+        let input = r#"--password "correct horse battery"#;
+        let res = scrub_text(input).unwrap();
+        assert!(res.blocked, "expected blocked=true for {input}");
+        assert_eq!(res.text, "[REDACTED:cli_secret_flag]");
+        let stripped = res.text.replace("[REDACTED:cli_secret_flag]", "");
+        for word in ["correct", "horse", "battery"] {
+            assert!(
+                !stripped.contains(word),
+                "leaked {word:?} in {:?}",
+                res.text
+            );
+        }
+    }
+
+    #[test]
+    fn scrubber_redacts_cli_secret_flags_quote_edge_cases() {
+        // Unclosed quote stops cleanly at LF and CRLF, and also fails closed when an
+        // unclosed value contains interior escaped quotes.
+        for eol in ["\n", "\r\n"] {
+            let line = format!("cmd --password \"correct horse battery{eol}keep next line");
+            let res = scrub_text(&line).unwrap();
+            assert!(res.blocked, "expected blocked=true for {line:?}");
+            assert_eq!(
+                res.text,
+                format!("cmd [REDACTED:cli_secret_flag]{eol}keep next line")
+            );
+        }
+        for unclosed_escaped in [
+            r#"--password "my \"secret horse battery"#,
+            r#"--password "correct horse \"battery\" staple"#,
+        ] {
+            let res = scrub_text(unclosed_escaped).unwrap();
+            assert!(res.blocked, "expected blocked=true for {unclosed_escaped}");
+            assert_eq!(res.text, "[REDACTED:cli_secret_flag]");
+            assert!(!res.text.contains("battery"));
+        }
+
+        // Single quotes (escaped and unclosed) and backticks (unclosed).
+        let sq_escaped = r#"--password 'my \'secret horse battery\' staple'"#;
+        let sq_res = scrub_text(sq_escaped).unwrap();
+        assert!(sq_res.blocked);
+        assert_eq!(sq_res.text, "[REDACTED:cli_secret_flag]");
+
+        let sq_unclosed = "--password 'correct horse battery";
+        let sq_unclosed_res = scrub_text(sq_unclosed).unwrap();
+        assert!(sq_unclosed_res.blocked);
+        assert_eq!(sq_unclosed_res.text, "[REDACTED:cli_secret_flag]");
+
+        let bt_unclosed = "--password `correct horse battery";
+        let bt_res = scrub_text(bt_unclosed).unwrap();
+        assert!(bt_res.blocked);
+        assert_eq!(bt_res.text, "[REDACTED:cli_secret_flag]");
+
+        // Trailing literal backslash before closing quote (alone, before non-secret flag, and
+        // before an adjacent quoted secret flag).
+        let trailing_bs = r#"--password "my secret\""#;
+        let trailing_res = scrub_text(trailing_bs).unwrap();
+        assert!(trailing_res.blocked);
+        assert_eq!(trailing_res.text, "[REDACTED:cli_secret_flag]");
+
+        let trailing_bs_host = r#"--password "my secret\" --host example.com"#;
+        let trailing_host_res = scrub_text(trailing_bs_host).unwrap();
+        assert!(trailing_host_res.blocked);
+        assert_eq!(
+            trailing_host_res.text,
+            "[REDACTED:cli_secret_flag] --host example.com"
+        );
+
+        let trailing_bs_pair = r#"--password "my secret\" --token "other secret""#;
+        let trailing_pair_res = scrub_text(trailing_bs_pair).unwrap();
+        assert!(trailing_pair_res.blocked);
+        assert_eq!(
+            trailing_pair_res.text,
+            "[REDACTED:cli_secret_flag] [REDACTED:cli_secret_flag]"
+        );
+
+        // Embedded sentinel inside a quoted CLI secret flag plus adjacent flags.
+        let fake_aws = format!("{}{}", "AKIA", "0123456789ABCDEF");
+        let embedded_sentinel =
+            format!("--password \"hunter2pass {fake_aws} staple\" --token \"second secret\"");
+        let embedded_res = scrub_text(&embedded_sentinel).unwrap();
+        assert!(embedded_res.blocked);
+        assert_eq!(
+            embedded_res.text,
+            "[REDACTED:cli_secret_flag] [REDACTED:cli_secret_flag]"
+        );
+        assert!(!embedded_res.text.contains("hunter2pass"));
+        assert!(!embedded_res.text.contains("staple"));
+        assert!(!embedded_res.text.contains("second"));
+
+        let sentinel_only_adj = format!("--password \"{fake_aws}\" --token \"second secret\"");
+        let sentinel_only_res = scrub_text(&sentinel_only_adj).unwrap();
+        assert!(sentinel_only_res.blocked);
+        assert_eq!(
+            sentinel_only_res.text,
+            "--password \"[REDACTED:aws_access_key]\" [REDACTED:cli_secret_flag]"
+        );
+
+        // Short adjacent flags and normal non-secret CLI flags must not false-positive.
+        for benign in [
+            r#"--password "foo" --token "bar""#,
+            r#"--title "my \"quoted\" bug report" --host "example.com""#,
+            r#"--summary "unclosed quote on non-secret flag"#,
+            r#"--password-file "/etc/example/pass.txt""#,
+            r#"--password --verbose"#,
+        ] {
+            let res = scrub_text(benign).unwrap();
+            assert!(!res.blocked, "unexpected block on benign input: {benign}");
+            assert_eq!(res.total_redactions, 0, "unexpected redaction on {benign}");
+            assert_eq!(res.text, benign);
+        }
+    }
+
+    #[test]
+    fn scrubber_preserves_kv_unclosed_escaped_quote_fallback() {
+        for (input, expected) in [
+            (
+                r#"password="my \"hunter2hunter2"#,
+                "[REDACTED:secret_assignment]",
+            ),
+            (
+                r#"password="my \"correct horse\""#,
+                "[REDACTED:secret_assignment]",
+            ),
+            (
+                r#"password="my \"secret horse\" battery"#,
+                "[REDACTED:secret_assignment] battery",
+            ),
+            (
+                r#"api_key: 'a \'Zx81kfQpLm\' b"#,
+                "[REDACTED:secret_assignment] b",
+            ),
+            (
+                r#"password="hunter\"two three\"four"#,
+                "[REDACTED:secret_assignment]",
+            ),
+        ] {
+            let res = scrub_text(input).unwrap();
+            assert!(res.blocked, "expected blocked=true for {input}");
+            assert_eq!(res.text, expected, "unexpected output for {input}");
+        }
+    }
+
+    #[test]
+    fn scrubber_redacts_closed_quoted_secrets_with_bare_cr_and_bounds_crlf() {
+        for (input, expected) in [
+            (
+                "password=\"ab\rcdefghij klm\"",
+                "[REDACTED:secret_assignment]",
+            ),
+            (
+                "password=\"correct\rhorse battery\"",
+                "[REDACTED:secret_assignment]",
+            ),
+            (
+                "--password \"abc\rdefghij klm\"",
+                "[REDACTED:cli_secret_flag]",
+            ),
+            // Unclosed CLI values with bare CR before escaped quotes must also redact through CR.
+            (
+                "--password \"ab\rcdefghij\\\"klm",
+                "[REDACTED:cli_secret_flag]",
+            ),
+            (
+                "--password \"ab\rcdefghij\\\" k \\\" z",
+                "[REDACTED:cli_secret_flag]",
+            ),
+            (
+                "--token 'sW10000q\rsW10001q\\'\\'|",
+                "[REDACTED:cli_secret_flag]",
+            ),
+            (
+                "cmd --password \"correct horse battery\rkeep same line",
+                "cmd [REDACTED:cli_secret_flag]",
+            ),
+        ] {
+            let res = scrub_text(input).unwrap();
+            assert!(res.blocked, "expected blocked=true for {input:?}");
+            assert_eq!(res.text, expected, "unexpected output for {input:?}");
+        }
+
+        // Unclosed CRLF CLI flags still stop cleanly before `\r\n`.
+        let crlf_unclosed = "cmd --password \"correct horse battery\r\nkeep next line";
+        let crlf_res = scrub_text(crlf_unclosed).unwrap();
+        assert!(crlf_res.blocked);
+        assert_eq!(
+            crlf_res.text,
+            "cmd [REDACTED:cli_secret_flag]\r\nkeep next line"
+        );
     }
 
     #[test]

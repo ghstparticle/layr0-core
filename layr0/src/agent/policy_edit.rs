@@ -553,6 +553,46 @@ max_ttl_secs = 60
         assert_eq!(leftovers, 2, "policy.toml and its lock");
     }
 
+    #[test]
+    fn peer_edit_preserves_wake_table_intact() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let policy_path = dir.path().join("policy.toml");
+        fs::write(
+            &policy_path,
+            r#"peer_mode = "open"
+allowed_peers = []
+
+[wake]
+enabled = true
+mode = "command"
+debounce_ms = 250
+timeout_ms = 5000
+command = ["/usr/bin/true"]
+"#,
+        )
+        .unwrap();
+
+        let file = PolicyFile::read(dir.path()).unwrap();
+        assert!(file
+            .apply(&PeerEdit::Add {
+                did: "did:webvh:abc:example.com:agents:bob",
+                pin: true,
+                lease: None,
+            })
+            .unwrap());
+
+        let reloaded = PolicyFile::read(dir.path()).unwrap();
+        assert_eq!(reloaded.config.peer_mode, PeerMode::Allowlist);
+        assert_eq!(
+            reloaded.config.allowed_peers,
+            vec!["did:webvh:abc:example.com:agents:bob"]
+        );
+        let wake = reloaded.config.wake.expect("wake table preserved");
+        assert!(wake.enabled);
+        assert_eq!(wake.debounce_ms, 250);
+        assert_eq!(wake.command, vec!["/usr/bin/true"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_new_file_is_private_and_an_old_one_keeps_its_mode() {

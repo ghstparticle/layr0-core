@@ -27,6 +27,7 @@ use layr0::custody::lifecycle::staged_change;
 use layr0::custody::CustodyIdentity;
 use layr0::doctor::run_doctor;
 use layr0::init::{run_init, InitArgs};
+use layr0::launchd::run_print_launchd;
 use layr0::lifecycle::{run_recover, run_revoke, run_rotate};
 use layr0::mcp::{oauth_secret, run_mcp, McpSubcommandArgs, OAuthOptions};
 use layr0::messaging::{
@@ -128,6 +129,11 @@ async fn dispatch(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             action: Some(AgentSubcommand::PrintSystemd(args)),
             ..
         } => run_print_systemd(&args),
+
+        Command::Agent {
+            action: Some(AgentSubcommand::PrintLaunchd(args)),
+            ..
+        } => run_print_launchd(&args),
 
         Command::Agent {
             action: Some(AgentSubcommand::Status(args)),

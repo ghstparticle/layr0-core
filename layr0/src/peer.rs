@@ -405,7 +405,7 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
         {
             operator.connect_relay(DEFAULT_MANAGED_RELAY_URL).await?;
         }
-        answer_invite(&operator, &did, None)
+        answer_invite(&operator, &did, None, None)
             .await
             .map_err(|e| format!("the invite cannot be answered: {e}. The peer was not added"))?;
     }
@@ -428,8 +428,14 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
     }
     let live = target.reload(None).await?;
 
+    let mut invite_session_ready = None;
     if let Some(link) = &link {
-        answer_invite(&operator, &did, Some(link))
+        let wait_timeout_ms = if args.no_wait {
+            Some(0)
+        } else {
+            Some(crate::agent::invites::DEFAULT_INVITE_ACK_WAIT_MS)
+        };
+        let ready = answer_invite(&operator, &did, Some(link), wait_timeout_ms)
             .await
             .map_err(|e| {
                 format!(
@@ -437,6 +443,7 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
                      link still works; run the same command again"
                 )
             })?;
+        invite_session_ready = Some(ready);
     }
     let status = match (&link, changed) {
         (Some(_), _) => "answered",
@@ -446,13 +453,27 @@ async fn run_add(args: PeerAddArgs) -> CliResult<i32> {
     let label = target.alias(&did).unwrap_or_else(|| did.clone());
     let mode = PolicyFile::read(&target.state_dir)?.config.peer_mode;
     if link.is_some() {
-        say(&format!(
-            "answered the invite; {label} admits this agent once its own agent has read the answer"
-        ));
+        if invite_session_ready == Some(true) {
+            say(&format!(
+                "answered the invite; {label} confirmed pairing and the Wire v2 session is ready"
+            ));
+        } else {
+            say(&format!(
+                "answered the invite; {label} admits this agent once its own agent has read the answer"
+            ));
+        }
     } else if changed && !was_pinned && mode == PeerMode::Allowlist {
         say(&format!("{label} is admitted"));
     }
-    report(&target, &args.common, status, &did, live, warnings)
+    report(
+        &target,
+        &args.common,
+        status,
+        &did,
+        live,
+        warnings,
+        invite_session_ready,
+    )
 }
 
 fn cut_off_warning(did: &str, live: Option<&LivePeers>) -> String {
@@ -477,6 +498,7 @@ fn report(
     did: &str,
     live: Option<LivePeers>,
     warnings: Warnings,
+    session_ready: Option<bool>,
 ) -> CliResult<i32> {
     if live.is_none() {
         say("layr0 agent is not running; policy.toml applies when it starts");
@@ -484,7 +506,7 @@ fn report(
     let config = PolicyFile::read(&target.state_dir)?.config;
     let lease = config.peer_leases.get(did);
     if common.json {
-        let report = json!({
+        let mut report = json!({
             "status": status,
             "did": did,
             "alias": target.alias(did),
@@ -495,6 +517,9 @@ fn report(
             "disconnected": live.map(|l| l.disconnected).unwrap_or_default(),
             "warnings": warnings.0,
         });
+        if let Some(ready) = session_ready {
+            report["session_ready"] = json!(ready);
+        }
         print_line(&report.to_string())?;
     } else {
         print_line(&format!("{status} {did}"))?;
@@ -556,7 +581,7 @@ async fn run_rm(peer: &str, yes: bool, common: &PeerCommonArgs) -> CliResult<i32
         })?;
     }
     forget_trust_in(&target.state_dir, &did)?;
-    report(&target, common, "removed", &did, live, warnings)
+    report(&target, common, "removed", &did, live, warnings, None)
 }
 
 async fn run_renew(peer: &str, args: &LeaseArgs, common: &PeerCommonArgs) -> CliResult<i32> {
@@ -571,7 +596,15 @@ async fn run_renew(peer: &str, args: &LeaseArgs, common: &PeerCommonArgs) -> Cli
     let changed = policy.apply(&PeerEdit::SetLease { did: &did, lease })?;
     let live = target.reload(None).await?;
     let status = if changed { "renewed" } else { "unchanged" };
-    report(&target, common, status, &did, live, Warnings::default())
+    report(
+        &target,
+        common,
+        status,
+        &did,
+        live,
+        Warnings::default(),
+        None,
+    )
 }
 
 async fn run_reload(common: &PeerCommonArgs) -> CliResult<i32> {
@@ -851,13 +884,24 @@ fn expand_reference(reference: &str) -> Option<String> {
 /// Have the daemon answer the invite, or with `link: None` only check that it can.
 ///
 /// The daemon resolves the keys and sends, because an operator may not be allowed on `agent.sock`.
-async fn answer_invite(daemon: &Daemon, did: &str, link: Option<&InviteLink>) -> CliResult<()> {
+/// Returns `true` if the inviter confirmed pairing and Wire v2 readiness before returning.
+async fn answer_invite(
+    daemon: &Daemon,
+    did: &str,
+    link: Option<&InviteLink>,
+    wait_timeout_ms: Option<u64>,
+) -> CliResult<bool> {
     let op = AgentOp::AnswerInvite {
         peer_did: did.to_string(),
         token: link.map(|link| SecretString::new(link.token.to_string())),
+        wait_timeout_ms,
     };
     match daemon.call(&op).await? {
-        AgentResponse::InviteAnswer { sent, .. } if sent == link.is_some() => Ok(()),
+        AgentResponse::InviteAnswer {
+            sent,
+            session_ready,
+            ..
+        } if sent == link.is_some() => Ok(session_ready),
         other => Err(unexpected(&other)),
     }
 }

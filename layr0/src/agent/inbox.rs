@@ -156,12 +156,18 @@ impl InboxTracker {
         );
     }
 
-    fn confirm_session(&mut self, from_did: &str) {
+    pub(super) fn confirm_session(&mut self, from_did: &str) {
         if !self.senders.contains_key(from_did) {
             self.bump(from_did);
         }
         if let Some(arrival) = self.senders.get_mut(from_did) {
             arrival.session_confirmed = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn clear_session_confirmed(&mut self, from_did: &str) {
+        if let Some(arrival) = self.senders.get_mut(from_did) {
+            arrival.session_confirmed = None;
         }
     }
 
@@ -578,6 +584,33 @@ impl AgentDaemon {
         self.inbox_tracker.lock().invalidate_sealed_peek();
     }
 
+    /// Quiet peer registration for invite pairing: always verifies `peer_webvh_log` and
+    /// persists/advances monotonic tips in `peers_by_did` + `peers.cbor` without touching
+    /// `relay_poll_lock` or sending `0x07`. Unchanged verified peers keep their existing
+    /// `peer_id` and session atomically inside `commit_peer_registration`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn op_ensure_peer_quiet(
+        &self,
+        creds: PeerCredentials,
+        peer_did: String,
+        x25519_b64: String,
+        mlkem768_b64: Option<String>,
+        mldsa65_b64: Option<String>,
+        peer_webvh_log: Option<WebvhLogBundle>,
+    ) -> AgentResponse {
+        self.op_connect_quiet(
+            creds,
+            peer_did,
+            x25519_b64,
+            Vec::new(),
+            None,
+            mlkem768_b64,
+            mldsa65_b64,
+            peer_webvh_log,
+        )
+        .await
+    }
+
     /// Register `peer_did`, keeping a session that is known to be alive.
     ///
     /// `Connect` always replaces the session. That is wrong for a CLI that runs it before every
@@ -852,6 +885,10 @@ impl AgentDaemon {
                                                                 answered_init: entry
                                                                     .answered_init
                                                                     .clone(),
+                                                                answered_init_repeats_left: entry
+                                                                    .answered_init_repeats_left,
+                                                                post_invite_repeat_budget: entry
+                                                                    .post_invite_repeat_budget,
                                                             };
                                                             let mut staged_peers: Vec<
                                                                 PersistedPeerBookEntry,
@@ -1078,7 +1115,7 @@ impl AgentDaemon {
         }
     }
 
-    fn pending_senders(&self, from_did: Option<&str>) -> (u64, Vec<PendingSender>) {
+    pub(super) fn pending_senders(&self, from_did: Option<&str>) -> (u64, Vec<PendingSender>) {
         self.expire_message_leases();
         let mut counts: HashMap<String, usize> = HashMap::new();
         for from_did in self.inbound_queue.lock().waiting() {
@@ -1109,6 +1146,17 @@ impl AgentDaemon {
             .collect();
         pending.sort_by_key(|p| p.last_seq);
         (tracker.seq, pending)
+    }
+
+    /// Returns `true` when an incremental `type=sealed_pq_v1` peek is due (either a WS push
+    /// arrived since the last complete peek, or the sealed peek TTL has elapsed).
+    pub(super) fn sealed_peek_is_due(&self) -> bool {
+        if self.has_unpeeked_ws_push() {
+            return true;
+        }
+        let tracker = self.inbox_tracker.lock();
+        let ttl = self.sealed_peek_ttl(&tracker);
+        !tracker.sealed.peeked_at.is_some_and(|t| t.elapsed() < ttl)
     }
 
     /// List sealed envelopes waiting on the relay without decrypting or acknowledging them.

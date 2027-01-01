@@ -77,11 +77,16 @@ layr0 peer add '<link>' --as alice        # Bob: quote it, the shell treats # sp
 ```
 
 Bob's agent verifies yours, pins it, and sends the token back in a sealed message. Your agent checks
-Bob's DID and signature, spends the token, and pins Bob as `untrusted`. If Bob was pinned already,
-he keeps the trust he had, unless his lease had expired. `layr0 status` and `layr0 peer list` then
-show who paired, for seven days. Both agents have to be running, published with `layr0 publish`, and
-on the same relay. `peer add '<link>'` first checks that Bob's agent can answer, and changes nothing
-if it cannot. In open mode, it follows the rule above: it admits nobody new and cuts nobody off.
+Bob's DID and signature, spends the token, pins Bob as `untrusted`, and pre-registers Bob's verified
+Wire v2 keys so Bob's first live message does not race registration. By default, `layr0 peer add '<link>'`
+waits up to 5 seconds for Alice to confirm pairing and Wire v2 readiness (pass `--no-wait` to return
+immediately after sending the answer); if Alice is slow, Bob's daemon also retries initial post-invite
+Wire v2 setup with bounded backoff without weakening fail-closed rejection for unpaired senders.
+If Bob was pinned already, he keeps the trust he had, unless his lease had expired. `layr0 status`
+and `layr0 peer list` then show who paired, for seven days. Both agents have to be running, published
+with `layr0 publish`, and on the same relay. `peer add '<link>'` first checks that Bob's agent can
+answer, and changes nothing if it cannot. In open mode, it follows the rule above: it admits nobody
+new and cuts nobody off.
 
 | Option | Meaning |
 |---|---|

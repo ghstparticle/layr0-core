@@ -385,6 +385,11 @@ pub fn extract_mldsa65_multikey(verification_method: &str) -> Result<(String, Ml
     }
 }
 
+/// Actionable upgrade hint appended when an unrecognized or unsupported
+/// `did:webvh` Data Integrity cryptosuite is rejected.
+const CRYPTOSUITE_UPGRADE_HINT: &str =
+    "(hint: this peer may be using a newer Layr0 cryptosuite; upgrade layr0 to the latest release, e.g. >= 0.6.0 for mldsa65-jcs-2026)";
+
 /// Verify a raw JSON `proof_val` as either an `eddsa-jcs-2022` or `mldsa65-jcs-2026`
 /// Data Integrity Proof over `document_without_proof`, enforcing strict cryptosuite-to-key
 /// algorithm binding and returning the verified signer multikey and algorithm.
@@ -415,7 +420,7 @@ pub fn verify_data_integrity_proof(
             })
         }
         other => Err(SdkError::Deserialization(format!(
-            "rejected non-conformant cryptosuite '{other}' (did:webvh:1.0 requires '{DI_CRYPTOSUITE_EDDSA_JCS_2022}' or '{DI_CRYPTOSUITE_MLDSA65_JCS_2026}')"
+            "rejected non-conformant cryptosuite '{other}' (did:webvh:1.0 requires '{DI_CRYPTOSUITE_EDDSA_JCS_2022}' or '{DI_CRYPTOSUITE_MLDSA65_JCS_2026}') {CRYPTOSUITE_UPGRADE_HINT}"
         ))),
     }
 }
@@ -453,7 +458,7 @@ pub fn verify_eddsa_jcs_2022_proof(
         .ok_or_else(|| SdkError::Deserialization("proof missing 'cryptosuite'".into()))?;
     if cryptosuite != DI_CRYPTOSUITE_EDDSA_JCS_2022 {
         return Err(SdkError::Deserialization(format!(
-            "rejected non-conformant cryptosuite '{cryptosuite}' (expected '{DI_CRYPTOSUITE_EDDSA_JCS_2022}')"
+            "rejected non-conformant cryptosuite '{cryptosuite}' (expected '{DI_CRYPTOSUITE_EDDSA_JCS_2022}') {CRYPTOSUITE_UPGRADE_HINT}"
         )));
     }
 
@@ -537,7 +542,7 @@ pub fn verify_mldsa65_jcs_2026_proof(
         .ok_or_else(|| SdkError::Deserialization("proof missing 'cryptosuite'".into()))?;
     if cryptosuite != DI_CRYPTOSUITE_MLDSA65_JCS_2026 {
         return Err(SdkError::Deserialization(format!(
-            "rejected non-conformant cryptosuite '{cryptosuite}' (expected '{DI_CRYPTOSUITE_MLDSA65_JCS_2026}')"
+            "rejected non-conformant cryptosuite '{cryptosuite}' (expected '{DI_CRYPTOSUITE_MLDSA65_JCS_2026}') {CRYPTOSUITE_UPGRADE_HINT}"
         )));
     }
 
@@ -583,4 +588,42 @@ pub fn verify_mldsa65_jcs_2026_proof(
         .map_err(|_| SdkError::SignatureVerificationFailed)?;
 
     Ok(multikey)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_cryptosuite_rejection_includes_upgrade_hint() {
+        let doc = json!({ "id": "did:webvh:example:host:agents:alice" });
+        let unknown_proof = json!({
+            "type": DI_PROOF_TYPE,
+            "cryptosuite": "mldsa87-jcs-2028",
+            "proofPurpose": DI_PROOF_PURPOSE_ASSERTION,
+            "verificationMethod": "did:key:z6Mkexample#z6Mkexample",
+            "proofValue": "z1111"
+        });
+
+        for err in [
+            verify_data_integrity_proof(&doc, &unknown_proof).unwrap_err(),
+            verify_eddsa_jcs_2022_proof(&doc, &unknown_proof).unwrap_err(),
+            verify_mldsa65_jcs_2026_proof(&doc, &unknown_proof).unwrap_err(),
+        ] {
+            match err {
+                SdkError::Deserialization(msg) => {
+                    assert!(
+                        msg.contains("rejected non-conformant cryptosuite 'mldsa87-jcs-2028'"),
+                        "unexpected message: {msg}"
+                    );
+                    assert!(
+                        msg.contains("upgrade layr0") && msg.contains("mldsa65-jcs-2026"),
+                        "expected actionable upgrade hint in error message, got: {msg}"
+                    );
+                }
+                other => panic!("expected SdkError::Deserialization, got {other:?}"),
+            }
+        }
+    }
 }

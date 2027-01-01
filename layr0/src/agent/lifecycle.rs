@@ -200,6 +200,7 @@ impl AgentDaemon {
             entry.last_handshake_init_at = None;
             entry.repeatable_init = None;
             entry.answered_init = None;
+            entry.answered_init_repeats_left = 0;
             self.v2_peer_dir.remove_peer(entry.peer_id);
             self.register_v2_responder(entry.peer_id, entry.x25519_pub, &entry.did, entry.addr);
             if compromised {

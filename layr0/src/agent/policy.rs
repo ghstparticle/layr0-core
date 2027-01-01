@@ -26,6 +26,7 @@ use layr0_mcp::leases::{check_peer_settings, OnExpiry, PeerLeases};
 use layr0_sdk::delegation_v2::{normalize_addr_spec, PolicyPredicate};
 use layr0_sdk::egress::EgressPolicy;
 
+pub use super::wake::{WakeConfig, WakeMode};
 pub use layr0_mcp::leases::PeerMode;
 
 /// Maximum default delegation TTL (24 hours per R9 / U13).
@@ -142,9 +143,14 @@ pub struct PolicyConfig {
     /// ALWAYS take precedence over inline logs, and deactivation ALWAYS wins.
     pub allow_inline_did_logs: bool,
     /// Expiring leases by peer DID, honoured in both peer modes. A peer without one never
-    /// expires. Last, because TOML tables must follow plain values.
+    /// expires. Last scalar-free tables come at the end because TOML tables must follow plain values.
     #[serde(skip_serializing_if = "PeerLeases::is_empty")]
     pub peer_leases: PeerLeases,
+    /// Optional operator-configured native wake dispatcher (`[wake]` table).
+    /// **Default-off** (`None` or `enabled = false`). Strictly operator-configured in
+    /// `<state_dir>/policy.toml`; never editable over IPC or MCP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<WakeConfig>,
 }
 
 impl Default for PolicyConfig {
@@ -170,6 +176,7 @@ impl Default for PolicyConfig {
             trusted_owner_roots: Vec::new(),
             allow_inline_did_logs: false,
             peer_leases: PeerLeases::new(),
+            wake: None,
         }
     }
 }
@@ -185,6 +192,21 @@ impl PolicyConfig {
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let (policy, mode_was_set) =
             Self::from_toml(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        if policy.wake.as_ref().is_some_and(|w| w.enabled) {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&path)
+                .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+            if meta.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "{} has insecure permissions {:04o} while [wake] is enabled; \
+                     run `chmod 600 {}` (must not be group- or world-writable)",
+                    path.display(),
+                    meta.mode() & 0o7777,
+                    path.display()
+                ));
+            }
+        }
         if !mode_was_set && policy.peer_mode == PeerMode::Open {
             tracing::warn!(
                 path = %path.display(),
@@ -213,6 +235,9 @@ impl PolicyConfig {
             policy.peer_mode = PeerMode::Allowlist;
         }
         policy.validate_peers()?;
+        if let Some(wake) = &policy.wake {
+            wake.validate()?;
+        }
         Ok((policy, mode_was_set))
     }
 

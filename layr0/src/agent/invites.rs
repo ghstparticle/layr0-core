@@ -36,6 +36,15 @@ use crate::custody::{atomic_write_bytes_checked, AtomicWriteError};
 /// `type` of the message that answers an invite.
 pub const PAIR_ACCEPT_TYPE: &str = "layr0-pair-accept-v1";
 
+/// Default bounded time `layr0 peer add <invite>` waits for the inviter to redeem the invite
+/// and complete Wire v2 setup (overridable via `--no-wait`, backward-compatible with older/offline inviters).
+pub const DEFAULT_INVITE_ACK_WAIT_MS: u64 = 5_000;
+/// Hard ceiling on `AnswerInvite.wait_timeout_ms` so callers cannot stall the daemon indefinitely.
+const MAX_INVITE_ACK_WAIT_MS: u64 = 15_000;
+/// Brief pause after sending `layr0-pair-accept-v1` before the first `0x07` probe so the inviter's
+/// `sweep_invites` can process the invite-accept first.
+const POST_INVITE_INITIAL_GRACE: Duration = Duration::from_millis(100);
+
 pub const MIN_INVITE_TTL_SECS: u64 = 60;
 pub const MAX_INVITE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_OPEN_INVITES: usize = 16;
@@ -329,6 +338,7 @@ impl AgentDaemon {
         creds: PeerCredentials,
         peer_did: String,
         token: Option<SecretString>,
+        wait_timeout_ms: Option<u64>,
     ) -> AgentResponse {
         let audit = |decision: &str, detail: &str| {
             let peer = sanitize_audit_token(&peer_did, 160);
@@ -394,11 +404,15 @@ impl AgentDaemon {
             return AgentResponse::InviteAnswer {
                 peer_did,
                 sent: false,
+                session_ready: false,
             };
         };
 
+        // Register the inviter's verified keys quietly BEFORE sending `layr0-pair-accept-v1`
+        // (do NOT emit a premature `0x07` handshake before the inviter has received our invite
+        // answer, or the inviter will drop it as unregistered/denied).
         let registered = self
-            .op_ensure_peer(
+            .op_ensure_peer_quiet(
                 creds,
                 peer_did.clone(),
                 BASE64_STANDARD.encode(keys.x25519),
@@ -424,13 +438,127 @@ impl AgentDaemon {
             .await
         {
             AgentResponse::Sent { .. } => {
-                audit("allowed", "sent");
+                // Any Wire v2 session that predated this invite answer may be dead on the inviter
+                // (e.g. after `peer rm` or a restart). Retire it now so neither `peer add` nor a
+                // subsequent `send` can treat a stale local session as post-invite readiness.
+                self.clear_stale_session_for_reinvite(&peer_did).await;
+                self.note_recent_invite_answer(&peer_did);
+                let mut session_ready = false;
+                let wait_ms = wait_timeout_ms.unwrap_or(0).min(MAX_INVITE_ACK_WAIT_MS);
+                if wait_ms > 0 {
+                    if let Some(relay) = self.current_relay_client() {
+                        let total_wait = Duration::from_millis(wait_ms);
+                        let grace = POST_INVITE_INITIAL_GRACE.min(total_wait);
+                        if !grace.is_zero() {
+                            tokio::time::sleep(grace).await;
+                        }
+                        let remaining = total_wait.saturating_sub(grace);
+                        let peer_info = self
+                            .peers_by_did
+                            .lock()
+                            .get(&peer_did)
+                            .map(|e| (e.peer_id, e.x25519_pub));
+                        if let Some((peer_id, peer_pub)) = peer_info {
+                            match self
+                                .establish_post_invite_relay_session(
+                                    &peer_did, peer_id, &peer_pub, &relay, remaining,
+                                )
+                                .await
+                            {
+                                Ok(ready) => session_ready = ready,
+                                Err(e) => {
+                                    tracing::debug!(
+                                        peer = %sanitize_audit_token(&peer_did, 160),
+                                        error = %sanitize_audit_token(&e, 200),
+                                        "post-invite readiness handshake did not complete within wait window"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                audit(
+                    "allowed",
+                    if session_ready {
+                        "sent session_ready=true"
+                    } else {
+                        "sent session_ready=false"
+                    },
+                );
                 AgentResponse::InviteAnswer {
                     peer_did,
                     sent: true,
+                    session_ready,
                 }
             }
             other => other,
+        }
+    }
+
+    /// Pre-register an invited peer's verified `did:webvh` keys in `peers_by_did` + `peers.cbor`
+    /// right after redeeming its invite, without initiating an unsolicited `0x07` handshake.
+    ///
+    /// This ensures the inviter immediately accepts the invitee's first Wire v2 `0x07` instead of
+    /// dropping it as `unregistered sender 0x07` while keeping admission strictly fail-closed for
+    /// all uninvited/unpinned peers.
+    pub(super) async fn register_invited_peer(&self, peer_did: &str) {
+        let Ok(peer) = ValidatedPeerDid::parse(peer_did) else {
+            return;
+        };
+        let no_pins = serde_json::json!({});
+        let keys = match resolve_peer_keys_with_evidence(
+            &peer,
+            &no_pins,
+            self.allow_insecure_local_relay,
+            &self.egress,
+        )
+        .await
+        {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::warn!(
+                    peer = %sanitize_audit_token(peer_did, 160),
+                    error = %sanitize_audit_token(&e.message, 200),
+                    "invited peer pinned in policy.toml, but could not pre-register Wire v2 keys yet"
+                );
+                return;
+            }
+        };
+        let creds = PeerCredentials {
+            uid: self.daemon_uid,
+            gid: 0,
+            pid: 0,
+        };
+        let resp = self
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.to_string(),
+                BASE64_STANDARD.encode(keys.x25519),
+                keys.mlkem768_b64,
+                keys.mldsa65_b64,
+                keys.webvh_log.map(|log| WebvhLogBundle {
+                    did_jsonl: log.did_jsonl,
+                    witness_json: log.witness_json,
+                }),
+            )
+            .await;
+        match resp {
+            AgentResponse::Error { code, message } => {
+                tracing::warn!(
+                    peer = %sanitize_audit_token(peer_did, 160),
+                    code = %code,
+                    error = %sanitize_audit_token(&message, 200),
+                    "invited peer pinned in policy.toml, but Wire v2 peer-book registration failed"
+                );
+            }
+            _ => {
+                if let Some(entry) = self.peers_by_did.lock().get_mut(peer_did) {
+                    entry.post_invite_repeat_budget = (super::POST_INVITE_HANDSHAKE_BACKOFFS_MS
+                        .len()
+                        .saturating_sub(1))
+                        as u8;
+                }
+            }
         }
     }
 
@@ -602,18 +730,32 @@ impl AgentDaemon {
 
     /// Pin the peers of invites that were consumed but not acted on, for example because the
     /// daemon stopped in between.
-    pub(super) fn finish_pairings(&self) {
+    pub(super) async fn finish_pairings(&self) {
         let unfinished: Vec<Pairing> = {
             let store = self.invites.lock();
             let unfinished = store.file.pairings.iter().filter(|p| !p.pinned);
             unfinished.cloned().collect()
         };
         for pairing in &unfinished {
-            self.finish_pairing(pairing);
+            if self.finish_pairing(pairing) {
+                self.register_invited_peer(&pairing.did).await;
+            }
         }
     }
 
-    fn finish_pairing(&self, pairing: &Pairing) {
+    fn finish_pairing(&self, pairing: &Pairing) -> bool {
+        let _finish_guard = self.pairing_finish_lock.lock();
+        let still_unfinished = {
+            let store = self.invites.lock();
+            store
+                .file
+                .pairings
+                .iter()
+                .any(|p| p.did == pairing.did && !p.pinned)
+        };
+        if !still_unfinished {
+            return false;
+        }
         let did = &pairing.did;
         let safe_did = sanitize_audit_token(did, 160);
         let audit = |decision: &str| {
@@ -627,11 +769,12 @@ impl AgentDaemon {
             Ok(false) => {
                 tracing::warn!(peer = %safe_did, "dropped the pairing of a blocked peer");
                 self.forget_pairing(did);
-                return audit("denied_blocklist");
+                audit("denied_blocklist");
+                return false;
             }
             Err(e) => {
                 tracing::error!(peer = %safe_did, error = %e, "cannot pin the invited peer yet");
-                return;
+                return false;
             }
         }
         let marked = self.invites.lock().update(|file| {
@@ -644,6 +787,7 @@ impl AgentDaemon {
         }
         tracing::info!(peer = %safe_did, "paired with a peer that redeemed an invite");
         audit("paired");
+        true
     }
 
     /// Pin the peer, or return `false` if the owner has blocked it since it redeemed the invite.
@@ -909,5 +1053,74 @@ mod tests {
             );
             assert!(payload.len() <= 64 + 6 * token.len());
         }
+    }
+
+    /// Regression test (P2-2 #4): when `finish_pairings()` snapshots an unfinished pairing before
+    /// `redeem_invite()` marks it pinned, `finish_pairing` MUST re-check `still_unfinished` under
+    /// `pairing_finish_lock` and skip the duplicate instead of pinning/auditing twice.
+    #[tokio::test]
+    async fn finish_pairing_rechecks_still_unfinished_under_lock_and_audits_once() {
+        use crate::agent::AgentDaemonConfig;
+        use crate::custody::{CustodyIdentity, InitIdentityOptions, StateDirLock};
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &InitIdentityOptions {
+                    host: "example.com".into(),
+                    path_segments: vec!["agents".into(), "alice".into()],
+                    with_legacy_ed25519: false,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.path().join("policy.toml"),
+            "peer_mode = \"allowlist\"\nallowed_peers = []\n",
+        )
+        .unwrap();
+
+        let peer_did = "did:key:z6MkPeer".to_string();
+        let stale_snapshot = Pairing {
+            did: peer_did.clone(),
+            paired_at: Timestamp(1_700_000_000),
+            alias: None,
+            lease: None,
+            pinned: false,
+        };
+        let store_json = serde_json::json!({
+            "invites": [],
+            "pairings": [stale_snapshot],
+        });
+        std::fs::write(
+            dir.path().join("invites.json"),
+            serde_json::to_vec(&store_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+
+        assert!(
+            daemon.finish_pairing(&stale_snapshot),
+            "first finish_pairing must pin the unfinished pairing"
+        );
+        assert!(
+            !daemon.finish_pairing(&stale_snapshot),
+            "second finish_pairing with stale snapshot must recheck still_unfinished under lock and skip"
+        );
+        let audit = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert_eq!(
+            audit.matches("\"invite_redeem\"").count(),
+            1,
+            "invite_redeem must be audited exactly once: {audit}"
+        );
     }
 }

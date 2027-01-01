@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -595,6 +595,7 @@ async fn an_invite_that_cannot_be_answered_changes_nothing() {
     let check = AgentOp::AnswerInvite {
         peer_did: alice.did.clone(),
         token: None,
+        wait_timeout_ms: None,
     };
     match bob.call(check).await {
         AgentResponse::Error { code, .. } => assert_eq!(code, "peer_blocked"),
@@ -626,6 +627,7 @@ async fn answering_a_deactivated_peer_retires_its_registration() {
     let answer = AgentOp::AnswerInvite {
         peer_did: gone.clone(),
         token: None,
+        wait_timeout_ms: None,
     };
     match alice.call(answer).await {
         AgentResponse::Error { code, message } => {
@@ -715,12 +717,14 @@ async fn looking_for_invite_answers_never_drops_unread_mail() {
 }
 
 /// The invite is consumed on disk before the peer is pinned. A daemon that stops in between
-/// finishes the pairing when it starts again.
+/// finishes the pairing when it starts again, and pre-registers the peer's verified Wire v2 keys
+/// so its first live message works without hitting `unregistered sender 0x07`.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_pairing_is_finished_after_a_restart() {
     let net = Net::start().await;
     let mut alice = net.agent("alice", Some(EMPTY_ALLOWLIST)).await;
-    let bob = net.agent("bob", None).await;
+    let bob_policy = "peer_mode = \"open\"\nallow_sealed_fallback = false\n";
+    let bob = net.agent("bob", Some(bob_policy)).await;
     alice.stop().await;
     let pairing = json!({
         "did": bob.did, "alias": "bob", "pinned": false,
@@ -730,6 +734,37 @@ async fn an_interrupted_pairing_is_finished_after_a_restart() {
     std::fs::write(alice.dir.path().join("invites.json"), store.to_string()).unwrap();
     alice.start().await;
     assert!(alice.pinned(&bob.did).await);
+
+    // P2-2 #2: `finish_pairings` must also pre-register Bob in Alice's peer book so Bob's
+    // immediate live Wire v2 send (`allow_sealed_fallback = false`) succeeds without 0x07 drop.
+    let mut registered = false;
+    for _ in 0..50 {
+        if let AgentResponse::Status { peer_count, .. } = alice.call(AgentOp::Status).await {
+            if peer_count == 1 {
+                registered = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        registered,
+        "finish_pairings must pre-register the crash-recovered peer in peers_by_did"
+    );
+    let sent = bob
+        .json(&["send", &alice.did, "after crash recovery", LOCAL_DID])
+        .await;
+    assert_eq!(sent["mode"], "wire-v2", "{sent}");
+    let got = alice.wait("20").await.expect("alice must receive message");
+    assert_eq!(got["message"]["data"]["text"], "after crash recovery");
+    assert_eq!(
+        alice
+            .read("audit.jsonl")
+            .matches("\"invite_redeem\"")
+            .count(),
+        1,
+        "crash-recovered pairing must be audited exactly once"
+    );
 
     // Removing the peer also forgets the pairing.
     alice.json(&["peer", "rm", "bob", "--yes"]).await;
@@ -816,6 +851,7 @@ async fn only_the_operator_socket_manages_peers() {
         AgentOp::AnswerInvite {
             peer_did: alice.did.clone(),
             token: None,
+            wait_timeout_ms: None,
         },
     ] {
         match agent_socket.call(&op).await.unwrap() {
@@ -1159,6 +1195,603 @@ fn every_policy_key_is_type_checked_by_all_three_readers() {
             "{key} is missing in the wake script"
         );
     }
+}
+
+/// Start a tiny HTTP relay proxy in front of `upstream_url` that suppresses
+/// `GET /v2/messages?...type=sealed_pq_v1` (used by `sweep_invites`) while
+/// `hold_invite_sweep` is `true`, forwarding all other requests (including
+/// `session_setup` `0x07` packets!) directly to `upstream_url`.
+async fn start_delayed_invite_relay_with_proxy(
+    hold_invite_sweep: Arc<AtomicBool>,
+) -> (RelayServer, TempDir, String) {
+    use axum::body::{to_bytes, Body};
+    use axum::extract::State;
+    use axum::http::{Request, Response, StatusCode};
+    use axum::Router;
+    use layr0_relay::config::RelayConfig;
+
+    #[derive(Clone)]
+    struct ProxyState {
+        upstream: String,
+        hold: Arc<AtomicBool>,
+        client: reqwest::Client,
+    }
+
+    async fn forward(State(state): State<ProxyState>, req: Request<Body>) -> Response<Body> {
+        let path_and_query = req
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        if req.method() == axum::http::Method::GET
+            && path_and_query.starts_with("/v2/messages")
+            && path_and_query.contains("type=sealed_pq_v1")
+            && state.hold.load(Ordering::SeqCst)
+        {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"messages":[],"has_more":false}"#))
+                .unwrap();
+        }
+
+        let target = format!("{}{}", state.upstream, path_and_query);
+        let method = req.method().clone();
+        let headers = req.headers().clone();
+        let body = to_bytes(req.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+
+        let mut out = state.client.request(method, target).body(body);
+        for (name, value) in &headers {
+            if name != axum::http::header::HOST {
+                out = out.header(name, value);
+            }
+        }
+        match out.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let resp_headers = resp.headers().clone();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let mut builder = Response::builder().status(status);
+                for (name, value) in &resp_headers {
+                    if name != axum::http::header::TRANSFER_ENCODING {
+                        builder = builder.header(name, value);
+                    }
+                }
+                builder.body(Body::from(bytes)).unwrap()
+            }
+            Err(_) => Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::empty())
+                .unwrap(),
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let relay_dir = TempDir::new().unwrap();
+    let relay = RelayServer::start(RelayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_path: relay_dir.path().join("r.db").to_string_lossy().into_owned(),
+        public_url: Some(proxy_url.clone()),
+        allow_insecure_local_did: true,
+        ..RelayConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let state = ProxyState {
+        upstream: relay.base_url(),
+        hold: hold_invite_sweep,
+        client: reqwest::Client::new(),
+    };
+    let app = Router::new().fallback(forward).with_state(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (relay, relay_dir, proxy_url)
+}
+
+/// Regression test for the post-invite `unregistered sender 0x07` race:
+/// 1. Normal `peer add <invite>` waits for inviter registration & Wire v2 readiness, so the
+///    first message delivers cleanly over forward-secret Wire v2 with zero `0x07` drops.
+/// 2. Even when the invitee uses `--no-wait` and sends immediately while a slow inviter daemon
+///    actively drops the early `0x07` and only processes the invite-accept ~400 ms AFTER the
+///    first send starts, bounded post-pairing retry STILL delivers the first message over
+///    forward-secret Wire v2 (`allow_sealed_fallback = false`, `mode == "wire-v2"`).
+#[tokio::test(flavor = "multi_thread")]
+async fn post_invite_delayed_inviter_still_delivers_first_wire_v2_message() {
+    let net = Net::start().await;
+
+    // Part 1: live inviter + default `peer add <invite>` confirms Wire v2 readiness before returning.
+    let alice_fast = net.agent("alicefast", Some(EMPTY_ALLOWLIST)).await;
+    let bob_fast_policy = format!("{EMPTY_ALLOWLIST}allow_sealed_fallback = false\n");
+    let bob_fast = net.agent("bobfast", Some(&bob_fast_policy)).await;
+    let fast_invite = alice_fast.invite(&["--as", "bobfast"]).await;
+    let fast_link = fast_invite["link"].as_str().unwrap();
+
+    let answered = bob_fast.add(fast_link, &["--as", "alicefast"]).await;
+    assert_eq!(answered["status"], "answered");
+    assert_eq!(answered["session_ready"], true, "{answered}");
+
+    // Inviter must have pre-registered the invitee in its peer book (never left at peers=0).
+    let alice_fast_status = AgentClient::new(alice_fast.daemon.as_ref().unwrap().socket_path())
+        .call(&AgentOp::Status)
+        .await
+        .unwrap();
+    match alice_fast_status {
+        AgentResponse::Status { peer_count, .. } => {
+            assert_eq!(
+                peer_count, 1,
+                "invite_redeem -> paired must register invitee in inviter peer book"
+            );
+        }
+        other => panic!("unexpected alice_fast status: {other:?}"),
+    }
+
+    let fast_sent = bob_fast
+        .json(&["send", "alicefast", "hello fast wire-v2", LOCAL_DID])
+        .await;
+    assert_eq!(fast_sent["mode"], "wire-v2", "{fast_sent}");
+    let got_fast = alice_fast.wait("20").await.unwrap_or_else(|| {
+        panic!(
+            "alice_fast did not receive fast wire-v2 message!\nalice audit:\n{}\nbob audit:\n{}",
+            alice_fast.read("audit.jsonl"),
+            bob_fast.read("audit.jsonl"),
+        )
+    });
+    assert_eq!(got_fast["message"]["data"]["text"], "hello fast wire-v2");
+    let alice_fast_audit = alice_fast.read("audit.jsonl");
+    assert!(
+        !alice_fast_audit.contains("unregistered sender 0x07 dropped"),
+        "fast post-invite path must not drop unregistered 0x07: {alice_fast_audit}"
+    );
+    assert!(
+        !alice_fast_audit.contains("sender denied by allowed_peers"),
+        "fast post-invite path must not emit premature 0x07 before pair-accept: {alice_fast_audit}"
+    );
+    assert_eq!(
+        alice_fast_audit.matches("\"invite_redeem\"").count(),
+        1,
+        "fast post-invite path must redeem invite exactly once: {alice_fast_audit}"
+    );
+    let bob_fast_audit = bob_fast.read("audit.jsonl");
+    assert!(
+        !bob_fast_audit.contains("peer not found for receiver index"),
+        "fast post-invite path must not orphan an in-flight 0x08 receiver index: {bob_fast_audit}"
+    );
+
+    // Part 2: slow inviter daemon whose invite sweep is held back until 400 ms AFTER the
+    // invitee starts sending its first Wire v2 message (so Alice actively drops Bob's early
+    // 0x07 before redeeming the invite!).
+    let hold_invite_sweep = Arc::new(AtomicBool::new(true));
+    let (_delayed_relay, _delayed_relay_dir, proxy_url) =
+        start_delayed_invite_relay_with_proxy(hold_invite_sweep.clone()).await;
+
+    let spawn_on_proxy = |name: &str, policy: &str| {
+        let dir = TempDir::new().unwrap();
+        let did = net.host.create_agent(dir.path(), name);
+        std::fs::write(dir.path().join("policy.toml"), policy).unwrap();
+        let ahead = Ahead::default();
+        let proxy = proxy_url.clone();
+        async move {
+            let mut cfg = layr0::agent::AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+            cfg.accept_weak_custody = true;
+            cfg.allow_insecure_local_relay = true;
+            cfg.relay_url = Some(proxy.clone());
+            cfg.relay_ws_enabled = false;
+            cfg.relay_poll_interval = Duration::from_millis(80);
+            cfg.relay_idle_poll_interval = Duration::from_millis(80);
+            cfg.tick_interval = Duration::from_millis(100);
+            cfg.clock = ahead.clock();
+            let daemon = layr0::agent::AgentDaemon::start(cfg)
+                .await
+                .unwrap()
+                .spawn_serving()
+                .await
+                .unwrap();
+            Agent {
+                dir,
+                did,
+                relay_url: proxy,
+                ahead,
+                daemon: Some(daemon),
+            }
+        }
+    };
+
+    let alice = spawn_on_proxy("aliceslow", EMPTY_ALLOWLIST).await;
+    let bob_policy = format!("{EMPTY_ALLOWLIST}allow_sealed_fallback = false\n");
+    let bob = spawn_on_proxy("bobslow", &bob_policy).await;
+
+    let invite = alice.invite(&["--as", "bobslow"]).await;
+    let link = invite["link"].as_str().unwrap();
+
+    // Invitee answers with `--no-wait` so it returns immediately while inviter has NOT yet
+    // processed the invite-accept.
+    let ans = bob.add(link, &["--as", "aliceslow", "--no-wait"]).await;
+    assert_eq!(ans["status"], "answered");
+    assert_eq!(ans["session_ready"], false, "{ans}");
+
+    // Invitee immediately sends its first live Wire v2 message via `AgentOp::Send` (as `layr0 mcp`
+    // and daemon clients do, with `sealed: Some(false)` and `allow_sealed_fallback = false`).
+    // Release the inviter's invite sweep 400 ms AFTER the send starts (by which time Alice's
+    // 80 ms poller has already dropped Bob's first 0x07!).
+    let hold_release = hold_invite_sweep.clone();
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        hold_release.store(false, Ordering::SeqCst);
+    });
+
+    let bob_agent = AgentClient::new(bob.daemon.as_ref().unwrap().socket_path());
+    let send_resp = bob_agent
+        .call(&AgentOp::Send {
+            peer_did: alice.did.clone(),
+            payload: b"first delayed post-invite message".to_vec(),
+            sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
+        })
+        .await
+        .unwrap();
+    release_task.await.unwrap();
+    match send_resp {
+        AgentResponse::Sent {
+            sealed: false,
+            wire_version: 2,
+            ..
+        } => {}
+        other => {
+            panic!("delayed post-invite Wire v2 AgentOp::Send must succeed cleanly, got: {other:?}")
+        }
+    }
+
+    let got = alice
+        .wait("20")
+        .await
+        .expect("inviter must receive first message");
+    assert_eq!(
+        got["message"]["data"]["text"],
+        "first delayed post-invite message"
+    );
+    let bob_slow_audit = bob.read("audit.jsonl");
+    assert!(
+        !bob_slow_audit.contains("peer not found for receiver index"),
+        "post-invite 0x07 retry must keep receiver index alive for in-flight 0x08: {bob_slow_audit}"
+    );
+}
+
+/// Fail-closed security invariant: a genuinely unauthorized/unpaired sender MUST still be
+/// rejected fail-closed on `0x07` (both in allowlist mode and in open mode when unregistered)
+/// without hanging or bypassing admission.
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthorized_unpaired_sender_still_rejected_fail_closed_with_0x07() {
+    let net = Net::start().await;
+
+    // 1. Allowlist mode: unpaired Mallory is rejected with `sender denied by allowed_peers`.
+    let alice_allowlist = net.agent("aliceallow", Some(EMPTY_ALLOWLIST)).await;
+    let mallory_policy = "peer_mode = \"open\"\nallow_sealed_fallback = false\n";
+    let mallory = net.agent("mallory07", Some(mallory_policy)).await;
+
+    let started = std::time::Instant::now();
+    let err = mallory
+        .fails(&["send", &alice_allowlist.did, "intrusion", LOCAL_DID])
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(12),
+        "unauthorized send must fail in bounded time, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.contains("encrypt_failed") || err.contains("not ready"),
+        "{err}"
+    );
+    assert!(alice_allowlist.wait("1").await.is_none());
+    alice_allowlist
+        .audited("sender denied by allowed_peers", 1)
+        .await;
+
+    // 2. Open mode without prior registration: Mallory's `0x07` is still rejected fail-closed
+    //    with `unregistered sender 0x07 dropped` and never bypasses admission.
+    let alice_open = net.agent("aliceopen", None).await;
+    // Give alice_open an unrelated peer so its background poller actively drains `session_setup`.
+    let dummy = net.agent("dummypeer", None).await;
+    alice_open.send(&dummy, "prime", true).await;
+
+    let started = std::time::Instant::now();
+    let err = mallory
+        .fails(&["send", &alice_open.did, "unregistered 0x07", LOCAL_DID])
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(12),
+        "unregistered open-mode send must fail in bounded time, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.contains("encrypt_failed") || err.contains("not ready"),
+        "{err}"
+    );
+    alice_open
+        .audited("unregistered sender 0x07 dropped", 1)
+        .await;
+    assert!(alice_open.wait("1").await.is_none());
+}
+
+/// Regression test (P1-1): when Alice removes Bob (`peer rm`) and later invites Bob again, Bob
+/// still holds his old local Wire v2 session. Answering the new invite MUST retire that stale
+/// session instead of falsely reporting `session_ready: true` on a dead session and silently
+/// losing the next message (tested for both default wait and `--no-wait`).
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_rm_then_reinvite_reestablishes_live_session_and_delivers_message() {
+    let net = Net::start().await;
+    let alice = net.agent("aliceremove", Some(EMPTY_ALLOWLIST)).await;
+    let bob_policy = format!("{EMPTY_ALLOWLIST}allow_sealed_fallback = false\n");
+    let bob = net.agent("bobremove", Some(&bob_policy)).await;
+
+    // 1. Initial invite pairing + first live Wire v2 message.
+    let inv1 = alice.invite(&["--as", "bobremove"]).await;
+    let ans1 = bob
+        .add(inv1["link"].as_str().unwrap(), &["--as", "aliceremove"])
+        .await;
+    assert_eq!(ans1["status"], "answered");
+    assert_eq!(ans1["session_ready"], true, "{ans1}");
+
+    let sent1 = bob.json(&["send", "aliceremove", "one", LOCAL_DID]).await;
+    assert_eq!(sent1["mode"], "wire-v2", "{sent1}");
+    let got1 = alice.wait("20").await.expect("alice must receive one");
+    assert_eq!(got1["message"]["data"]["text"], "one");
+
+    // 2. Alice removes Bob; Bob still holds his dead local upgraded session.
+    let removed = alice.json(&["peer", "rm", "bobremove", "--yes"]).await;
+    assert_eq!(removed["status"], "removed");
+    assert!(!alice.pinned_now(&bob.did).await);
+
+    // 3. Alice invites Bob again; Bob re-answers (default wait) and sends `two`.
+    let inv2 = alice.invite(&["--as", "bobremove"]).await;
+    let ans2 = bob
+        .add(inv2["link"].as_str().unwrap(), &["--as", "aliceremove"])
+        .await;
+    assert_eq!(ans2["status"], "answered");
+    assert_eq!(ans2["session_ready"], true, "{ans2}");
+
+    let sent2 = bob.json(&["send", "aliceremove", "two", LOCAL_DID]).await;
+    assert_eq!(sent2["mode"], "wire-v2", "{sent2}");
+    let got2 = alice.wait("20").await.unwrap_or_else(|| {
+        panic!(
+            "alice must receive `two` after peer rm + re-invite!\nalice audit:\n{}\nbob audit:\n{}",
+            alice.read("audit.jsonl"),
+            bob.read("audit.jsonl"),
+        )
+    });
+    assert_eq!(got2["message"]["data"]["text"], "two");
+
+    // 4. Repeat with `--no-wait` so stale local session retirement is also proven without waiting.
+    alice.json(&["peer", "rm", "bobremove", "--yes"]).await;
+    let inv3 = alice.invite(&["--as", "bobremove"]).await;
+    let ans3 = bob
+        .add(
+            inv3["link"].as_str().unwrap(),
+            &["--as", "aliceremove", "--no-wait"],
+        )
+        .await;
+    assert_eq!(ans3["status"], "answered");
+    assert_eq!(ans3["session_ready"], false, "{ans3}");
+
+    let sent3 = bob.json(&["send", "aliceremove", "three", LOCAL_DID]).await;
+    assert_eq!(sent3["mode"], "wire-v2", "{sent3}");
+    let got3 = alice
+        .wait("20")
+        .await
+        .expect("alice must receive `three` after peer rm + --no-wait re-invite");
+    assert_eq!(got3["message"]["data"]["text"], "three");
+}
+
+/// Regression test (P2-2 #3): when an inviter already holds a live Wire v2 session with a peer
+/// and redeems a second invite from that same peer (invoking `register_invited_peer` ->
+/// `op_ensure_peer_quiet`), `reuse_if_unchanged` MUST preserve the live session instead of
+/// retiring it and causing the peer's next packet to fail with `peer not found for receiver index`.
+#[tokio::test(flavor = "multi_thread")]
+async fn re_redeeming_invite_with_live_session_preserves_session_on_inviter() {
+    let net = Net::start().await;
+    let alice = net.agent("alicereuse", Some(EMPTY_ALLOWLIST)).await;
+    let bob_policy = format!("{EMPTY_ALLOWLIST}allow_sealed_fallback = false\n");
+    let bob = net.agent("bobreuse", Some(&bob_policy)).await;
+
+    // 1. Pair via invite #1 and confirm live Wire v2 session works.
+    let inv1 = alice.invite(&["--as", "bobreuse"]).await;
+    let ans1 = bob
+        .add(inv1["link"].as_str().unwrap(), &["--as", "alicereuse"])
+        .await;
+    assert_eq!(ans1["session_ready"], true, "{ans1}");
+
+    let sent1 = bob
+        .json(&["send", "alicereuse", "before re-redeem", LOCAL_DID])
+        .await;
+    assert_eq!(sent1["mode"], "wire-v2", "{sent1}");
+    assert_eq!(
+        alice.wait("20").await.unwrap()["message"]["data"]["text"],
+        "before re-redeem"
+    );
+    assert!(alice.live_peer(&bob.did).await.unwrap().session);
+
+    // 2. Alice opens invite #2; Bob sends the raw `layr0-pair-accept-v1` sealed message WITHOUT
+    //    resetting Bob's live Wire v2 session, forcing Alice to run `register_invited_peer` while
+    //    her live session with Bob is active.
+    let inv2 = alice.invite(&[]).await;
+    let tok2 = token(inv2["link"].as_str().unwrap()).to_string();
+    let raw_accept = json!({ "type": "layr0-pair-accept-v1", "token": tok2 }).to_string();
+    let bob_agent = AgentClient::new(bob.daemon.as_ref().unwrap().socket_path());
+    match bob_agent
+        .call(&AgentOp::Send {
+            peer_did: alice.did.clone(),
+            payload: raw_accept.into_bytes(),
+            sealed: Some(true),
+            in_reply_to: None,
+            request_receipt: false,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent { sealed: true, .. } => {}
+        other => panic!("expected sealed pair-accept send, got {other:?}"),
+    }
+
+    // Wait for Alice to redeem invite #2 AND finish `register_invited_peer` (`connect` #2).
+    alice.audited("\"invite_redeem\"", 2).await;
+    alice.audited("\"op\":\"connect\"", 2).await;
+
+    // 3. Alice's live session with Bob MUST still be intact, and Bob's next packet under the
+    //    existing Wire v2 session MUST decrypt cleanly on Alice!
+    assert!(
+        alice.live_peer(&bob.did).await.unwrap().session,
+        "register_invited_peer with unchanged verified keys must keep Alice's live session intact"
+    );
+    match bob_agent
+        .call(&AgentOp::Send {
+            peer_did: alice.did.clone(),
+            payload: b"after re-redeem".to_vec(),
+            sealed: Some(false),
+            in_reply_to: None,
+            request_receipt: false,
+        })
+        .await
+        .unwrap()
+    {
+        AgentResponse::Sent {
+            sealed: false,
+            wire_version: 2,
+            ..
+        } => {}
+        other => panic!("expected live Wire v2 send, got {other:?}"),
+    }
+    let got2 = alice.wait("20").await.unwrap_or_else(|| {
+        panic!(
+            "alice dropped packet after re-redeem (session clobbered)!\nalice audit:\n{}",
+            alice.read("audit.jsonl")
+        )
+    });
+    assert_eq!(got2["message"]["data"]["text"], "after re-redeem");
+}
+
+/// Regression test (Round 2 P1-1): when Alice and Bob are already paired with a live 0s-idle
+/// Wire v2 session, Alice creates a second invite, Bob runs `layr0 peer add <link>` (both
+/// default wait AND `--no-wait`), and **Alice (inviter) speaks first** immediately, Bob MUST
+/// keep the pre-invite session draining for inbound decryption so Alice's message is delivered
+/// cleanly with zero `decrypt failed` audit entries, and Bob's subsequent reply also delivers.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_invite_on_live_session_delivers_when_inviter_speaks_first() {
+    let net = Net::start().await;
+    let strict_policy = format!("{EMPTY_ALLOWLIST}allow_sealed_fallback = false\n");
+    let alice = net.agent("alicelivereinv", Some(&strict_policy)).await;
+    let bob = net.agent("boblivereinv", Some(&strict_policy)).await;
+
+    // 1. Initial pairing + live traffic so Alice's session freshness mark is 0s old.
+    let inv1 = alice.invite(&["--as", "boblivereinv"]).await;
+    let ans1 = bob
+        .add(inv1["link"].as_str().unwrap(), &["--as", "alicelivereinv"])
+        .await;
+    assert_eq!(ans1["status"], "answered");
+    assert_eq!(ans1["session_ready"], true, "{ans1}");
+
+    let seed = bob
+        .json(&["send", "alicelivereinv", "seed-live", LOCAL_DID])
+        .await;
+    assert_eq!(seed["mode"], "wire-v2", "{seed}");
+    assert_eq!(
+        alice.wait("20").await.unwrap()["message"]["data"]["text"],
+        "seed-live"
+    );
+
+    // 2. Part A (default wait): Alice creates a second invite, Bob answers with default wait,
+    //    and Alice speaks first immediately under her kept 0s-idle Wire v2 session.
+    let inv2 = alice.invite(&[]).await;
+    let ans2 = bob.add(inv2["link"].as_str().unwrap(), &[]).await;
+    assert_eq!(ans2["status"], "answered");
+    assert_eq!(ans2["session_ready"], true, "{ans2}");
+
+    let alice_sent_a = alice
+        .json(&[
+            "send",
+            "boblivereinv",
+            "alice speaks first default",
+            LOCAL_DID,
+        ])
+        .await;
+    assert_eq!(alice_sent_a["mode"], "wire-v2", "{alice_sent_a}");
+    let bob_got_a = bob.wait("20").await.unwrap_or_else(|| {
+        panic!(
+            "bob lost inviter message after second invite (default wait)!\nalice audit:\n{}\nbob audit:\n{}",
+            alice.read("audit.jsonl"),
+            bob.read("audit.jsonl"),
+        )
+    });
+    assert_eq!(
+        bob_got_a["message"]["data"]["text"],
+        "alice speaks first default"
+    );
+    let bob_audit_a = bob.read("audit.jsonl");
+    assert!(
+        !bob_audit_a.contains("decrypt failed"),
+        "bob must not log decrypt failed on live re-invite (default wait): {bob_audit_a}"
+    );
+
+    // Bob replies to Alice (also refreshing Alice's 0s-idle freshness mark for Part B).
+    let bob_reply_a = bob
+        .json(&["send", "alicelivereinv", "bob replies default", LOCAL_DID])
+        .await;
+    assert_eq!(bob_reply_a["mode"], "wire-v2", "{bob_reply_a}");
+    assert_eq!(
+        alice.wait("20").await.unwrap()["message"]["data"]["text"],
+        "bob replies default"
+    );
+
+    // 3. Part B (`--no-wait`): Alice creates a third invite, Bob answers with `--no-wait`,
+    //    and Alice speaks first immediately under her kept 0s-idle Wire v2 session.
+    let inv3 = alice.invite(&[]).await;
+    let ans3 = bob
+        .add(inv3["link"].as_str().unwrap(), &["--no-wait"])
+        .await;
+    assert_eq!(ans3["status"], "answered");
+    assert_eq!(ans3["session_ready"], false, "{ans3}");
+
+    let alice_sent_b = alice
+        .json(&[
+            "send",
+            "boblivereinv",
+            "alice speaks first no-wait",
+            LOCAL_DID,
+        ])
+        .await;
+    assert_eq!(alice_sent_b["mode"], "wire-v2", "{alice_sent_b}");
+    let bob_got_b = bob.wait("20").await.unwrap_or_else(|| {
+        panic!(
+            "bob lost inviter message after second invite (--no-wait)!\nalice audit:\n{}\nbob audit:\n{}",
+            alice.read("audit.jsonl"),
+            bob.read("audit.jsonl"),
+        )
+    });
+    assert_eq!(
+        bob_got_b["message"]["data"]["text"],
+        "alice speaks first no-wait"
+    );
+    let bob_audit_b = bob.read("audit.jsonl");
+    assert!(
+        !bob_audit_b.contains("decrypt failed"),
+        "bob must not log decrypt failed on live re-invite (--no-wait): {bob_audit_b}"
+    );
+
+    // Bob can still reply after `--no-wait` (establishing a fresh Wire v2 session cleanly).
+    let bob_reply_b = bob
+        .json(&["send", "alicelivereinv", "bob replies no-wait", LOCAL_DID])
+        .await;
+    assert_eq!(bob_reply_b["mode"], "wire-v2", "{bob_reply_b}");
+    assert_eq!(
+        alice.wait("20").await.unwrap()["message"]["data"]["text"],
+        "bob replies no-wait"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

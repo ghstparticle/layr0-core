@@ -229,7 +229,7 @@ Point `layr0 agent` at your self-hosted relay:
 layr0 agent --relay-url https://relay.example.com &
 ```
 
-On Linux, the [systemd units](examples/systemd/README.md) start the daemon at boot, under its own user. `layr0 agent print-systemd` prints one with your paths and relay.
+On Linux, the [systemd units](examples/systemd/README.md) start the daemon at boot, under its own user. `layr0 agent print-systemd` prints one with your paths and relay. On macOS, `layr0 agent print-launchd` prints a `launchd` LaunchAgent `.plist` with `--non-interactive`, log paths, and `KeepAlive` configured.
 
 To run several agents on one machine, `layr0 agent --profiles-config` [hosts all of them in one daemon](docs/multi-profile-daemon.md).
 
@@ -258,6 +258,14 @@ layr0 agent --non-interactive
 ```
 
 This does not change who may read the Keychain item. A binary that already has access starts as usual. One that would need a dialog, or that finds the Keychain locked, exits. To approve it, run `layr0 agent` once on the desktop without the flag and click **Always Allow**. In a LaunchAgent, set `StandardErrorPath` so that the messages are kept.
+
+To generate and load a macOS LaunchAgent `.plist`:
+
+```sh
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs/layr0
+layr0 agent print-launchd > ~/Library/LaunchAgents/dev.layr0.agent.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.layr0.agent.plist
+```
 
 #### Signed Releases
 

@@ -35,6 +35,7 @@ pub mod relay_http;
 mod relay_ws;
 pub mod sealed_replay;
 pub mod socket;
+pub mod wake;
 pub mod webvh_tips;
 
 pub(crate) use lifecycle::inspect as inspect_identity;
@@ -216,6 +217,15 @@ const SEALED_TRANSIENT_DROP_THRESHOLD: u8 = 3;
 const SEALED_WITNESS_STRIKE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Minimum cooldown before re-initiating a Wire v2 `0x07` handshake for an unconfirmed peer (P2-2).
 const HANDSHAKE_REINIT_COOLDOWN: Duration = Duration::from_secs(2);
+/// Window after answering an invite during which transient `0x07` handshakes retry with
+/// bounded exponential backoff if the inviter is still redeeming the invite.
+const POST_INVITE_RETRY_WINDOW: Duration = Duration::from_secs(30);
+/// Maximum recently answered invite peers tracked in RAM.
+const MAX_RECENT_INVITE_ANSWERS: usize = 64;
+/// Bounded exponential-backoff wait steps (ms) per `0x07` attempt for a recently paired peer.
+const POST_INVITE_HANDSHAKE_BACKOFFS_MS: &[u64] = &[300, 600, 1200, 2400];
+/// Maximum total time spent retrying post-invite Wire v2 setup on an outbound connect/send.
+const POST_INVITE_RETRY_TOTAL_WAIT: Duration = Duration::from_millis(4_500);
 
 const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -540,8 +550,12 @@ struct PeerBookEntry {
     last_handshake_init_at: Option<Instant>,
     /// Our latest `0x07`, kept to repeat it once if the peer's own `0x07` crosses it.
     repeatable_init: Option<Vec<u8>>,
-    /// The peer's `0x07` we answered last. The peer may repeat it once, which is no attack.
+    /// The peer's `0x07` we answered last, plus how many exact repeats remain excused without
+    /// auditing as relay poison (1 normally; up to `POST_INVITE_HANDSHAKE_BACKOFFS_MS.len() - 1`
+    /// for the first handshake right after an invite redemption).
     answered_init: Option<Vec<u8>>,
+    answered_init_repeats_left: u8,
+    post_invite_repeat_budget: u8,
 }
 
 #[derive(Clone)]
@@ -1283,6 +1297,12 @@ pub struct AgentDaemon {
     deferred_setups: Mutex<HashMap<String, Instant>>,
     /// Peers to handshake with again after our own X25519 key changed.
     rehandshakes: Mutex<Vec<(String, PeerId)>>,
+    /// Serializes `finish_pairing` between `redeem_invite` and `run_session_tick` so an invite
+    /// is never pinned or audited twice concurrently.
+    pairing_finish_lock: Mutex<()>,
+    /// Locally authorized peers for which we recently answered an invite (`layr0-pair-accept-v1`).
+    /// Strictly outbound: allows bounded `0x07` retry while the inviter finishes invite redemption.
+    recent_invite_answers: Mutex<HashMap<String, Instant>>,
     /// The DID is deactivated and the keys are gone. Set once, never cleared.
     revoked: AtomicBool,
 }
@@ -1323,6 +1343,17 @@ impl AgentDaemon {
         let egress = policy
             .egress_policy()
             .map_err(|e| CustodyError::Codec(format!("invalid policy.toml: {e}")))?;
+        if let Some(wake) = &policy.wake {
+            wake.validate()
+                .map_err(|e| CustodyError::Codec(format!("invalid policy.toml: {e}")))?;
+            if wake.enabled && policy.peer_mode == PeerMode::Open {
+                tracing::warn!(
+                    state_dir = %config.state_dir.display(),
+                    "policy.toml enables [wake] with peer_mode = \"open\"; \
+                     consider pinning allowed peers with `layr0 peer add --pin <did>`"
+                );
+            }
+        }
 
         let operator_secret = if policy.has_isolated_operator(daemon_uid) {
             None
@@ -1537,6 +1568,8 @@ impl AgentDaemon {
                     last_handshake_init_at: None,
                     repeatable_init: None,
                     answered_init: None,
+                    answered_init_repeats_left: 0,
+                    post_invite_repeat_budget: 0,
                 },
             );
         }
@@ -1645,6 +1678,8 @@ impl AgentDaemon {
             pinned_refreshes: Mutex::default(),
             deferred_setups: Mutex::default(),
             rehandshakes: Mutex::default(),
+            pairing_finish_lock: Mutex::new(()),
+            recent_invite_answers: Mutex::default(),
             revoked: AtomicBool::new(false),
         }))
     }
@@ -1675,6 +1710,11 @@ impl AgentDaemon {
 
     pub fn peer_count(&self) -> usize {
         self.peers_by_did.lock().len()
+    }
+
+    /// Returns `true` when operator-configured `[wake]` dispatch is enabled in `policy.toml`.
+    pub fn wake_enabled(&self) -> bool {
+        self.policy.wake.as_ref().is_some_and(|w| w.enabled)
     }
 }
 
@@ -2055,6 +2095,7 @@ impl AgentDaemon {
                 }
                 let has_work_interest = !relay_daemon.peers_by_did.lock().is_empty()
                     || relay_daemon.wait_inbox_waiters.load(Ordering::Acquire) > 0
+                    || relay_daemon.wake_enabled()
                     || relay_daemon.has_open_invites();
                 if relay_daemon.current_relay_client().is_some() && has_work_interest {
                     if woken_by_ws_push {
@@ -2263,10 +2304,25 @@ impl AgentDaemon {
             tasks.push(ws_task);
         }
 
+        // 7. Native operator-configured `[wake]` dispatcher (default-off when absent/disabled).
+        let wake_task = self
+            .policy
+            .wake
+            .clone()
+            .filter(|w| w.enabled)
+            .map(|wake_cfg| {
+                let wake_daemon = Arc::clone(self);
+                let wake_shutdown = shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    wake::run_wake_dispatcher(wake_daemon, wake_cfg, wake_shutdown).await;
+                })
+            });
+
         Ok(DaemonHandle {
             daemon: Arc::clone(self),
             shutdown_tx,
             tasks,
+            wake_task,
             connections,
             sockets,
         })
@@ -2482,7 +2538,7 @@ impl AgentDaemon {
     }
 
     async fn run_session_tick(&self) {
-        self.finish_pairings();
+        self.finish_pairings().await;
         self.enforce_leases();
         self.expire_message_leases();
         self.erase_expired_kem().await;
@@ -3943,8 +3999,13 @@ impl AgentDaemon {
             }
             AgentOp::ListInvites => self.op_list_invites(creds),
             AgentOp::RevokeInvite { id } => self.op_revoke_invite(creds, &id),
-            AgentOp::AnswerInvite { peer_did, token } => {
-                self.op_answer_invite(creds, peer_did, token).await
+            AgentOp::AnswerInvite {
+                peer_did,
+                token,
+                wait_timeout_ms,
+            } => {
+                self.op_answer_invite(creds, peer_did, token, wait_timeout_ms)
+                    .await
             }
 
             AgentOp::Lifecycle {
@@ -4255,8 +4316,11 @@ impl AgentDaemon {
         }
     }
 
+    /// Register/persist verified peer keys in `peers_by_did` + `peers.cbor` without touching
+    /// `relay_poll_lock` or initiating a Wire v2 `0x07` handshake. Safe to call from inside
+    /// `sweep_invites` / `process_relay_sealed_envelope` without async recursion or deadlock.
     #[allow(clippy::too_many_arguments)]
-    async fn op_connect(
+    pub(super) async fn op_connect_quiet(
         &self,
         creds: PeerCredentials,
         peer_did: String,
@@ -4267,6 +4331,56 @@ impl AgentDaemon {
         peer_mldsa65_pub_b64: Option<String>,
         peer_webvh_log: Option<WebvhLogBundle>,
     ) -> AgentResponse {
+        match self
+            .commit_peer_registration(
+                creds,
+                peer_did.clone(),
+                peer_x25519_pub_b64,
+                peer_wire_versions,
+                peer_addr,
+                peer_mlkem768_pub_b64,
+                peer_mldsa65_pub_b64,
+                peer_webvh_log,
+                true,
+            )
+            .await
+        {
+            Ok((peer_id, _effective_peer_pub, _parsed_addr, selected)) => {
+                let session_ready = self.session_manager.is_session_upgraded(peer_id);
+                let _ = self.audit.record(
+                    creds.pid,
+                    creds.uid,
+                    "connect",
+                    "allowed",
+                    Some(&format!(
+                        "peer={peer_did} wire={selected} ready={session_ready}"
+                    )),
+                );
+                AgentResponse::Connected {
+                    peer_did,
+                    peer_id: peer_id.0,
+                    wire_version: selected,
+                    session_ready,
+                }
+            }
+            Err(resp) => *resp,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_peer_registration(
+        &self,
+        creds: PeerCredentials,
+        peer_did: String,
+        peer_x25519_pub_b64: String,
+        peer_wire_versions: Vec<u16>,
+        peer_addr: Option<String>,
+        peer_mlkem768_pub_b64: Option<String>,
+        peer_mldsa65_pub_b64: Option<String>,
+        peer_webvh_log: Option<WebvhLogBundle>,
+        reuse_if_unchanged: bool,
+    ) -> Result<(PeerId, x25519_dalek::PublicKey, Option<SocketAddr>, u16), Box<AgentResponse>>
+    {
         match self.evaluate_peer(&peer_did) {
             PolicyDecision::Allowed => {}
             PolicyDecision::Denied(reason) | PolicyDecision::PendingApproval { reason, .. } => {
@@ -4277,10 +4391,10 @@ impl AgentDaemon {
                     "denied_policy",
                     Some(&reason),
                 );
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "policy_denied".to_string(),
                     message: reason,
-                };
+                }));
             }
         }
 
@@ -4299,10 +4413,10 @@ impl AgentDaemon {
                     "denied_wire_policy",
                     Some(&e.to_string()),
                 );
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "wire_version_rejected".to_string(),
                     message: e.to_string(),
-                };
+                }));
             }
         };
 
@@ -4313,10 +4427,10 @@ impl AgentDaemon {
                 arr
             }
             _ => {
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "invalid_pubkey".to_string(),
                     message: "peer_x25519_pub_b64 must decode to 32 bytes".to_string(),
-                };
+                }));
             }
         };
         let peer_pub = x25519_dalek::PublicKey::from(pk_bytes);
@@ -4328,10 +4442,10 @@ impl AgentDaemon {
             {
                 Some(ek) => Some(ek),
                 None => {
-                    return AgentResponse::Error {
+                    return Err(Box::new(AgentResponse::Error {
                         code: "invalid_pubkey".to_string(),
                         message: "peer_mlkem768_pub_b64 must decode to a valid 1,184-byte ML-KEM-768 encapsulation key".to_string(),
-                    };
+                    }));
                 }
             },
             None => None,
@@ -4344,12 +4458,12 @@ impl AgentDaemon {
             {
                 Some(pk) => Some(pk),
                 None => {
-                    return AgentResponse::Error {
+                    return Err(Box::new(AgentResponse::Error {
                         code: "invalid_pubkey".to_string(),
                         message:
                             "peer_mldsa65_pub_b64 must decode to a 1,952-byte ML-DSA-65 public key"
                                 .to_string(),
-                    };
+                    }));
                 }
             },
             None => None,
@@ -4358,20 +4472,20 @@ impl AgentDaemon {
             Some(ref s) => match s.parse::<SocketAddr>() {
                 Ok(a) => Some(a),
                 Err(e) => {
-                    return AgentResponse::Error {
+                    return Err(Box::new(AgentResponse::Error {
                         code: "invalid_addr".to_string(),
                         message: format!("invalid peer_addr '{s}': {e}"),
-                    };
+                    }));
                 }
             },
             None => None,
         };
 
         if self.persistence_quarantined.load(Ordering::SeqCst) {
-            return AgentResponse::Error {
+            return Err(Box::new(AgentResponse::Error {
                 code: "persistence_failed".to_string(),
                 message: "daemon persistence state is quarantined after a post-rename sync failure; restart daemon to reconcile".to_string(),
-            };
+            }));
         }
 
         // If a `did:webvh` log bundle was supplied, verify it independently inside the custody
@@ -4397,7 +4511,7 @@ impl AgentDaemon {
                         "denied_webvh_log",
                         Some(&message),
                     );
-                    return AgentResponse::Error { code, message };
+                    return Err(Box::new(AgentResponse::Error { code, message }));
                 }
             },
             None => None,
@@ -4438,78 +4552,232 @@ impl AgentDaemon {
             } else {
                 let mut book = self.peers_by_did.lock();
 
-                let staged_result: Result<StagedConnect, ReplaceOutcome> = if let Some(bound) =
-                    verified_bundle
-                {
-                    let existing_pin = book
-                        .get(&peer_did)
-                        .map(|e| (e.last_webvh_seq, e.last_webvh_version_id.as_deref()));
-                    match resolve_next_webvh_pin(&peer_did, existing_pin, Some(&bound.version_ids))
-                    {
-                        Err(reason) => Err(ReplaceOutcome::WebvhPinViolation(reason)),
-                        Ok((next_webvh_seq, next_webvh_version_id)) => {
-                            if let Err(reason) =
-                                self.webvh_tips.check_only(&peer_did, &bound.version_ids)
-                            {
-                                Err(ReplaceOutcome::WebvhPinViolation(reason))
+                // Atomic reuse check under `peers_persist_lock` + `peers_by_did` for quiet
+                // post-invite pre-registration: if another task already registered this peer
+                // with identical verified keys (and possibly already accepted its `0x07`),
+                // keep the existing `peer_id` and session intact while still enforcing monotonic
+                // `did:webvh` tip validation and persisting any tip advancement.
+                let reuse_outcome: Option<ReplaceOutcome> = if reuse_if_unchanged {
+                    match &verified_bundle {
+                        Some(bound) => {
+                            let existing_matches = book.get(&peer_did).filter(|existing| {
+                                existing.wire_version == selected
+                                    && existing.key_source == PeerKeySource::VerifiedWebvhLog
+                                    && existing.x25519_pub == bound.x25519_pub
+                                    && existing.mlkem768_pub == bound.mlkem768_pub
+                                    && existing.mldsa65_pub == bound.mldsa65_pub
+                            });
+                            if let Some(existing) = existing_matches.cloned() {
+                                let existing_pin = (
+                                    existing.last_webvh_seq,
+                                    existing.last_webvh_version_id.as_deref(),
+                                );
+                                match resolve_next_webvh_pin(
+                                    &peer_did,
+                                    Some(existing_pin),
+                                    Some(&bound.version_ids),
+                                ) {
+                                    Err(reason) => Some(ReplaceOutcome::WebvhPinViolation(reason)),
+                                    Ok(next_pin) => {
+                                        let protected_dids: HashSet<String> =
+                                            book.keys().cloned().collect();
+                                        match self.webvh_tips.check_and_persist(
+                                            self.state_dir(),
+                                            &peer_did,
+                                            &bound.version_ids,
+                                            TipUpdateOptions {
+                                                peer_verified: true,
+                                                ..Default::default()
+                                            },
+                                            &protected_dids,
+                                        ) {
+                                            Err(WebvhTipError::PinViolation(reason)) => {
+                                                Some(ReplaceOutcome::WebvhPinViolation(reason))
+                                            }
+                                            Err(WebvhTipError::PersistenceFailed(e)) => {
+                                                Some(ReplaceOutcome::PersistenceFailed(e))
+                                            }
+                                            Err(WebvhTipError::PostRenameSyncFailed(e)) => {
+                                                self.persistence_quarantined
+                                                    .store(true, Ordering::SeqCst);
+                                                self.quarantine_peer_in_ram_locked(
+                                                    &mut book, &peer_did,
+                                                );
+                                                Some(ReplaceOutcome::PersistenceFailed(e))
+                                            }
+                                            Ok(_) => {
+                                                let changed = existing.last_webvh_seq != next_pin.0
+                                                    || existing.last_webvh_version_id != next_pin.1;
+                                                if changed {
+                                                    let mut updated = existing.clone();
+                                                    updated.last_webvh_seq = next_pin.0;
+                                                    updated.last_webvh_version_id = next_pin.1;
+                                                    let mut staged_peers: Vec<
+                                                        PersistedPeerBookEntry,
+                                                    > = book
+                                                        .values()
+                                                        .filter(|e| e.did != peer_did)
+                                                        .map(Self::peer_entry_to_persisted)
+                                                        .collect();
+                                                    staged_peers.push(
+                                                        Self::peer_entry_to_persisted(&updated),
+                                                    );
+                                                    match self
+                                                        .write_persisted_peers_locked(staged_peers)
+                                                    {
+                                                        Err(AtomicWriteError::BeforeRename(e)) => {
+                                                            self.quarantine_peer_in_ram_locked(
+                                                                &mut book, &peer_did,
+                                                            );
+                                                            Some(ReplaceOutcome::PersistenceFailed(
+                                                                e.to_string(),
+                                                            ))
+                                                        }
+                                                        Err(AtomicWriteError::AfterRenameSync(
+                                                            e,
+                                                        )) => {
+                                                            self.persistence_quarantined
+                                                                .store(true, Ordering::SeqCst);
+                                                            self.quarantine_peer_in_ram_locked(
+                                                                &mut book, &peer_did,
+                                                            );
+                                                            Some(ReplaceOutcome::PersistenceFailed(
+                                                                e.to_string(),
+                                                            ))
+                                                        }
+                                                        Ok(()) => {
+                                                            book.insert(peer_did.clone(), updated);
+                                                            self.sender_key_cache
+                                                                .lock()
+                                                                .remove(&peer_did);
+                                                            Some(ReplaceOutcome::Ok {
+                                                                peer_id: existing.peer_id,
+                                                                had_previous: false,
+                                                            })
+                                                        }
+                                                    }
+                                                } else {
+                                                    Some(ReplaceOutcome::Ok {
+                                                        peer_id: existing.peer_id,
+                                                        had_previous: false,
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                let old_id = book.get(&peer_did).map(|prev| prev.peer_id);
-                                let peer_id =
-                                    PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
-                                // Log-derived updates replace the ENTIRE key set atomically so
-                                // withdrawn keys (e.g. removed ML-KEM or ML-DSA-65) are explicitly
-                                // cleared to `None` instead of inheriting stale keys.
-                                let staged_entry = PeerBookEntry {
-                                    peer_id,
-                                    did: peer_did.clone(),
-                                    x25519_pub: bound.x25519_pub,
-                                    mlkem768_pub: bound.mlkem768_pub,
-                                    mldsa65_pub: bound.mldsa65_pub,
-                                    addr: parsed_addr,
-                                    wire_version: selected,
-                                    key_source: PeerKeySource::VerifiedWebvhLog,
-                                    last_webvh_seq: next_webvh_seq,
-                                    last_webvh_version_id: next_webvh_version_id,
-                                    awaiting_confirm: false,
-                                    last_handshake_init_at: None,
-                                    repeatable_init: None,
-                                    answered_init: None,
-                                };
-                                let mut protected: HashSet<String> = book.keys().cloned().collect();
-                                protected.insert(peer_did.clone());
-                                Ok(StagedConnect {
-                                    entry: staged_entry,
-                                    old_id,
-                                    version_ids: Some(bound.version_ids),
-                                    protected_dids: protected,
-                                })
+                                None
+                            }
+                        }
+                        None => {
+                            let tip_deactivated = peer_did.starts_with("did:webvh:")
+                                && self
+                                    .webvh_tips
+                                    .get_record(&peer_did)
+                                    .is_some_and(|r| r.deactivated || r.transport_revoked);
+                            if tip_deactivated {
+                                None
+                            } else {
+                                book.get(&peer_did)
+                                    .filter(|existing| {
+                                        existing.wire_version == selected
+                                            && existing.x25519_pub == effective_peer_pub
+                                            && existing.mlkem768_pub == peer_mlkem768_pub
+                                            && existing.mldsa65_pub == peer_mldsa65_pub
+                                    })
+                                    .map(|e| ReplaceOutcome::Ok {
+                                        peer_id: e.peer_id,
+                                        had_previous: false,
+                                    })
                             }
                         }
                     }
                 } else {
-                    // Manual Connect (no verified `did:webvh` log bundle).
-                    let tip_store_record = if peer_did.starts_with("did:webvh:") {
-                        self.webvh_tips.get_record(&peer_did)
-                    } else {
-                        None
-                    };
-                    let tip_deactivated = tip_store_record
-                        .as_ref()
-                        .is_some_and(|r| r.deactivated || r.transport_revoked);
-                    let existing = book.get(&peer_did);
-                    let is_pinned_webvh = peer_did.starts_with("did:webvh:")
-                        && (tip_store_record.is_some()
-                            || existing.is_some_and(|e| {
-                                e.last_webvh_seq.is_some()
-                                    || e.key_source == PeerKeySource::VerifiedWebvhLog
-                            }));
+                    None
+                };
 
-                    if is_pinned_webvh {
-                        // For a pinned `did:webvh` peer, manual Connect may ONLY perform an
-                        // unchanged reconnect (exact same X25519 and no conflicting PQ keys)
-                        // when the DID has NOT been deactivated; changing keys requires a
-                        // daemon-verified `did:webvh` log.
-                        match existing {
+                if let Some(outcome) = reuse_outcome {
+                    outcome
+                } else {
+                    let staged_result: Result<StagedConnect, ReplaceOutcome> = if let Some(bound) =
+                        verified_bundle
+                    {
+                        let existing_pin = book
+                            .get(&peer_did)
+                            .map(|e| (e.last_webvh_seq, e.last_webvh_version_id.as_deref()));
+                        match resolve_next_webvh_pin(
+                            &peer_did,
+                            existing_pin,
+                            Some(&bound.version_ids),
+                        ) {
+                            Err(reason) => Err(ReplaceOutcome::WebvhPinViolation(reason)),
+                            Ok((next_webvh_seq, next_webvh_version_id)) => {
+                                if let Err(reason) =
+                                    self.webvh_tips.check_only(&peer_did, &bound.version_ids)
+                                {
+                                    Err(ReplaceOutcome::WebvhPinViolation(reason))
+                                } else {
+                                    let old_id = book.get(&peer_did).map(|prev| prev.peer_id);
+                                    let peer_id =
+                                        PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
+                                    // Log-derived updates replace the ENTIRE key set atomically so
+                                    // withdrawn keys (e.g. removed ML-KEM or ML-DSA-65) are explicitly
+                                    // cleared to `None` instead of inheriting stale keys.
+                                    let staged_entry = PeerBookEntry {
+                                        peer_id,
+                                        did: peer_did.clone(),
+                                        x25519_pub: bound.x25519_pub,
+                                        mlkem768_pub: bound.mlkem768_pub,
+                                        mldsa65_pub: bound.mldsa65_pub,
+                                        addr: parsed_addr,
+                                        wire_version: selected,
+                                        key_source: PeerKeySource::VerifiedWebvhLog,
+                                        last_webvh_seq: next_webvh_seq,
+                                        last_webvh_version_id: next_webvh_version_id,
+                                        awaiting_confirm: false,
+                                        last_handshake_init_at: None,
+                                        repeatable_init: None,
+                                        answered_init: None,
+                                        answered_init_repeats_left: 0,
+                                        post_invite_repeat_budget: 0,
+                                    };
+                                    let mut protected: HashSet<String> =
+                                        book.keys().cloned().collect();
+                                    protected.insert(peer_did.clone());
+                                    Ok(StagedConnect {
+                                        entry: staged_entry,
+                                        old_id,
+                                        version_ids: Some(bound.version_ids),
+                                        protected_dids: protected,
+                                    })
+                                }
+                            }
+                        }
+                    } else {
+                        // Manual Connect (no verified `did:webvh` log bundle).
+                        let tip_store_record = if peer_did.starts_with("did:webvh:") {
+                            self.webvh_tips.get_record(&peer_did)
+                        } else {
+                            None
+                        };
+                        let tip_deactivated = tip_store_record
+                            .as_ref()
+                            .is_some_and(|r| r.deactivated || r.transport_revoked);
+                        let existing = book.get(&peer_did);
+                        let is_pinned_webvh = peer_did.starts_with("did:webvh:")
+                            && (tip_store_record.is_some()
+                                || existing.is_some_and(|e| {
+                                    e.last_webvh_seq.is_some()
+                                        || e.key_source == PeerKeySource::VerifiedWebvhLog
+                                }));
+
+                        if is_pinned_webvh {
+                            // For a pinned `did:webvh` peer, manual Connect may ONLY perform an
+                            // unchanged reconnect (exact same X25519 and no conflicting PQ keys)
+                            // when the DID has NOT been deactivated; changing keys requires a
+                            // daemon-verified `did:webvh` log.
+                            match existing {
                             Some(prev)
                                 if !tip_deactivated
                                     && prev.x25519_pub == peer_pub
@@ -4536,6 +4804,8 @@ impl AgentDaemon {
                                     last_handshake_init_at: None,
                                     repeatable_init: None,
                                     answered_init: None,
+                                    answered_init_repeats_left: 0,
+                                    post_invite_repeat_budget: 0,
                                 };
                                 Ok(StagedConnect {
                                     entry: staged_entry,
@@ -4548,136 +4818,146 @@ impl AgentDaemon {
                                 "manual key override rejected for pinned did:webvh peer '{peer_did}'; supply a verified did:webvh log to rotate keys"
                             ))),
                         }
-                    } else {
-                        let (old_id, prev_mlkem768, prev_mldsa65) = match existing {
-                            Some(prev) if prev.x25519_pub == peer_pub => (
-                                Some(prev.peer_id),
-                                prev.mlkem768_pub,
-                                prev.mldsa65_pub.clone(),
-                            ),
-                            Some(prev) => (Some(prev.peer_id), None, None),
-                            None => (None, None, None),
-                        };
-                        let peer_id = PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
-                        let staged_entry = PeerBookEntry {
-                            peer_id,
-                            did: peer_did.clone(),
-                            x25519_pub: peer_pub,
-                            mlkem768_pub: peer_mlkem768_pub.or(prev_mlkem768),
-                            mldsa65_pub: peer_mldsa65_pub.or(prev_mldsa65),
-                            addr: parsed_addr,
-                            wire_version: selected,
-                            key_source: PeerKeySource::Manual,
-                            last_webvh_seq: None,
-                            last_webvh_version_id: None,
-                            awaiting_confirm: false,
-                            last_handshake_init_at: None,
-                            repeatable_init: None,
-                            answered_init: None,
-                        };
+                        } else {
+                            let (old_id, prev_mlkem768, prev_mldsa65) = match existing {
+                                Some(prev) if prev.x25519_pub == peer_pub => (
+                                    Some(prev.peer_id),
+                                    prev.mlkem768_pub,
+                                    prev.mldsa65_pub.clone(),
+                                ),
+                                Some(prev) => (Some(prev.peer_id), None, None),
+                                None => (None, None, None),
+                            };
+                            let peer_id = PeerId(self.next_peer_id.fetch_add(1, Ordering::Relaxed));
+                            let staged_entry = PeerBookEntry {
+                                peer_id,
+                                did: peer_did.clone(),
+                                x25519_pub: peer_pub,
+                                mlkem768_pub: peer_mlkem768_pub.or(prev_mlkem768),
+                                mldsa65_pub: peer_mldsa65_pub.or(prev_mldsa65),
+                                addr: parsed_addr,
+                                wire_version: selected,
+                                key_source: PeerKeySource::Manual,
+                                last_webvh_seq: None,
+                                last_webvh_version_id: None,
+                                awaiting_confirm: false,
+                                last_handshake_init_at: None,
+                                repeatable_init: None,
+                                answered_init: None,
+                                answered_init_repeats_left: 0,
+                                post_invite_repeat_budget: 0,
+                            };
+                            Ok(StagedConnect {
+                                entry: staged_entry,
+                                old_id,
+                                version_ids: None,
+                                protected_dids: HashSet::new(),
+                            })
+                        }
+                    };
+
+                    match staged_result {
+                        Err(outcome) => outcome,
                         Ok(StagedConnect {
                             entry: staged_entry,
                             old_id,
-                            version_ids: None,
-                            protected_dids: HashSet::new(),
-                        })
-                    }
-                };
+                            version_ids: maybe_version_ids,
+                            protected_dids,
+                        }) => {
+                            // 1. Durably persist `webvh_tips.cbor` FIRST (when log-verified), marking
+                            //    `peer_verified = true` so an interrupted first upgrade of a `Manual` peer
+                            //    (crash between `webvh_tips.cbor` and `peers.cbor`) is quarantined on
+                            //    startup and protected from capacity eviction.
+                            let tip_persist_res = if let Some(ref vids) = maybe_version_ids {
+                                self.webvh_tips
+                                    .check_and_persist(
+                                        self.state_dir(),
+                                        &peer_did,
+                                        vids,
+                                        TipUpdateOptions {
+                                            peer_verified: true,
+                                            clear_transport_revoked: true,
+                                            clear_pending_signing_key_removal: true,
+                                            ..Default::default()
+                                        },
+                                        &protected_dids,
+                                    )
+                                    .map(|_| ())
+                            } else {
+                                Ok(())
+                            };
+                            match tip_persist_res {
+                                Err(WebvhTipError::PinViolation(reason)) => {
+                                    ReplaceOutcome::WebvhPinViolation(reason)
+                                }
+                                Err(WebvhTipError::PersistenceFailed(e)) => {
+                                    ReplaceOutcome::PersistenceFailed(e)
+                                }
+                                Err(WebvhTipError::PostRenameSyncFailed(e)) => {
+                                    self.persistence_quarantined.store(true, Ordering::SeqCst);
+                                    self.quarantine_peer_in_ram_locked(&mut book, &peer_did);
+                                    ReplaceOutcome::PersistenceFailed(e)
+                                }
+                                Ok(()) => {
+                                    // 2. Durably persist staged `peers.cbor` BEFORE mutating in-memory
+                                    //    peer book or retiring existing sessions.
+                                    let mut staged_peers: Vec<PersistedPeerBookEntry> = book
+                                        .values()
+                                        .filter(|e| e.did != peer_did)
+                                        .map(Self::peer_entry_to_persisted)
+                                        .collect();
+                                    staged_peers.push(Self::peer_entry_to_persisted(&staged_entry));
 
-                match staged_result {
-                    Err(outcome) => outcome,
-                    Ok(StagedConnect {
-                        entry: staged_entry,
-                        old_id,
-                        version_ids: maybe_version_ids,
-                        protected_dids,
-                    }) => {
-                        // 1. Durably persist `webvh_tips.cbor` FIRST (when log-verified), marking
-                        //    `peer_verified = true` so an interrupted first upgrade of a `Manual` peer
-                        //    (crash between `webvh_tips.cbor` and `peers.cbor`) is quarantined on
-                        //    startup and protected from capacity eviction.
-                        let tip_persist_res = if let Some(ref vids) = maybe_version_ids {
-                            self.webvh_tips
-                                .check_and_persist(
-                                    self.state_dir(),
-                                    &peer_did,
-                                    vids,
-                                    TipUpdateOptions {
-                                        peer_verified: true,
-                                        clear_transport_revoked: true,
-                                        clear_pending_signing_key_removal: true,
-                                        ..Default::default()
-                                    },
-                                    &protected_dids,
-                                )
-                                .map(|_| ())
-                        } else {
-                            Ok(())
-                        };
-                        match tip_persist_res {
-                            Err(WebvhTipError::PinViolation(reason)) => {
-                                ReplaceOutcome::WebvhPinViolation(reason)
-                            }
-                            Err(WebvhTipError::PersistenceFailed(e)) => {
-                                ReplaceOutcome::PersistenceFailed(e)
-                            }
-                            Err(WebvhTipError::PostRenameSyncFailed(e)) => {
-                                self.persistence_quarantined.store(true, Ordering::SeqCst);
-                                self.quarantine_peer_in_ram_locked(&mut book, &peer_did);
-                                ReplaceOutcome::PersistenceFailed(e)
-                            }
-                            Ok(()) => {
-                                // 2. Durably persist staged `peers.cbor` BEFORE mutating in-memory
-                                //    peer book or retiring existing sessions.
-                                let mut staged_peers: Vec<PersistedPeerBookEntry> = book
-                                    .values()
-                                    .filter(|e| e.did != peer_did)
-                                    .map(Self::peer_entry_to_persisted)
-                                    .collect();
-                                staged_peers.push(Self::peer_entry_to_persisted(&staged_entry));
-
-                                match self.write_persisted_peers_locked(staged_peers) {
-                                    Err(AtomicWriteError::BeforeRename(e)) => {
-                                        // If `webvh_tips.cbor` already advanced for this peer and
-                                        // `peers.cbor` failed, quarantine the peer in RAM so stale
-                                        // v1 keys can NEVER coexist with the newer v2 tip.
-                                        if maybe_version_ids.is_some() {
+                                    match self.write_persisted_peers_locked(staged_peers) {
+                                        Err(AtomicWriteError::BeforeRename(e)) => {
+                                            // If `webvh_tips.cbor` already advanced for this peer and
+                                            // `peers.cbor` failed, quarantine the peer in RAM so stale
+                                            // v1 keys can NEVER coexist with the newer v2 tip.
+                                            if maybe_version_ids.is_some() {
+                                                self.quarantine_peer_in_ram_locked(
+                                                    &mut book, &peer_did,
+                                                );
+                                            }
+                                            ReplaceOutcome::PersistenceFailed(e.to_string())
+                                        }
+                                        Err(AtomicWriteError::AfterRenameSync(e)) => {
+                                            self.persistence_quarantined
+                                                .store(true, Ordering::SeqCst);
                                             self.quarantine_peer_in_ram_locked(
                                                 &mut book, &peer_did,
                                             );
+                                            ReplaceOutcome::PersistenceFailed(e.to_string())
                                         }
-                                        ReplaceOutcome::PersistenceFailed(e.to_string())
-                                    }
-                                    Err(AtomicWriteError::AfterRenameSync(e)) => {
-                                        self.persistence_quarantined.store(true, Ordering::SeqCst);
-                                        self.quarantine_peer_in_ram_locked(&mut book, &peer_did);
-                                        ReplaceOutcome::PersistenceFailed(e.to_string())
-                                    }
-                                    Ok(()) => {
-                                        match old_id.map_or(Ok(()), |id| self.retire_peer(id)) {
-                                            Ok(()) => {
-                                                let peer_id = staged_entry.peer_id;
-                                                book.insert(peer_did.clone(), staged_entry);
-                                                // Map the DID before admitting handshakes: a session must
-                                                // never exist without one.
-                                                self.did_by_peer_id
-                                                    .lock()
-                                                    .insert(peer_id.0, peer_did.clone());
-                                                self.register_v2_responder(
-                                                    peer_id,
-                                                    effective_peer_pub,
-                                                    &peer_did,
-                                                    parsed_addr,
-                                                );
-                                                if maybe_version_ids.is_some() {
-                                                    self.sender_key_cache.lock().remove(&peer_did);
+                                        Ok(()) => {
+                                            match old_id.map_or(Ok(()), |id| self.retire_peer(id)) {
+                                                Ok(()) => {
+                                                    let peer_id = staged_entry.peer_id;
+                                                    book.insert(peer_did.clone(), staged_entry);
+                                                    // Map the DID before admitting handshakes: a session must
+                                                    // never exist without one.
+                                                    self.did_by_peer_id
+                                                        .lock()
+                                                        .insert(peer_id.0, peer_did.clone());
+                                                    self.register_v2_responder(
+                                                        peer_id,
+                                                        effective_peer_pub,
+                                                        &peer_did,
+                                                        parsed_addr,
+                                                    );
+                                                    if maybe_version_ids.is_some() {
+                                                        self.sender_key_cache
+                                                            .lock()
+                                                            .remove(&peer_did);
+                                                    }
+                                                    ReplaceOutcome::Ok {
+                                                        peer_id,
+                                                        had_previous: old_id.is_some(),
+                                                    }
                                                 }
-                                                ReplaceOutcome::Ok {
-                                                    peer_id,
-                                                    had_previous: old_id.is_some(),
+                                                Err(e) => {
+                                                    ReplaceOutcome::RetireFailed(e.to_string())
                                                 }
                                             }
-                                            Err(e) => ReplaceOutcome::RetireFailed(e.to_string()),
                                         }
                                     }
                                 }
@@ -4714,10 +4994,10 @@ impl AgentDaemon {
                     "denied_webvh_pin",
                     Some(&reason),
                 );
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "webvh_pin_violation".to_string(),
                     message: reason,
-                };
+                }));
             }
             ReplaceOutcome::KeyChangeRequiresLog(reason) => {
                 let _ = self.audit.record(
@@ -4727,10 +5007,10 @@ impl AgentDaemon {
                     "denied_webvh_key_override",
                     Some(&reason),
                 );
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "webvh_key_change_requires_log".to_string(),
                     message: reason,
-                };
+                }));
             }
             ReplaceOutcome::PersistenceFailed(reason) => {
                 let _ = self.audit.record(
@@ -4740,20 +5020,53 @@ impl AgentDaemon {
                     "error_persistence",
                     Some(&reason),
                 );
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "persistence_failed".to_string(),
                     message: format!("failed to persist peer state: {reason}"),
-                };
+                }));
             }
             ReplaceOutcome::RetireFailed(e) => {
                 let _ = self
                     .audit
                     .record(creds.pid, creds.uid, "connect", "error", Some(&e));
-                return AgentResponse::Error {
+                return Err(Box::new(AgentResponse::Error {
                     code: "session_retire_failed".to_string(),
                     message: format!("could not retire the previous session: {e}"),
-                };
+                }));
             }
+        };
+
+        Ok((peer_id, effective_peer_pub, parsed_addr, selected))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn op_connect(
+        &self,
+        creds: PeerCredentials,
+        peer_did: String,
+        peer_x25519_pub_b64: String,
+        peer_wire_versions: Vec<u16>,
+        peer_addr: Option<String>,
+        peer_mlkem768_pub_b64: Option<String>,
+        peer_mldsa65_pub_b64: Option<String>,
+        peer_webvh_log: Option<WebvhLogBundle>,
+    ) -> AgentResponse {
+        let (peer_id, effective_peer_pub, parsed_addr, selected) = match self
+            .commit_peer_registration(
+                creds,
+                peer_did.clone(),
+                peer_x25519_pub_b64,
+                peer_wire_versions,
+                peer_addr,
+                peer_mlkem768_pub_b64,
+                peer_mldsa65_pub_b64,
+                peer_webvh_log,
+                false,
+            )
+            .await
+        {
+            Ok(committed) => committed,
+            Err(resp) => return *resp,
         };
 
         let mut session_ready = false;
@@ -4802,55 +5115,125 @@ impl AgentDaemon {
                 }
                 let _ = self.persist_peers();
             } else if let Some(relay) = self.current_relay_client() {
-                // First drain any pending `session_setup` from this peer so we avoid
-                // unnecessary simultaneous-open glare when the peer already initiated.
-                let _ = self.poll_relay_inbox(false, None, None).await;
-                // Held until our 0x07 is posted, so that it reaches the relay before any 0x08
-                // we send. The peer confirms a crossed session only if it has seen our 0x07.
-                let poll_guard = self.relay_poll_lock.lock().await;
-                if !self.is_current_peer_id(&peer_did, peer_id) {
-                    return AgentResponse::Error {
-                        code: "peer_replaced".to_string(),
-                        message: format!(
-                            "peer '{peer_did}' registration was superseded while connecting"
-                        ),
-                    };
-                }
-                if self.session_manager.session_wire_version(peer_id).is_none() {
-                    match self.initiate_peer_handshake(&peer_did, &effective_peer_pub, peer_id) {
-                        Ok(init_pkt) => {
-                            let failed_idx = HandshakeInitPQ::decode_from(&init_pkt)
-                                .ok()
-                                .map(|pkt| pkt.sender_index)
-                                .or_else(|| self.session_manager.receiver_index_for_peer(peer_id));
-                            if let Err(e) = relay
-                                .send_session_setup(
-                                    &self.identity,
-                                    &peer_did,
-                                    failed_idx.map(|r| r.0),
-                                    None,
-                                    &init_pkt,
-                                )
-                                .await
-                            {
-                                if let Some(failed_idx) = failed_idx {
-                                    let _ = self
-                                        .session_manager
-                                        .cancel_pending_v2_handshake(peer_id, failed_idx);
-                                }
-                                if let Some(entry) = self
-                                    .peers_by_did
-                                    .lock()
-                                    .get_mut(&peer_did)
-                                    .filter(|e| e.peer_id == peer_id)
+                if self.is_recent_invite_peer(&peer_did) {
+                    match self
+                        .establish_post_invite_relay_session(
+                            &peer_did,
+                            peer_id,
+                            &effective_peer_pub,
+                            &relay,
+                            POST_INVITE_RETRY_TOTAL_WAIT,
+                        )
+                        .await
+                    {
+                        Ok(ready) => session_ready = ready,
+                        Err(e) => {
+                            let _ = self.audit.record(
+                                creds.pid,
+                                creds.uid,
+                                "connect",
+                                "error",
+                                Some(&e),
+                            );
+                            return AgentResponse::Error {
+                                code: "relay_send_failed".to_string(),
+                                message: e,
+                            };
+                        }
+                    }
+                } else {
+                    // First drain any pending `session_setup` from this peer so we avoid
+                    // unnecessary simultaneous-open glare when the peer already initiated.
+                    let _ = self.poll_relay_inbox(false, None, None).await;
+                    // Held until our 0x07 is posted, so that it reaches the relay before any 0x08
+                    // we send. The peer confirms a crossed session only if it has seen our 0x07.
+                    let poll_guard = self.relay_poll_lock.lock().await;
+                    if !self.is_current_peer_id(&peer_did, peer_id) {
+                        return AgentResponse::Error {
+                            code: "peer_replaced".to_string(),
+                            message: format!(
+                                "peer '{peer_did}' registration was superseded while connecting"
+                            ),
+                        };
+                    }
+                    if self.session_manager.session_wire_version(peer_id).is_none() {
+                        match self.initiate_peer_handshake(&peer_did, &effective_peer_pub, peer_id)
+                        {
+                            Ok(init_pkt) => {
+                                let failed_idx = HandshakeInitPQ::decode_from(&init_pkt)
+                                    .ok()
+                                    .map(|pkt| pkt.sender_index)
+                                    .or_else(|| {
+                                        self.session_manager.receiver_index_for_peer(peer_id)
+                                    });
+                                if let Err(e) = relay
+                                    .send_session_setup(
+                                        &self.identity,
+                                        &peer_did,
+                                        failed_idx.map(|r| r.0),
+                                        None,
+                                        &init_pkt,
+                                    )
+                                    .await
                                 {
-                                    if entry.repeatable_init.as_deref() == Some(init_pkt.as_slice())
+                                    if let Some(failed_idx) = failed_idx {
+                                        let _ = self
+                                            .session_manager
+                                            .cancel_pending_v2_handshake(peer_id, failed_idx);
+                                    }
+                                    if let Some(entry) = self
+                                        .peers_by_did
+                                        .lock()
+                                        .get_mut(&peer_did)
+                                        .filter(|e| e.peer_id == peer_id)
                                     {
-                                        entry.awaiting_confirm = false;
-                                        entry.last_handshake_init_at = None;
-                                        entry.repeatable_init = None;
+                                        if entry.repeatable_init.as_deref()
+                                            == Some(init_pkt.as_slice())
+                                        {
+                                            entry.awaiting_confirm = false;
+                                            entry.last_handshake_init_at = None;
+                                            entry.repeatable_init = None;
+                                        }
+                                    }
+                                    let _ = self.audit.record(
+                                        creds.pid,
+                                        creds.uid,
+                                        "connect",
+                                        "error",
+                                        Some(&e.to_string()),
+                                    );
+                                    return AgentResponse::Error {
+                                        code: "relay_send_failed".to_string(),
+                                        message: format!("relay session_setup failed: {e}"),
+                                    };
+                                }
+                                drop(poll_guard);
+                                self.note_relay_activity();
+                                self.wake_relay_poller_urgent();
+                                session_ready = self
+                                    .wait_for_relay_handshake(peer_id, Duration::from_secs(3))
+                                    .await;
+                                if session_ready {
+                                    if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did)
+                                    {
+                                        if entry.peer_id == peer_id {
+                                            entry.awaiting_confirm = false;
+                                            entry.last_handshake_init_at = None;
+                                        }
                                     }
                                 }
+                                let _ = self.persist_peers();
+                            }
+                            // The background poller answered the peer's own 0x07 since the
+                            // check above. `Send` waits for that session to be confirmed.
+                            Err(_)
+                                if self.session_manager.session_wire_version(peer_id).is_some() =>
+                            {
+                                self.note_relay_activity();
+                                self.wake_relay_poller_urgent();
+                                let _ = self.persist_peers();
+                            }
+                            Err(e) => {
                                 let _ = self.audit.record(
                                     creds.pid,
                                     creds.uid,
@@ -4859,60 +5242,25 @@ impl AgentDaemon {
                                     Some(&e.to_string()),
                                 );
                                 return AgentResponse::Error {
-                                    code: "relay_send_failed".to_string(),
-                                    message: format!("relay session_setup failed: {e}"),
+                                    code: "handshake_init_failed".to_string(),
+                                    message: e.to_string(),
                                 };
                             }
-                            drop(poll_guard);
-                            self.note_relay_activity();
-                            self.wake_relay_poller_urgent();
-                            session_ready = self
-                                .wait_for_relay_handshake(peer_id, Duration::from_secs(3))
-                                .await;
-                            if session_ready {
-                                if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                                    if entry.peer_id == peer_id {
-                                        entry.awaiting_confirm = false;
-                                        entry.last_handshake_init_at = None;
-                                    }
+                        }
+                    } else {
+                        self.note_relay_activity();
+                        self.wake_relay_poller_urgent();
+                        session_ready = self.session_manager.is_session_upgraded(peer_id);
+                        if session_ready {
+                            if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
+                                if entry.peer_id == peer_id {
+                                    entry.awaiting_confirm = false;
+                                    entry.last_handshake_init_at = None;
                                 }
                             }
-                            let _ = self.persist_peers();
                         }
-                        // The background poller answered the peer's own 0x07 since the
-                        // check above. `Send` waits for that session to be confirmed.
-                        Err(_) if self.session_manager.session_wire_version(peer_id).is_some() => {
-                            self.note_relay_activity();
-                            self.wake_relay_poller_urgent();
-                            let _ = self.persist_peers();
-                        }
-                        Err(e) => {
-                            let _ = self.audit.record(
-                                creds.pid,
-                                creds.uid,
-                                "connect",
-                                "error",
-                                Some(&e.to_string()),
-                            );
-                            return AgentResponse::Error {
-                                code: "handshake_init_failed".to_string(),
-                                message: e.to_string(),
-                            };
-                        }
+                        let _ = self.persist_peers();
                     }
-                } else {
-                    self.note_relay_activity();
-                    self.wake_relay_poller_urgent();
-                    session_ready = self.session_manager.is_session_upgraded(peer_id);
-                    if session_ready {
-                        if let Some(entry) = self.peers_by_did.lock().get_mut(&peer_did) {
-                            if entry.peer_id == peer_id {
-                                entry.awaiting_confirm = false;
-                                entry.last_handshake_init_at = None;
-                            }
-                        }
-                    }
-                    let _ = self.persist_peers();
                 }
             }
         }
@@ -4941,6 +5289,241 @@ impl AgentDaemon {
             wire_version: selected,
             session_ready,
         }
+    }
+
+    /// Drop any pre-existing Wire v2 session for `peer_did` when re-answering an invite so a
+    /// session that predates the invite (e.g. after the inviter ran `peer rm` or restarted)
+    /// cannot masquerade as post-invite readiness or swallow the next message. Keeps the verified
+    /// peer registration, `v2_peer_dir` entry, and `did_by_peer_id` mapping intact.
+    pub(super) async fn clear_stale_session_for_reinvite(&self, peer_did: &str) {
+        let _poll_guard = self.relay_poll_lock.lock().await;
+        let peer_id = {
+            let mut book = self.peers_by_did.lock();
+            if let Some(entry) = book.get_mut(peer_did) {
+                entry.awaiting_confirm = false;
+                entry.last_handshake_init_at = None;
+                entry.repeatable_init = None;
+                entry.answered_init = None;
+                entry.answered_init_repeats_left = 0;
+                Some(entry.peer_id)
+            } else {
+                None
+            }
+        };
+        if let Some(peer_id) = peer_id {
+            // Drain any live pre-invite session for inbound decryption instead of removing its
+            // receive keys outright:
+            // - If the inviter kept its half (second invite on an already-paired live session),
+            //   in-flight or immediate inviter messages still decrypt with zero loss.
+            // - If the inviter dropped its half (`peer rm` or restart), removing `peer_id` from
+            //   active outbound `peers` ensures `is_session_upgraded` is `false` so neither
+            //   `peer add` nor a subsequent `send` can treat the dead session as readiness.
+            // Sessions that never carried traffic are removed immediately by `drain_peer`.
+            self.session_manager
+                .drain_peer(peer_id, SESSION_DRAIN_WINDOW);
+        }
+        self.inbox_tracker.lock().clear_session_confirmed(peer_did);
+    }
+
+    /// Record that we just sent an invite answer (`layr0-pair-accept-v1`) to `peer_did` so
+    /// outbound Wire v2 setup may retry `0x07` with bounded backoff if the inviter is still
+    /// redeeming the invite. Strictly outbound and bounded; never weakens inbound admission.
+    pub(super) fn note_recent_invite_answer(&self, peer_did: &str) {
+        let mut map = self.recent_invite_answers.lock();
+        map.retain(|_, ts| ts.elapsed() < POST_INVITE_RETRY_WINDOW);
+        if !map.contains_key(peer_did) && map.len() >= MAX_RECENT_INVITE_ANSWERS {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(did, _)| did.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(peer_did.to_string(), Instant::now());
+    }
+
+    pub(super) fn is_recent_invite_peer(&self, peer_did: &str) -> bool {
+        let mut map = self.recent_invite_answers.lock();
+        map.retain(|_, ts| ts.elapsed() < POST_INVITE_RETRY_WINDOW);
+        map.contains_key(peer_did)
+    }
+
+    pub(super) fn clear_recent_invite_answer(&self, peer_did: &str) {
+        self.recent_invite_answers.lock().remove(peer_did);
+    }
+
+    /// Bounded exponential-backoff Wire v2 `0x07` handshake retry over the relay for a locally
+    /// authorized peer whose invite we recently answered. Never retries indefinitely and never
+    /// bypasses inbound admission on the receiver.
+    pub(super) async fn establish_post_invite_relay_session(
+        &self,
+        peer_did: &str,
+        peer_id: PeerId,
+        peer_pub: &x25519_dalek::PublicKey,
+        relay: &DaemonRelayClient,
+        max_total_wait: Duration,
+    ) -> Result<bool, String> {
+        let deadline = tokio::time::Instant::now() + max_total_wait;
+        for &step_ms in POST_INVITE_HANDSHAKE_BACKOFFS_MS {
+            if !self.is_current_peer_id(peer_did, peer_id) {
+                return Ok(false);
+            }
+            if self.session_manager.is_session_upgraded(peer_id)
+                && !self.awaits_confirmation(peer_id)
+            {
+                self.clear_recent_invite_answer(peer_did);
+                self.inbox_tracker.lock().confirm_session(peer_did);
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            // Drain any pending `session_setup` first (avoids glare if the peer already answered).
+            let _ = self.poll_relay_inbox(false, None, None).await;
+            if self.session_manager.is_session_upgraded(peer_id)
+                && !self.awaits_confirmation(peer_id)
+            {
+                self.clear_recent_invite_answer(peer_did);
+                self.inbox_tracker.lock().confirm_session(peer_did);
+                return Ok(true);
+            }
+            let poll_guard = self.relay_poll_lock.lock().await;
+            if !self.is_current_peer_id(peer_did, peer_id) {
+                return Ok(false);
+            }
+            if self.session_manager.is_session_upgraded(peer_id)
+                && !self.awaits_confirmation(peer_id)
+            {
+                drop(poll_guard);
+                self.clear_recent_invite_answer(peer_did);
+                self.inbox_tracker.lock().confirm_session(peer_did);
+                return Ok(true);
+            }
+            let mut reused_existing = false;
+            let init = if self.awaits_confirmation(peer_id) {
+                match self.reinitiate_peer_handshake(peer_did, peer_id) {
+                    Ok(pkt) => Ok(Some(pkt)),
+                    Err(ProofNetError::InvalidStateTransition { .. })
+                        if self.session_manager.is_session_upgraded(peer_id) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(ProofNetError::InvalidStateTransition { .. })
+                        if !self.awaits_confirmation(peer_id) =>
+                    {
+                        if let Some(old_idx) = self.session_manager.receiver_index_for_peer(peer_id)
+                        {
+                            let _ = self
+                                .session_manager
+                                .cancel_pending_v2_handshake(peer_id, old_idx);
+                        }
+                        let _ = self.session_manager.remove_peer_if_expired(peer_id);
+                        self.initiate_peer_handshake(peer_did, peer_pub, peer_id)
+                            .map(Some)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                let _ = self.session_manager.remove_peer_if_expired(peer_id);
+                // Keep the existing pending `AwaitingConfirm` receiver index alive across
+                // post-invite retries by repeating the same `0x07` packet when available.
+                // Cancelling and re-minting a new index on retry would cause an in-flight
+                // `0x08 HandshakeRespPQ` from a slightly slow inviter to fail with
+                // `peer not found for receiver index`.
+                let existing_init = if self.session_manager.peer_session_state(peer_id)
+                    == Some(SessionState::AwaitingConfirm)
+                {
+                    self.peers_by_did
+                        .lock()
+                        .get(peer_did)
+                        .filter(|e| e.peer_id == peer_id)
+                        .and_then(|e| e.repeatable_init.clone())
+                } else {
+                    None
+                };
+                if let Some(existing_pkt) = existing_init {
+                    reused_existing = true;
+                    Ok(Some(existing_pkt))
+                } else {
+                    if let Some(old_idx) = self.session_manager.receiver_index_for_peer(peer_id) {
+                        let _ = self
+                            .session_manager
+                            .cancel_pending_v2_handshake(peer_id, old_idx);
+                    }
+                    match self.initiate_peer_handshake(peer_did, peer_pub, peer_id) {
+                        Ok(pkt) => Ok(Some(pkt)),
+                        Err(_) if self.session_manager.is_session_upgraded(peer_id) => Ok(None),
+                        Err(_) if self.awaits_confirmation(peer_id) => {
+                            self.reinitiate_peer_handshake(peer_did, peer_id).map(Some)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match init {
+                Ok(Some(init_pkt)) => {
+                    let failed_idx = HandshakeInitPQ::decode_from(&init_pkt)
+                        .ok()
+                        .map(|pkt| pkt.sender_index)
+                        .or_else(|| self.session_manager.receiver_index_for_peer(peer_id));
+                    if let Err(e) = relay
+                        .send_session_setup(
+                            &self.identity,
+                            peer_did,
+                            failed_idx.map(|r| r.0),
+                            None,
+                            &init_pkt,
+                        )
+                        .await
+                    {
+                        if !reused_existing {
+                            if let Some(failed_idx) = failed_idx {
+                                let _ = self
+                                    .session_manager
+                                    .cancel_pending_v2_handshake(peer_id, failed_idx);
+                            }
+                            if let Some(entry) = self
+                                .peers_by_did
+                                .lock()
+                                .get_mut(peer_did)
+                                .filter(|e| e.peer_id == peer_id)
+                            {
+                                if entry.repeatable_init.as_deref() == Some(init_pkt.as_slice()) {
+                                    entry.awaiting_confirm = false;
+                                    entry.last_handshake_init_at = None;
+                                    entry.repeatable_init = None;
+                                }
+                            }
+                        }
+                        return Err(format!("relay session_setup failed: {e}"));
+                    }
+                    self.note_relay_activity();
+                    self.wake_relay_poller_urgent();
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            drop(poll_guard);
+
+            let step_wait = Duration::from_millis(step_ms)
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if self.wait_for_relay_handshake(peer_id, step_wait).await {
+                if let Some(entry) = self.peers_by_did.lock().get_mut(peer_did) {
+                    if entry.peer_id == peer_id {
+                        entry.awaiting_confirm = false;
+                        entry.last_handshake_init_at = None;
+                    }
+                }
+                let _ = self.persist_peers();
+                self.clear_recent_invite_answer(peer_did);
+                self.inbox_tracker.lock().confirm_session(peer_did);
+                return Ok(true);
+            }
+        }
+        let _ = self.persist_peers();
+        Ok(false)
     }
 
     /// Poll the relay until the session with `peer_id` can send, or until `timeout`.
@@ -5134,6 +5717,28 @@ impl AgentDaemon {
 
         // Ensure Wire v2 session is upgraded before encrypting outbound data (online peers
         // ALWAYS retain ephemeral Wire v2 forward secrecy as the primary transport).
+        if (!self.session_manager.is_session_upgraded(peer_id) || self.awaits_confirmation(peer_id))
+            && self.is_recent_invite_peer(&peer_did)
+        {
+            if let Err(e) = self
+                .establish_post_invite_relay_session(
+                    &peer_did,
+                    peer_id,
+                    &peer_pub,
+                    &relay,
+                    POST_INVITE_RETRY_TOTAL_WAIT,
+                )
+                .await
+            {
+                let _ = self
+                    .audit
+                    .record(creds.pid, creds.uid, "send", "error", Some(&e));
+                return AgentResponse::Error {
+                    code: "relay_send_failed".to_string(),
+                    message: e,
+                };
+            }
+        }
         if !self.session_manager.is_session_upgraded(peer_id) || self.awaits_confirmation(peer_id) {
             let _ = self.poll_relay_inbox(false, None, None).await;
             if self.awaits_confirmation(peer_id) {
@@ -5653,15 +6258,18 @@ impl AgentDaemon {
             } else if process_wire_messages && !rate_limited {
                 has_more_work = true;
             }
-            // P1 #2: When a WS push arrived while one or more sealed/unknown envelopes are
-            // already unread and a `WaitInbox` waiter is actively listening, perform an
-            // incremental `type=sealed_pq_v1` peek from `after_id` so newly arrived sealed
-            // envelopes wake `WaitInbox` immediately without re-downloading earlier ones.
-            if sealed_recv_limit.is_none()
-                && !rate_limited
-                && self.wait_inbox_waiters.load(Ordering::Acquire) > 0
-                && self.has_unpeeked_ws_push()
-            {
+            // P1 #2 & P2-2: While typed reads are active (unread sealed or unknown-type
+            // envelopes sit on the relay), perform an incremental `type=sealed_pq_v1` peek
+            // from `after_id` so newly arrived sealed mail wakes listeners promptly without
+            // re-downloading earlier envelopes. When `[wake]` is enabled, honor the normal
+            // `sealed_peek_is_due()` TTL (3s with HTTP polling / WS off, or immediately on WS
+            // push) even with zero `WaitInbox` clients attached.
+            let needs_sealed_peek = if self.wake_enabled() {
+                self.sealed_peek_is_due()
+            } else {
+                self.wait_inbox_waiters.load(Ordering::Acquire) > 0 && self.has_unpeeked_ws_push()
+            };
+            if sealed_recv_limit.is_none() && !rate_limited && needs_sealed_peek {
                 discovered_sealed |= self.peek_sealed_inbox_locked(&relay).await;
             }
             if let Some(recv_limit) = sealed_recv_limit {
@@ -6839,6 +7447,8 @@ impl AgentDaemon {
                     Ok(resp_pkt) => {
                         if let Some(entry) = self.peers_by_did.lock().get_mut(&env.from) {
                             entry.answered_init = Some(raw.clone());
+                            entry.answered_init_repeats_left =
+                                1.max(std::mem::take(&mut entry.post_invite_repeat_budget));
                             entry.awaiting_confirm = false;
                             entry.last_handshake_init_at = None;
                             entry.wire_version = WIRE_VERSION_2;
@@ -6919,13 +7529,23 @@ impl AgentDaemon {
                         false
                     }
                     Err(e) => {
-                        let is_expected_repeat = matches!(e, ProofNetError::ReplayDetected(_))
-                            && self
-                                .peers_by_did
-                                .lock()
-                                .get_mut(&env.from)
-                                .and_then(|entry| entry.answered_init.take_if(|init| *init == raw))
-                                .is_some();
+                        let is_expected_repeat =
+                            matches!(e, ProofNetError::ReplayDetected(_))
+                                && self.peers_by_did.lock().get_mut(&env.from).is_some_and(
+                                    |entry| {
+                                        if entry.answered_init.as_deref() == Some(raw.as_slice())
+                                            && entry.answered_init_repeats_left > 0
+                                        {
+                                            entry.answered_init_repeats_left -= 1;
+                                            if entry.answered_init_repeats_left == 0 {
+                                                entry.answered_init = None;
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                );
                         if !is_expected_repeat {
                             self.record_relay_poison(
                                 &env.id,
@@ -7541,6 +8161,7 @@ impl AgentDaemon {
             }
             return match self.redeem_invite(&token, &env.from) {
                 invites::Redemption::Paired => {
+                    self.register_invited_peer(&env.from).await;
                     Self::push_pending_ack(pending_acks, env.id.clone());
                     SealedOutcome::Settled
                 }
@@ -7981,6 +8602,8 @@ impl AgentDaemon {
                         last_handshake_init_at: entry.last_handshake_init_at,
                         repeatable_init: entry.repeatable_init.clone(),
                         answered_init: entry.answered_init.clone(),
+                        answered_init_repeats_left: entry.answered_init_repeats_left,
+                        post_invite_repeat_budget: entry.post_invite_repeat_budget,
                     };
 
                     let mut retire_session = false;
@@ -9857,6 +10480,7 @@ pub struct DaemonHandle {
     pub daemon: Arc<AgentDaemon>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    wake_task: Option<tokio::task::JoinHandle<()>>,
     connections: Arc<Connections>,
     /// Sockets this handle bound, with the inode each had then.
     sockets: Vec<(PathBuf, (u64, u64))>,
@@ -9887,6 +10511,18 @@ impl DaemonHandle {
         self.daemon
             .background_relay_poller_running
             .store(false, Ordering::Release);
+        // Let the wake dispatcher kill and reap any in-flight child process cleanly before
+        // aborting, so no child process survives or keeps resources busy past shutdown.
+        if let Some(mut wake_task) = self.wake_task.take() {
+            if !wake_task.is_finished()
+                && tokio::time::timeout(Duration::from_millis(500), &mut wake_task)
+                    .await
+                    .is_err()
+            {
+                wake_task.abort();
+                let _ = wake_task.await;
+            }
+        }
         for task in std::mem::take(&mut self.tasks) {
             // `task_ended` may have taken the result, and a second await would panic.
             if !task.is_finished() {
@@ -9918,7 +10554,15 @@ impl DaemonHandle {
 
     /// Resolves when a background task ends, which happens before shutdown only if it panicked.
     pub(crate) async fn task_ended(&mut self) {
-        let _ = futures_util::future::select_all(self.tasks.iter_mut()).await;
+        let tasks_fut = futures_util::future::select_all(self.tasks.iter_mut());
+        if let Some(wake_task) = self.wake_task.as_mut() {
+            tokio::select! {
+                _ = tasks_fut => {}
+                _ = wake_task => {}
+            }
+        } else {
+            let _ = tasks_fut.await;
+        }
     }
 }
 
@@ -18336,6 +18980,265 @@ mod tests {
         );
     }
 
+    /// Regression test (P2-1 + P2-2 #3): `op_ensure_peer_quiet` MUST always verify
+    /// `peer_webvh_log` even when keys match, reject malformed / rolled-back / forked logs,
+    /// advance the persisted monotonic tip while keeping `peer_id` + any live session intact,
+    /// and upgrade `Manual` registrations to `VerifiedWebvhLog`.
+    #[tokio::test]
+    async fn op_ensure_peer_quiet_verifies_webvh_log_advances_tip_and_preserves_session() {
+        use layr0_core::crypto::pq::MlKem768DecapsulationKey;
+        use layr0_core::identity::{IdentityKeypair, MlDsa65KeyPair, SigningIdentity};
+        use layr0_sdk::identity_v2::build_v2_did_document_from_pubkeys_with_mlkem;
+        use layr0_sdk::webvh::{
+            create_initial_entry, create_update_entry, serialize_did_jsonl, PreRotatedUpdateKey,
+        };
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &crate::custody::InitIdentityOptions {
+                    host: "example.com".into(),
+                    path_segments: vec!["agents".into(), "alice".into()],
+                    with_legacy_ed25519: false,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+        let creds = PeerCredentials {
+            uid: daemon.daemon_uid,
+            gid: 0,
+            pid: 0,
+        };
+
+        // Construct a valid 2-entry `did:webvh` log whose v1 and v2 carry IDENTICAL keys
+        // (same X25519, ML-KEM-768, ML-DSA-65), plus an alternate forked v2' with identical keys.
+        let mldsa = MlDsa65KeyPair::generate().unwrap();
+        let x25519 = IdentityKeypair::generate();
+        let (_, mlkem_ek) = MlKem768DecapsulationKey::generate().unwrap();
+
+        let k1 = PreRotatedUpdateKey::generate();
+        let k2_b64 = SigningIdentity::generate().signing_key_base64();
+        let k2_real = PreRotatedUpdateKey::from_signing_identity(
+            SigningIdentity::from_base64(&k2_b64).unwrap(),
+        );
+        let k2_fork = PreRotatedUpdateKey::from_signing_identity(
+            SigningIdentity::from_base64(&k2_b64).unwrap(),
+        );
+        let k3_real = PreRotatedUpdateKey::generate();
+        let k3_fork = PreRotatedUpdateKey::generate();
+
+        let state1 = build_v2_did_document_from_pubkeys_with_mlkem(
+            "did:webvh:{SCID}:example.com:agents:bob",
+            mldsa.public_key(),
+            x25519.public_key().as_bytes(),
+            Some(&mlkem_ek),
+            None,
+            None,
+            &[2, 1],
+        );
+        let (peer_did, e1, _) =
+            create_initial_entry(&state1, k1, &k2_real, "2026-12-08T10:00:00Z", false, None)
+                .unwrap();
+
+        let state_same_keys = build_v2_did_document_from_pubkeys_with_mlkem(
+            &peer_did,
+            mldsa.public_key(),
+            x25519.public_key().as_bytes(),
+            Some(&mlkem_ek),
+            None,
+            None,
+            &[2, 1],
+        );
+        let e2_real = create_update_entry(
+            &e1.version_id,
+            &state_same_keys,
+            k2_real,
+            &k3_real,
+            "2026-12-08T10:05:00Z",
+        )
+        .unwrap();
+        let e2_fork = create_update_entry(
+            &e1.version_id,
+            &state_same_keys,
+            k2_fork,
+            &k3_fork,
+            "2026-12-08T10:06:00Z",
+        )
+        .unwrap();
+
+        let jsonl_v1 = serialize_did_jsonl(std::slice::from_ref(&e1)).unwrap();
+        let jsonl_v2 = serialize_did_jsonl(&[e1.clone(), e2_real.clone()]).unwrap();
+        let jsonl_fork = serialize_did_jsonl(&[e1.clone(), e2_fork.clone()]).unwrap();
+
+        let x25519_b64 = BASE64_STANDARD.encode(x25519.public_key().as_bytes());
+        let mlkem_b64 = Some(BASE64_STANDARD.encode(mlkem_ek));
+        let mldsa_b64 = Some(BASE64_STANDARD.encode(mldsa.public_key().as_bytes()));
+
+        // 1. Register initially as Manual, then ensure quiet registration with verified v1 upgrades
+        //    `key_source` from `Manual` -> `VerifiedWebvhLog`.
+        let manual = daemon
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.clone(),
+                x25519_b64.clone(),
+                mlkem_b64.clone(),
+                mldsa_b64.clone(),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(manual, AgentResponse::Connected { .. }),
+            "{manual:?}"
+        );
+        assert_eq!(
+            daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .key_source,
+            PeerKeySource::Manual
+        );
+
+        let v1_resp = daemon
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.clone(),
+                x25519_b64.clone(),
+                mlkem_b64.clone(),
+                mldsa_b64.clone(),
+                Some(WebvhLogBundle {
+                    did_jsonl: jsonl_v1.clone(),
+                    witness_json: None,
+                }),
+            )
+            .await;
+        let v1_peer_id = match v1_resp {
+            AgentResponse::Connected { peer_id, .. } => PeerId(peer_id),
+            other => panic!("expected Connected for v1 upgrade, got {other:?}"),
+        };
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.key_source, PeerKeySource::VerifiedWebvhLog);
+            assert_eq!(entry.last_webvh_seq, Some(1));
+        }
+
+        // Start a Wire v2 handshake on `v1_peer_id` so we can prove advancing to v2 with
+        // identical keys preserves the exact `peer_id` and active session state.
+        daemon
+            .initiate_peer_handshake(&peer_did, x25519.public_key(), v1_peer_id)
+            .unwrap();
+        assert!(daemon
+            .session_manager
+            .peer_session_state(v1_peer_id)
+            .is_some());
+
+        // 2. Advance to verified v2 (identical keys): tip advances to seq 2 while `peer_id`
+        //    and the in-progress session stay intact!
+        let v2_resp = daemon
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.clone(),
+                x25519_b64.clone(),
+                mlkem_b64.clone(),
+                mldsa_b64.clone(),
+                Some(WebvhLogBundle {
+                    did_jsonl: jsonl_v2.clone(),
+                    witness_json: None,
+                }),
+            )
+            .await;
+        match v2_resp {
+            AgentResponse::Connected { peer_id, .. } => assert_eq!(PeerId(peer_id), v1_peer_id),
+            other => panic!("expected Connected reusing peer_id on v2 tip advance, got {other:?}"),
+        }
+        assert!(
+            daemon
+                .session_manager
+                .peer_session_state(v1_peer_id)
+                .is_some(),
+            "quiet registration with unchanged verified keys must NOT retire existing session"
+        );
+        {
+            let book = daemon.peers_by_did.lock();
+            let entry = book.get(&peer_did).unwrap();
+            assert_eq!(entry.last_webvh_seq, Some(2));
+            assert_eq!(
+                entry.last_webvh_version_id.as_deref(),
+                Some(e2_real.version_id.as_str())
+            );
+        }
+
+        // 3. Rolled-back v1 log (matching keys) MUST be rejected fail-closed!
+        let rollback = daemon
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.clone(),
+                x25519_b64.clone(),
+                mlkem_b64.clone(),
+                mldsa_b64.clone(),
+                Some(WebvhLogBundle {
+                    did_jsonl: jsonl_v1,
+                    witness_json: None,
+                }),
+            )
+            .await;
+        match rollback {
+            AgentResponse::Error { code, .. } => assert_eq!(code, "webvh_pin_violation"),
+            other => {
+                panic!("rolled-back webvh log with matching keys must fail closed, got {other:?}")
+            }
+        }
+
+        // 4. Forked v2' log (matching keys) MUST be rejected fail-closed!
+        let fork = daemon
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.clone(),
+                x25519_b64.clone(),
+                mlkem_b64.clone(),
+                mldsa_b64.clone(),
+                Some(WebvhLogBundle {
+                    did_jsonl: jsonl_fork,
+                    witness_json: None,
+                }),
+            )
+            .await;
+        match fork {
+            AgentResponse::Error { code, .. } => assert_eq!(code, "webvh_pin_violation"),
+            other => panic!("forked webvh log with matching keys must fail closed, got {other:?}"),
+        }
+
+        // 5. Malformed log (matching keys) MUST be rejected fail-closed!
+        let malformed = daemon
+            .op_ensure_peer_quiet(
+                creds,
+                peer_did.clone(),
+                x25519_b64,
+                mlkem_b64,
+                mldsa_b64,
+                Some(WebvhLogBundle {
+                    did_jsonl: "{not-valid-jsonl\n".to_string(),
+                    witness_json: None,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(malformed, AgentResponse::Error { .. }),
+            "malformed webvh log with matching keys must fail closed, got {malformed:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn daemon_handle_shutdown_releases_state_dir_lock_with_open_connection() {
         std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
@@ -18388,5 +19291,355 @@ mod tests {
             .expect("DaemonHandle::shutdown must release StateDirLock even with open connections");
         drop(lock);
         let _ = waiter.await;
+    }
+
+    /// Regression test (Round 2 P3-2): when Attempt 1 of `establish_post_invite_relay_session`
+    /// posts `0x07(R1)` cleanly and Attempt 2's resend fails to post, the daemon MUST keep `R1`
+    /// and `repeatable_init` intact so an in-flight `0x08(R1)` from the inviter still completes.
+    #[tokio::test]
+    async fn post_invite_failed_resend_preserves_pending_receiver_index() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use layr0_core::identity::IdentityKeypair;
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &crate::custody::InitIdentityOptions {
+                    host: "example.com".into(),
+                    path_segments: vec!["agents".into(), "bob-resend".into()],
+                    with_legacy_ed25519: false,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+
+        #[derive(Clone, Default)]
+        struct StubState {
+            send_calls: Arc<AtomicU64>,
+            first_init: Arc<parking_lot::Mutex<Option<Vec<u8>>>>,
+        }
+
+        let state = StubState::default();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "service": "layr0-relay",
+                        "version": "0.6.1"
+                    }))
+                }),
+            )
+            .route(
+                "/v2/messages",
+                get(|| async { Json(serde_json::json!({"messages": [], "has_more": false})) }),
+            )
+            .route(
+                "/v2/send",
+                post(
+                    |State(st): State<StubState>, Json(body): Json<serde_json::Value>| async move {
+                        let call = st.send_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if call == 1 {
+                            let raw = BASE64_STANDARD
+                                .decode(body["payload"].as_str().unwrap())
+                                .unwrap();
+                            *st.first_init.lock() = Some(raw);
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({"ok": true, "id": 1})),
+                            )
+                        } else {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({"error": "simulated resend outage"})),
+                            )
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let relay_url = format!("http://{addr}");
+        let (relay, _) = DaemonRelayClient::connect(&relay_url, true, &EgressPolicy::default())
+            .await
+            .unwrap();
+        *daemon.relay_client.write() = Some(relay.clone());
+
+        let peer_x25519 = IdentityKeypair::generate();
+        let peer_pub = *peer_x25519.public_key();
+        let peer_did = "did:key:z6MkResendPeer".to_string();
+        let creds = PeerCredentials {
+            uid: daemon.daemon_uid,
+            gid: 0,
+            pid: 0,
+        };
+        let connected = daemon
+            .op_connect_quiet(
+                creds,
+                peer_did.clone(),
+                BASE64_STANDARD.encode(peer_pub.as_bytes()),
+                vec![2],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        let peer_id = match connected {
+            AgentResponse::Connected { peer_id, .. } => PeerId(peer_id),
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        let res = daemon
+            .establish_post_invite_relay_session(
+                &peer_did,
+                peer_id,
+                &peer_pub,
+                &relay,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "Attempt 2 500 error should return Err, got {res:?}"
+        );
+        assert_eq!(
+            state.send_calls.load(Ordering::SeqCst),
+            2,
+            "must have attempted initial send + one resend"
+        );
+
+        let first_init = state
+            .first_init
+            .lock()
+            .clone()
+            .expect("first 0x07 must be captured");
+        let first_sender_idx = HandshakeInitPQ::decode_from(&first_init)
+            .unwrap()
+            .sender_index;
+
+        assert_eq!(
+            daemon.session_manager.peer_session_state(peer_id),
+            Some(SessionState::AwaitingConfirm),
+            "failed resend must keep AwaitingConfirm session alive"
+        );
+        assert_eq!(
+            daemon.session_manager.receiver_index_for_peer(peer_id),
+            Some(first_sender_idx),
+            "failed resend must preserve Attempt 1's receiver index"
+        );
+        assert!(
+            daemon
+                .peers_by_did
+                .lock()
+                .get(&peer_did)
+                .unwrap()
+                .repeatable_init
+                .is_some(),
+            "failed resend must keep repeatable_init intact"
+        );
+
+        // Prove an in-flight `0x08` answering Attempt 1's `0x07` still completes cleanly!
+        let peer_mgr = SessionManager::new(peer_x25519);
+        let own_x25519_pub = {
+            let id = daemon.identity.read().await;
+            x25519_dalek::PublicKey::from(id.x25519_public_bytes())
+        };
+        let resp_pkt = peer_mgr
+            .accept_v2_handshake_init(
+                &first_init,
+                &own_x25519_pub,
+                PeerId(1),
+                None,
+                OversightMode::Autonomous,
+                None,
+            )
+            .unwrap();
+        let (completed_id, _) = daemon
+            .session_manager
+            .complete_v2_handshake_resp_confirming(&resp_pkt, Some(&peer_did))
+            .expect("in-flight 0x08 for preserved receiver index must complete");
+        assert_eq!(completed_id, peer_id);
+        assert!(daemon.session_manager.is_session_upgraded(peer_id));
+
+        server.abort();
+    }
+
+    /// Regression test (Round 2 P3-1): a freshly invited peer gets a bounded repeat budget
+    /// matching `POST_INVITE_HANDSHAKE_BACKOFFS_MS.len() - 1` so slow pairings do not log
+    /// false `relay_poison_dropped` entries, while any replay beyond that budget is still audited.
+    #[tokio::test]
+    async fn post_invite_repeat_budget_excuses_backoff_repeats_and_audits_flood() {
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use layr0_core::identity::IdentityKeypair;
+
+        std::env::set_var("LAYR0_SKIP_KEYCHAIN", "1");
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let lock = StateDirLock::acquire(dir.path()).unwrap();
+            CustodyIdentity::create_and_persist(
+                &lock,
+                &crate::custody::InitIdentityOptions {
+                    host: "example.com".into(),
+                    path_segments: vec!["agents".into(), "alice-budget".into()],
+                    with_legacy_ed25519: false,
+                    accept_weak_custody: true,
+                    force: true,
+                    allowed_client_uids: Vec::new(),
+                },
+            )
+            .unwrap();
+        }
+        let mut cfg = AgentDaemonConfig::for_state_dir(dir.path().to_path_buf());
+        cfg.accept_weak_custody = true;
+        cfg.allow_insecure_local_relay = true;
+        let daemon = AgentDaemon::start(cfg).await.unwrap();
+
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "service": "layr0-relay",
+                        "version": "0.6.1"
+                    }))
+                }),
+            )
+            .route(
+                "/v2/send",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"ok": true, "id": 1})),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (relay, _) =
+            DaemonRelayClient::connect(&format!("http://{addr}"), true, &EgressPolicy::default())
+                .await
+                .unwrap();
+
+        let peer_x25519 = IdentityKeypair::generate();
+        let peer_pub = *peer_x25519.public_key();
+        let peer_did = "did:key:z6MkBudgetPeer".to_string();
+        let creds = PeerCredentials {
+            uid: daemon.daemon_uid,
+            gid: 0,
+            pid: 0,
+        };
+        let connected = daemon
+            .op_connect_quiet(
+                creds,
+                peer_did.clone(),
+                BASE64_STANDARD.encode(peer_pub.as_bytes()),
+                vec![2],
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(connected, AgentResponse::Connected { .. }));
+
+        // Simulate `register_invited_peer` granting the bounded post-invite repeat budget.
+        let budget = (POST_INVITE_HANDSHAKE_BACKOFFS_MS.len().saturating_sub(1)) as u8;
+        daemon
+            .peers_by_did
+            .lock()
+            .get_mut(&peer_did)
+            .unwrap()
+            .post_invite_repeat_budget = budget;
+
+        let peer_mgr = SessionManager::new(peer_x25519);
+        let own_x25519_pub = {
+            let id = daemon.identity.read().await;
+            x25519_dalek::PublicKey::from(id.x25519_public_bytes())
+        };
+        let init_pkt = peer_mgr
+            .initiate_v2_handshake(
+                &own_x25519_pub,
+                PeerId(1),
+                OversightMode::Autonomous,
+                WIRE_VERSIONS_V1_V2,
+                None,
+            )
+            .unwrap();
+        let make_env = |id: &str| relay_http::RelayInboxEnvelope {
+            id: id.to_string(),
+            from: peer_did.clone(),
+            to: "did:example:self".to_string(),
+            msg_type: "session_setup".to_string(),
+            payload: BASE64_STANDARD.encode(&init_pkt),
+            receiver_index: None,
+            setup_mac: None,
+            created_at: None,
+        };
+
+        let mut acks = Vec::new();
+        let mut fetches = PollDidFetchState::default();
+        // Copy 1: accepted.
+        assert!(
+            daemon
+                .process_relay_session_setup(&relay, &make_env("env-0"), &mut acks, &mut fetches)
+                .await
+        );
+        // Copies 2..=1+budget (all honest post-invite backoff repeats): excused quietly.
+        for i in 1..=budget {
+            daemon
+                .process_relay_session_setup(
+                    &relay,
+                    &make_env(&format!("env-{i}")),
+                    &mut acks,
+                    &mut fetches,
+                )
+                .await;
+        }
+        let audit_before_flood =
+            std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(
+            !audit_before_flood.contains("rejected 0x07 HandshakeInitPQ"),
+            "honest post-invite repeats within budget must not log poison: {audit_before_flood}"
+        );
+
+        // Next copy beyond budget: MUST be audited as replay poison!
+        daemon
+            .process_relay_session_setup(&relay, &make_env("env-flood"), &mut acks, &mut fetches)
+            .await;
+        let audit_after_flood =
+            std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap_or_default();
+        assert!(
+            audit_after_flood.contains("rejected 0x07 HandshakeInitPQ"),
+            "repeat beyond post-invite budget must still be audited: {audit_after_flood}"
+        );
+
+        server.abort();
     }
 }

@@ -349,6 +349,10 @@ pub enum AgentOp {
         /// Without a token, only check that the invite could be answered, and send nothing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<SecretString>,
+        /// Bounded time in milliseconds to wait for the inviter to confirm pairing and complete
+        /// initial Wire v2 setup (`Some(0)` or `None` returns immediately after sending).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_timeout_ms: Option<u64>,
     },
 
     /// Perform a pre-rotated `did:webvh` log update (key rotation or legacy alias bind).
@@ -927,6 +931,9 @@ pub enum AgentResponse {
         peer_did: String,
         /// `false` if this was only a check.
         sent: bool,
+        /// `true` if the inviter redeemed the invite and completed Wire v2 setup before returning.
+        #[serde(default)]
+        session_ready: bool,
     },
 
     /// Answer to the other invite operations: the invites that were created, listed, or revoked.

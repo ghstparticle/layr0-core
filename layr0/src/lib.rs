@@ -7,6 +7,7 @@ pub mod cli;
 pub mod custody;
 pub mod doctor;
 pub mod init;
+pub mod launchd;
 pub mod lifecycle;
 pub mod mcp;
 pub mod messaging;

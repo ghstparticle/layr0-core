@@ -4,6 +4,15 @@ Notable changes to `layr0`, `layr0-core`, `layr0-sdk`, `layr0-mcp` and `layr0-re
 
 ## [Unreleased]
 
+### Added
+
+- **`layr0 agent print-launchd`:** macOS `launchd` LaunchAgent XML `.plist` generator with parity to Linux `layr0 agent print-systemd` (`--label`, `--binary`, `--state-dir`, `--relay-url`, `--log-dir`, `--require-pq`, `--non-interactive`, `RunAtLoad`, `KeepAlive`, `ThrottleInterval`, `ProcessType=Background`, strict XML escaping of all interpolated paths/values, and `launchctl bootstrap` usage comments).
+- **Build git SHA in `layr0 --version` and cryptosuite upgrade hint:** `layr0 --version` now embeds the short git commit SHA when built from a git checkout (or via `LAYR0_GIT_SHA`, gracefully omitted on tarball builds without `.git`), and `did:webvh` Data Integrity proof rejection on unknown/unsupported cryptosuites appends an actionable upgrade hint pointing operators to the latest release (`>= 0.6.0` for `mldsa65-jcs-2026`).
+
+### Fixed
+
+- **Post-invite `unregistered sender 0x07` race:** `layr0 peer add <invite>` no longer emits a premature Wire v2 `0x07` handshake before sending `layr0-pair-accept-v1`, drains any pre-existing local session for the inviter (keeping it receive-capable during the drain window so immediate or in-flight inviter messages still decrypt when re-inviting on an already-live session, while requiring a fresh Wire v2 handshake before reporting readiness or sending so re-pairing after `peer rm` or a restart never reuses a dead session), waits up to 5 s by default for the inviter to confirm pairing and Wire v2 readiness (configurable with `--no-wait`, backward-compatible with offline/older inviters), and retries transient post-invite `0x07` handshakes with bounded exponential backoff on the outbound side (preserving the pending receiver index across post-invite retries so delayed `0x08` responses arriving during the retry loop are not orphaned with `peer not found for receiver index`). On the inviter side, redeeming an invite (including crash-recovered pairings on restart) now best-effort pre-registers the invitee's verified `did:webvh` keys in the peer book alongside pinning `policy.toml`, while keeping inbound admission strictly fail-closed for all unauthorized/unpaired senders.
+
 ## [0.6.1] - 2027-01-01
 
 ### Added

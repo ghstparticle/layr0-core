@@ -2,6 +2,8 @@
 
 This adapter connects an [Orca](https://orca.so) bot or agent session to a local `layr0 agent` custody daemon so the bot can read and send post-quantum encrypted messages via MCP tools, and wakes the bot automatically when mail arrives from a pinned peer.
 
+> **Native option:** Instead of running a separate Python watcher process, you can configure `[wake]` directly in `<state_dir>/policy.toml` so `layr0 agent` itself dispatches coalesced `orca orchestration send` wakes with bounded metadata. See [`docs/wake.md`](../wake.md).
+
 | File | What it does |
 |---|---|
 | [`layr0-orca-wake.py`](../../examples/orca-wake/layr0-orca-wake.py) | Watcher that peeks `layr0 wait --peek --json` and wakes an Orca bot via `orca orchestration send`. Python 3.9+, stdlib only (`tomllib` on 3.11+, stdlib fallback on 3.9/3.10). |

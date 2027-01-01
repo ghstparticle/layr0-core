@@ -14,10 +14,13 @@ use layr0_sdk::WakeMode;
 use crate::agent::inbox_store::{MAX_LEASE_SECS, MIN_LEASE_SECS};
 use crate::custody::lifecycle::{DEFAULT_KEM_GRACE_DAYS, MAX_KEM_GRACE_DAYS};
 
+/// Compile-time CLI version string (`<semver> (<short-sha>)`, or `<semver>` when no git SHA is available).
+pub const CLI_VERSION: &str = env!("LAYR0_CLI_VERSION");
+
 #[derive(Parser, Debug)]
 #[command(
     name = "layr0",
-    version,
+    version = CLI_VERSION,
     about = "Layr0 PQC v2 single static binary: custody daemon, stdio MCP server, RFC 9421 proxy, and DID/delegation CLI",
     after_help = "Bug reports (opt-in, locally scrubbed, sealed-pq-v1 encrypted): inspect with `layr0 report-bug --dry-run` or submit with `layr0 report-bug`."
 )]
@@ -384,6 +387,9 @@ pub enum AgentSubcommand {
     /// Print a hardened Linux systemd system unit that restarts the daemon after a reboot
     #[command(name = "print-systemd")]
     PrintSystemd(PrintSystemdArgs),
+    /// Print a macOS launchd LaunchAgent XML property list (.plist) that runs the daemon in the background
+    #[command(name = "print-launchd")]
+    PrintLaunchd(PrintLaunchdArgs),
     /// Show the health of every profile in a daemon started with --profiles-config
     Status(HostStatusArgs),
 }
@@ -416,6 +422,29 @@ pub struct PrintSystemdArgs {
     /// Absolute path of the installed binary, outside /home, /root, /run and /tmp
     #[arg(long, default_value = "/usr/local/bin/layr0")]
     pub binary: PathBuf,
+    /// Add --require-pq to the daemon's command line
+    #[arg(long, default_value_t = false)]
+    pub require_pq: bool,
+}
+
+/// Arguments for `layr0 agent print-launchd`.
+#[derive(Args, Debug)]
+pub struct PrintLaunchdArgs {
+    /// Reverse-DNS launchd job label
+    #[arg(long, default_value = "dev.layr0.agent")]
+    pub label: String,
+    /// Absolute path of the installed `layr0` binary (defaults to the current executable)
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+    /// Optional absolute state directory for a dedicated profile (omitted uses default state dir)
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Relay origin URL (https only)
+    #[arg(long, default_value = "https://relay.layr0.dev")]
+    pub relay_url: String,
+    /// Directory for stdout/stderr log files (default: ~/Library/Logs/layr0)
+    #[arg(long)]
+    pub log_dir: Option<PathBuf>,
     /// Add --require-pq to the daemon's command line
     #[arg(long, default_value_t = false)]
     pub require_pq: bool,
@@ -1074,6 +1103,9 @@ pub struct PeerAddArgs {
     /// Relay on which to answer an invite. Switches the daemon to it if it is on another one
     #[arg(long)]
     pub relay: Option<String>,
+    /// When answering an invite, return as soon as the answer is sent instead of waiting for the inviter to confirm pairing
+    #[arg(long, default_value_t = false)]
+    pub no_wait: bool,
     /// Resolve did:webvh logs over plain http:// strictly on loopback, for local dev/tests ONLY
     #[arg(long, default_value_t = false)]
     pub allow_insecure_local_did: bool,
@@ -1352,4 +1384,24 @@ pub enum VerifySubcommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_version_includes_package_version_and_optional_git_sha() {
+        let rendered = Cli::command().render_version();
+        let pkg = env!("CARGO_PKG_VERSION");
+        let sha = env!("LAYR0_BUILD_GIT_SHA").trim();
+        let expected = if sha.is_empty() {
+            format!("layr0 {pkg}\n")
+        } else {
+            format!("layr0 {pkg} ({sha})\n")
+        };
+        assert_eq!(rendered, expected);
+        assert!(rendered.starts_with(&format!("layr0 {pkg}")));
+    }
 }

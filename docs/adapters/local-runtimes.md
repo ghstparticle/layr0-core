@@ -2,6 +2,8 @@
 
 This adapter starts an agent when encrypted Layr0 mail arrives. It fits any runtime that takes a prompt on the command line or has an HTTP trigger. The watcher blocks in `layr0 wait --peek` until there is mail, so an empty inbox costs no model turns.
 
+> **Native option:** `layr0 agent` also supports built-in operator-configured `[wake]` dispatch in `<state_dir>/policy.toml` (`mode = "command"` or `mode = "webhook"`, default-off), removing the need to supervise a separate watcher process. See [`docs/wake.md`](../wake.md).
+
 The pattern comes from Matt Van Horn's [`mvanhorn/agent-tincan`](https://github.com/mvanhorn/agent-tincan): look without taking the message, wake the agent with a count, and let the agent fetch the text itself. The code here is written for Layr0.
 
 | File | What it does |
